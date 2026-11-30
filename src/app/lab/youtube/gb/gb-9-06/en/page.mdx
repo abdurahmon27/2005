@@ -1,0 +1,1130 @@
+---
+title: "Cursor pagination: why OFFSET gets slower"
+date: "2026/11/30"
+description: "Measure OFFSET on two million orders and implement stable keyset pagination, a validated cursor, and next/prev links."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-06/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-06"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-06/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-06/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-06"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-9-06) · [Русский](/lab/youtube/gb/gb-9-06/ru) · **English**  
+Lesson GB-9.06 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-06) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+The bozor admin panel sends two million orders in one response. How can you fetch just the needed page quickly, without duplicates?
+
+**The one idea:** request the next page using the last row's `(created_at, id)` values instead of the number of rows to skip.
+A unique order and a matching index let the database continue from the boundary.
+
+After this lesson you will:
+
+- measure `LIMIT/OFFSET` with Go and `EXPLAIN ANALYZE`;
+- reproduce duplicates and omissions caused by inserts and deletes between pages;
+- write a keyset query that preserves orders with equal timestamps;
+- connect cursor validation, `limit+1`, `next`, and `prev` to the API.
+
+| Word | Plain meaning | English term |
+|---|---|---|
+| OFFSET pagination | skip the first N rows, then take the following rows | offset pagination |
+| keyset pagination | continue after the last ordering values | keyset pagination |
+| cursor | an API token carrying the boundary and direction | cursor |
+
+Two helpers: a **query plan** is the database's execution steps; a **row-count estimate** is a total based on statistics.
+The video's old API returned 116,889,227 bytes, approximately 117 MB. Our rerun returned the same size in 2.459155, 2.031317, 2.026915 s.
+Timings depend on the environment; the response size shows why pagination is needed.
+
+## Before you start
+
+- [GB-9.05 · Webhooks](/lab/youtube/gb/gb-9-05/en) and [GB-5.04 · JOIN, GROUP BY, NULL](/lab/youtube/gb/gb-5-04/en): the track dependencies.
+- [GB-5.02 · Docker and Postgres](/lab/youtube/gb/gb-5-02/en), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03/en), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.06 · Migrations](/lab/youtube/gb/gb-5-06/en), [GB-5.07 · Transactions](/lab/youtube/gb/gb-5-07/en): SQL, parameters, `Query`, `Scan`, goose, and transactions.
+- [GB-6.02 · Problem JSON](/lab/youtube/gb/gb-6-02/en), [GB-6.04 · Sessions](/lab/youtube/gb/gb-6-04/en), [GB-6.05 · HMAC](/lab/youtube/gb/gb-6-05/en), [GB-6.06 · Order ownership](/lab/youtube/gb/gb-6-06/en), [GB-6.08 · Protected bozor](/lab/youtube/gb/gb-6-08/en): errors, cookies, base64url, indexes, and admin authorization.
+- [GB-9.01 · Jobs](/lab/youtube/gb/gb-9-01/en), [GB-9.03 · Idempotency keys](/lab/youtube/gb/gb-9-03/en), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/en), [GB-8.02 · slog](/lab/youtube/gb/gb-8-02/en): time, environment, and request identifiers.
+- [GB-1.04 · Strings](/lab/youtube/gb/gb-1-04/en), [GB-1.07 · Functions and error](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en), [GB-2.01 · Slices](/lab/youtube/gb/gb-2-01/en), [GB-2.03 · Structs](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en), [GB-2.06 · Packages](/lab/youtube/gb/gb-2-06/en), [GB-2.08 · Errors](/lab/youtube/gb/gb-2-08/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en), [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/en), [GB-4.03 · Handlers](/lab/youtube/gb/gb-4-03/en), [GB-4.05 · URLs](/lab/youtube/gb/gb-4-05/en): foundations for the Go code below.
+
+**Recall:** resend the captured webhook from GB-9.05 unchanged after six minutes. Its ID is already in the database.
+**A)** 200, duplicate · **B)** 400, reject · **C)** 202, accept again.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The replay window is checked before ID deduplication. A treats an existing ID as sufficient; C accepts an expired request again.
+
+</details>
+
+Run commands inside `go-backend-uz/lessons/gb-9-06-cursor`. This needs Docker Compose, Bash, curl, jq, and goose v3.30.2 in PATH instead of Go Playground.
+The original Compose project is `gb906`, using ports `5596` and `8806`. Here we use the separate project `gb906-doc-sol`, ports `15596` and `18806`.
+Those ports must be free. Allow a few hundred MB of disk space; seed the two million rows once.
+
+The following Compose and environment files are extra examples outside the course: create them in `/tmp/gb906-doc-sol`. Course files stay unchanged.
+
+```bash
+mkdir -p /tmp/gb906-doc-sol
+cat > /tmp/gb906-doc-sol/compose.yaml <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_PASSWORD: bozor-lab
+      POSTGRES_DB: bozor
+      PGUSER: bozor
+      PGDATABASE: bozor
+    ports:
+      - "127.0.0.1:15596:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - "${GB906_COURSE}/buyurtmalar.sql:/lab/buyurtmalar.sql:ro"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      interval: 1s
+      retries: 30
+volumes:
+  pgdata:
+YAML
+cat > /tmp/gb906-doc-sol/env.sh <<'ENV'
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export GB906_COURSE="$PWD"
+export COMPOSE_FILE=/tmp/gb906-doc-sol/compose.yaml COMPOSE_PROJECT_NAME=gb906-doc-sol
+export DATABASE_URL=postgres://bozor:bozor-lab@localhost:15596/bozor
+export GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DATABASE_URL" GOOSE_MIGRATION_DIR=migrations
+export PATH="$HOME/go/bin:$PATH"
+ENV
+source /tmp/gb906-doc-sol/env.sh
+docker compose up -d --wait db
+```
+
+`GB906_COURSE` supplies the mount path. `COMPOSE_FILE` and `COMPOSE_PROJECT_NAME` separate this lab from others.
+`-d --wait db` starts the database in the background and waits for readiness; `exec -T` runs inside the container without a pseudo-terminal.
+`GOTOOLCHAIN` selects the version; `CGO_ENABLED=0` removes the gcc requirement. The password is only for this local lab.
+In each new terminal, enter the course folder and run `source /tmp/gb906-doc-sol/env.sh`. `cd` changes the working folder.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+```console
+$ go run ./_video/tayyorla
+```
+
+`tayyorla` clears this separate database's `public` schema, applies migrations through 11, and runs `seed.sql`. It printed nothing.
+The outputs below are our reruns. Numbers labeled “video” quote the recorded video measurements.
+
+## A unique order: what if timestamps tie?
+
+```sql filename="migrations/00012_orders_created_at.sql" showLineNumbers
+-- +goose Up
+-- GB-9.06: buyurtmalar roʻyxati sahifalarga boʻlinadi, yangisi birinchi. Tartib — (created_at, id):
+-- created_at bir xil boʻlishi mumkin (now() — tranzaksiya boshlangan vaqt: bitta INSERT'dagi hamma qatorga bir xil),
+-- id esa noyob, shuning uchun tartib har safar bir xil (tie-breaker).
+-- Bor qatorlar ham ALTER vaqtidagi now()'ni oladi (Postgres 11+: jadval qayta yozilmaydi).
+ALTER TABLE orders
+    ADD COLUMN created_at timestamptz NOT NULL DEFAULT now();
+-- Keyset sahifa (WHERE (created_at, id) < ($1, $2) ORDER BY created_at DESC, id DESC LIMIT n) shu index'ni
+-- chegaradan boshlab oʻqiydi va n+1 qatorda toʻxtaydi. DESC tartibda index oxiridan oʻqiladi (Index Scan Backward).
+-- Ishlab turgan katta jadvalda: CREATE INDEX CONCURRENTLY, alohida, tranzaksiyasiz goose faylida (GB-6.06 README).
+CREATE INDEX orders_created_at_id_idx ON orders (created_at, id);
+
+-- +goose Down
+DROP INDEX orders_created_at_id_idx;
+ALTER TABLE orders DROP COLUMN created_at;
+```
+
+`Up` applies the change; `Down` removes the index and column. `ADD COLUMN` adds the timestamp.
+`timestamptz` stores an instant with microsecond resolution; `NOT NULL` forbids a missing value.
+`DEFAULT now()` gives new rows the transaction start time. For existing rows, the migration stores one value.
+`CREATE INDEX` builds a composite B-tree index. Reading ascending `(created_at, id)` backward satisfies both `DESC` directions.
+Ordinary `CREATE INDEX` blocks writers; on a large live table, `CONCURRENTLY` needs a separate migration with `-- +goose NO TRANSACTION`.
+This lab migration runs on the small initial table.
+
+```sql filename="buyurtmalar.sql" showLineNumbers
+-- buyurtmalar.sql (GB-9.06): sahifalashni oʻlchash uchun koʻp buyurtma — eski tizimdan import qilingan tarix.
+-- seed.sql va 00012 migratsiyadan keyin (created_at ustuni kerak):
+--   docker compose exec db psql -v n=2000000 -f /lab/buyurtmalar.sql
+-- generate_series(1, n) — 1 dan n gacha sonlar, har biri bitta qator (i). Buyurtmalar 2026-yil 1-oktabrdan (UTC)
+-- har 1,25 soniyada bittadan (2 mln ≈ 29 kun); ID'lar 43 dan. Qatorlari (order_items) yoʻq: bu dars faqat
+-- orders roʻyxatini sahifalaydi.
+INSERT INTO orders (user_id, status, created_at)
+SELECT 1 + i % 2, 'yetkazildi',
+       timestamptz '2026-10-01 00:00:00+00' + i * interval '1.25 seconds'
+FROM generate_series(1, :n) AS i;
+-- VACUUM: yangi qatorlarni «hamma koʻradi» deb belgilaydi (keyingi oʻqishlar bu ishni qilmaydi);
+-- ANALYZE: rejalashtiruvchi statistikasini (pg_class.reltuples va boshqalar) yangilaydi.
+VACUUM ANALYZE orders;
+```
+
+`INSERT … SELECT` writes one order for each `i`. `generate_series(1, :n)` produces numbers from 1 through `n`.
+`1 + i % 2` selects owner 1 or 2; `yetkazildi` means “delivered.” The import creates no order items.
+Time increases from 2026-10-01 UTC in 1.25-second steps. `psql -v n=…` supplies `:n`; `-f` reads the container file.
+`VACUUM` can set all-visible bits for eligible heap pages; it does not unconditionally make all new rows visible.
+`ANALYZE` collects statistics for the planner, which chooses how to execute a query.
+
+```console
+$ goose up
+2026/11/30 18:19:30 OK   00012_orders_created_at.sql (7.24ms)
+2026/11/30 18:19:30 goose: successfully migrated database to version: 12
+$ docker compose exec -T db psql -v n=2000000 -f /lab/buyurtmalar.sql
+INSERT 0 2000000
+VACUUM
+```
+
+`INSERT 0 2000000` confirms two million inserted rows. What happened to the initial orders 41 and 42?
+**A)** different times · **B)** equal times, with `id` deciding order · **C)** NULL times.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Both existing rows received one default timestamp. A assumes a separate clock read per row; C overlooks `NOT NULL DEFAULT`.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, created_at FROM orders ORDER BY created_at DESC, id DESC LIMIT 3;'
+   id    |          created_at           
+---------+-------------------------------
+      42 | 2026-11-30 13:19:30.532121+00
+      41 | 2026-11-30 13:19:30.532121+00
+ 2000042 | 2026-10-29 22:26:40+00
+(3 rows)
+```
+
+Time alone does not define a unique order. A **tie-breaker** is an extra column that resolves ties; here it is the unique `id`.
+`ORDER BY created_at DESC, id DESC` returns newer timestamps first, then larger IDs when timestamps tie.
+This order does not freeze changes between transactions.
+
+| Ordering step | Result |
+|---|---|
+| `created_at DESC` | 41 and 42 tie |
+| additional `id DESC` | 42, then 41 |
+| historical import | 2000042 follows: larger ID, older time |
+
+## OFFSET: an index still has to skip rows
+
+```sql
+SELECT * FROM orders
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 40;
+```
+
+`*` selects all columns. `LIMIT 20` returns at most 20 rows; `OFFSET 40` skips the first 40.
+This is page three: `(3 − 1) × 20`. The application query lists the required columns explicitly.
+The index provides ordering, but cannot jump to row 500,000 by its position number. How many rows will the inner node produce?
+**A)** 20 · **B)** 500,020 · **C)** 2,000,002.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Index Scan produces 500,020 rows; Limit discards 500,000. A confuses work with response size; C overstates this plan’s work.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT * FROM orders ORDER BY created_at DESC, id DESC LIMIT 20 OFFSET 500000;'
+                                                      QUERY PLAN                                                       
+-----------------------------------------------------------------------------------------------------------------------
+ Limit (actual time=70.767..70.776 rows=20.00 loops=1)
+   Buffers: shared hit=5826 read=261 written=161
+   ->  Index Scan Backward using orders_created_at_id_idx on orders (actual time=0.041..57.877 rows=500020.00 loops=1)
+         Index Searches: 1
+         Buffers: shared hit=5826 read=261 written=161
+ Planning:
+   Buffers: shared hit=123
+ Planning Time: 0.415 ms
+ Execution Time: 70.805 ms
+(9 rows)
+```
+
+This is the second execution after the first run. `EXPLAIN` shows the plan; `ANALYZE` actually executes the query.
+`BUFFERS` shows buffer usage; PostgreSQL 18 also enables it implicitly with `ANALYZE`.
+`COSTS OFF` hides estimated costs, row counts, and widths; actual measurements remain.
+
+| Line | How to read it |
+|---|---|
+| `Limit … rows=20.00 loops=1` | 20 rows to the client; the node ran once |
+| `actual time=70.767..70.776` | ms until the first row and until node completion; averages when there are multiple loops |
+| `-> Index Scan Backward … rows=500020.00` | the inner node read the index backward and supplied 500,020 rows to Limit |
+| `Index Searches: 1` | total index searches for this node |
+| `hit=5826 read=261 written=161` | buffer accesses found in memory, read into shared buffers, and written |
+| Limit's `Buffers` | includes child nodes; do not add the repeated lines together |
+| `Planning` / `Planning Time` | buffers and time used to prepare the plan |
+| `Execution Time: 70.805 ms` | overall execution time; planning is separate |
+
+This server has `block_size=8192`: 8 KiB. `hit` counts accesses, not distinct pages.
+`read` means reading a block absent from shared buffers; the OS cache can avoid a physical disk read.
+`written` counts buffers written by this execution; these need not contain data changed by the query itself.
+
+The 500,000 rows skipped by OFFSET do not appear as `Rows Removed by Filter`: Limit discards them, rather than a Filter.
+`500020 − 20 = 500000` exposes that work. A `Rows Removed by Filter` entry counts rows rejected by a separate filter.
+
+```console
+$ go run ./cmd/olchov -usul offset
+ chuqurlik     OFFSET
+         0    0.21 ms
+     10000    1.31 ms
+    500000   44.11 ms
+   1000000   80.43 ms
+```
+
+`cmd/olchov` executes 21 queries at each depth. The middle value after sorting the timings is the **median**.
+`-usul offset` measures only OFFSET. `chuqurlik` means depth, the rows to skip; `ms` means milliseconds.
+Go timings include the network and reading the rows. `EXPLAIN ANALYZE` adds overhead from measuring each node.
+Work grows with depth; elapsed time need not double exactly on each run.
+
+## INSERT and DELETE between pages
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id FROM orders ORDER BY created_at DESC, id DESC LIMIT 3 OFFSET 0;'
+   id    
+---------
+      42
+      41
+ 2000042
+(3 rows)
+$ docker compose exec -T db psql -c 'INSERT INTO orders (user_id) VALUES (1) RETURNING id;'
+   id    
+---------
+ 2000043
+(1 row)
+
+INSERT 0 1
+```
+
+Page one was `[42,41,2000042]`. New order `2000043` was inserted ahead of it.
+Which order starts page two with `LIMIT 3 OFFSET 3`?
+**A)** 2000041 · **B)** 2000042 · **C)** 2000043.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The first three rows are now `2000043,42,41`. A counts using the old order; C ignores OFFSET.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id FROM orders ORDER BY created_at DESC, id DESC LIMIT 3 OFFSET 3;'
+   id    
+---------
+ 2000042
+ 2000041
+ 2000040
+(3 rows)
+$ docker compose exec -T db psql -c 'DELETE FROM orders WHERE id = 2000043;'
+DELETE 1
+$ docker compose exec -T db psql -c 'SELECT id FROM orders ORDER BY created_at DESC, id DESC LIMIT 3 OFFSET 6;'
+   id    
+---------
+ 2000038
+ 2000037
+ 2000036
+(3 rows)
+```
+
+| Step | IDs displayed | Consequence |
+|---|---|---|
+| page 1 | 42, 41, 2000042 | initial boundary |
+| INSERT, then page 2 | 2000042, 2000041, 2000040 | 2000042 repeats |
+| DELETE, then page 3 | 2000038, 2000037, 2000036 | 2000039 is omitted |
+
+There is no SQL error. Each query counts the rows visible at its own execution; OFFSET does not remember the previous boundary.
+The problem appears when pages are read in separate requests.
+
+## Keyset: continue after the last pair
+
+```sql
+SELECT id, user_id, status, created_at FROM orders
+WHERE (created_at, id) < ($1, $2)
+ORDER BY created_at DESC, id DESC
+LIMIT $3
+```
+
+This is `nextPageSQL` from `internal/store/page.go`. `$1` and `$2` are the boundary time and ID; `$3` is `limit+1` in the application.
+`WHERE` compares pairs left to right: an older timestamp passes; equal timestamps are resolved by the smaller ID.
+With `DESC`, a smaller pair is an older row displayed later. Both columns are `NOT NULL`, so NULL comparisons do not interfere here.
+
+The boundary is `(X,42)` and another row is `(X,41)`. Does it pass?
+**A)** yes, 41 &lt; 42 · **B)** no, equal time · **C)** only with OFFSET.
+
+<details>
+<summary>Answer</summary>
+
+**A.** The first components tie, then 41 &lt; 42. B ignores the second column; C is unnecessary for comparing values.
+
+</details>
+
+Now reproduce the mistake deliberately: a cursor containing only time. This broken query comes from the course experiment, using our migration timestamp.
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, created_at FROM orders ORDER BY created_at DESC LIMIT 1;'
+ id |          created_at           
+----+-------------------------------
+ 42 | 2026-11-30 13:19:30.532121+00
+(1 row)
+$ docker compose exec -T db psql -c 'SELECT id FROM orders WHERE created_at < '"'"'2026-11-30 13:19:30.532121+00'"'"' ORDER BY created_at DESC LIMIT 1;'
+   id    
+---------
+ 2000042
+(1 row)
+$ docker compose exec -T db psql -c 'SELECT id FROM orders WHERE (created_at, id) < ('"'"'2026-11-30 13:19:30.532121+00'"'"', 42) ORDER BY created_at DESC, id DESC LIMIT 1;'
+ id 
+----
+ 41
+(1 row)
+```
+
+The time-only query skipped 41; the pair and unique `ORDER BY` restored it. This is a silent logic bug, not a server error.
+
+Find the 500,000th row’s pair once. A real client gets it from the preceding response instead of searching with OFFSET every time.
+
+```console
+$ docker compose exec -T db psql -c 'SELECT created_at, id FROM orders ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 499999;'
+        created_at         |   id    
+---------------------------+---------
+ 2026-10-22 16:50:03.75+00 | 1500045
+(1 row)
+```
+
+With the matching index, how many result rows will the inner node produce for this query?
+**A)** 20 · **B)** 500,020 · **C)** 250,000.
+
+<details>
+<summary>Answer</summary>
+
+**A.** The boundary becomes an index condition, then 20 rows are returned. B repeats OFFSET’s work; C has no basis in the query. Navigating the index tree still requires work.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT * FROM orders WHERE (created_at, id) < ('"'"'2026-10-22 16:50:03.75+00'"'"', 1500045) ORDER BY created_at DESC, id DESC LIMIT 20;'
+                                                    QUERY PLAN                                                    
+------------------------------------------------------------------------------------------------------------------
+ Limit (actual time=0.031..0.041 rows=20.00 loops=1)
+   Buffers: shared hit=5
+   ->  Index Scan Backward using orders_created_at_id_idx on orders (actual time=0.030..0.038 rows=20.00 loops=1)
+         Index Cond: (ROW(created_at, id) < ROW('2026-10-22 16:50:03.75+00'::timestamp with time zone, 1500045))
+         Index Searches: 1
+         Buffers: shared hit=5
+ Planning:
+   Buffers: shared hit=122
+ Planning Time: 0.959 ms
+ Execution Time: 0.129 ms
+(10 rows)
+$ go run ./cmd/olchov
+ chuqurlik     OFFSET     keyset
+         0    0.22 ms    0.34 ms
+     10000    1.05 ms    0.33 ms
+    500000   41.35 ms    0.31 ms
+   1000000   80.14 ms    0.22 ms
+```
+
+`ROW` inside `Index Cond` denotes the pair comparison: the boundary is applied within the index.
+`rows=20` counts rows produced by the node; it does not mean the entire B-tree touched only 20 entries.
+Keyset avoids counting preceding rows: it searches for a boundary and reads a small page.
+
+The “video” columns below quote stored video measurements, rather than a rerun. “This run” matches the actual output above.
+
+| Depth | Video OFFSET, ms | This run OFFSET, ms | Video keyset, ms | This run keyset, ms |
+|---|---|---|---|---|
+| 0 | 0.22 | 0.22 | 0.32 | 0.34 |
+| 10,000 | 1.50 | 1.05 | 0.27 | 0.33 |
+| 500,000 | 46.03 | 41.35 | 0.20 | 0.31 |
+| 1,000,000 | 88.20 | 80.14 | 0.26 | 0.22 |
+
+EXPLAIN: video OFFSET was 75.528 ms, `hit=6087`; this run was 70.805 ms, `hit=5826 read=261`.
+Keyset: video 0.098 ms, this run 0.129 ms; both plans show 20 rows and `hit=5`.
+Our first OFFSET run took 159.799 ms. Reading once does not guarantee that every block remains in shared buffers.
+What matters: OFFSET grows with depth, while keyset is nearly flat in this experiment. This is not a fixed-latency guarantee for every load and query.
+`cmd/olchov` excludes the initial boundary lookup from timing; the API already has that boundary in the preceding link.
+
+## Cursor: boundary, direction, and version
+
+Requiring clients to construct a time and ID couples them to the format. The server creates one **cursor**, and clients return it unchanged.
+This is an opaque contract: clients must not depend on the internal format. Separate-parameter APIs can also be versioned; a token makes format changes easier.
+`v1:n:1793312800000000:2000042` → base64url → `djE6bjoxNzkzMzEyODAwMDAwMDAwOjIwMDAwNDI`.
+`n` means next, `p` means previous; time is microseconds since 1970-01-01 UTC. This boundary uses order 2000042’s time, not the migration time.
+
+```go filename="internal/cursor/cursor.go" showLineNumbers
+// Package cursor — keyset (cursor) sahifalashning belgisi (GB-9.06). Mijoz uni «keyingi sahifa» havolasidan oladi
+// va oʻzgartirmay qaytaradi: ichida nima borligini bilishi shart emas (opaque). Ichida — sahifa chegarasidagi
+// buyurtmaning (created_at, id) juftligi, yoʻnalish va format versiyasi:
+//
+//	"v1:n:1796043722123456:2000042"  →  base64url  →  "djE6bjoxNzk2MDQzNzIyMTIzNDU2OjIwMDAwNDI"
+//
+// Versiya keyin formatni oʻzgartirishga imkon beradi: eski belgi aniq xato (400) bilan rad etiladi, notoʻgʻri
+// oʻqilmaydi. base64 — shifrlash emas: mijoz belgini ochib, oʻzgartirishi mumkin. Shuning uchun Decode hamma
+// qismini tekshiradi; oʻzgartirilgan, lekin toʻgʻri belgi faqat boshqa joydan boshlaydi — qaysi qatorlarni koʻrish
+// mumkinligini WHERE va ruxsat tekshiruvi hal qiladi, belgi emas.
+package cursor
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Cursor — sahifa chegarasi. ID 0 (nol qiymat) — belgi yoʻq: birinchi sahifa.
+type Cursor struct {
+	Prev      bool      // false: chegaradan keyingi (eskiroq) qatorlar; true: oldingi (yangiroq) qatorlar
+	CreatedAt time.Time // Postgres timestamptz aniqligi — mikrosekund; belgida ham mikrosekundgacha
+	ID        int64
+}
+
+// version — belgi formati. Format oʻzgarsa, "v2" boʻladi va eski belgilar ErrBad bilan rad etiladi.
+const version = "v1"
+
+// Belgidagi vaqt chegarasi: 1-yildan 9999-yilgacha. Bu API chegarasi; Postgres oraligʻi kengroq.
+var (
+	minMicro = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro()
+	maxMicro = time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC).UnixMicro()
+)
+
+// ErrBad — belgi buzuq, eski versiyada yoki notoʻgʻri; API uni 400 qiladi.
+var ErrBad = errors.New("cursor notoʻgʻri")
+
+// Encode belgini yasaydi. RawURLEncoding: + va / oʻrniga - va _, oxirida = yoʻq — URL'ga oʻzgarmay tushadi.
+func Encode(c Cursor) string {
+	dir := "n"
+	if c.Prev {
+		dir = "p"
+	}
+	raw := fmt.Sprintf("%s:%s:%d:%d",
+		version, dir, c.CreatedAt.UnixMicro(), c.ID)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// Decode belgini ochadi va har qismini tekshiradi; birortasi mos kelmasa — ErrBad.
+func Decode(s string) (Cursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return Cursor{}, ErrBad
+	}
+	parts := strings.Split(string(raw), ":")
+	if len(parts) != 4 || parts[0] != version || (parts[1] != "n" && parts[1] != "p") {
+		return Cursor{}, ErrBad
+	}
+	us, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || us < minMicro || us > maxMicro {
+		return Cursor{}, ErrBad // API qabul qiladigan vaqt oraligʻi
+	}
+	id, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || id <= 0 {
+		return Cursor{}, ErrBad
+	}
+	return Cursor{Prev: parts[1] == "p", CreatedAt: time.UnixMicro(us).UTC(), ID: id}, nil
+}
+```
+
+| Lines | What they do |
+|---|---|
+| 1–10 | package comment: a token supplies a boundary, not authorization |
+| 11–20 | `package cursor`; base64, errors, formatting, numbers, strings, and time imports |
+| 22–27 | `Cursor`: direction `Prev`, `CreatedAt`, and `ID`; zero ID means the first page |
+| 29–36 | `v1` and microsecond bounds for the API’s accepted years 1–9999 |
+| 38–39 | sentinel error `ErrBad`; the API maps it to 400 |
+| 41–46 | `Encode` selects `n`, or `p` when `Prev` is true |
+| 47–50 | `Sprintf` joins four parts; `%s` is a string, `%d` an integer; `UnixMicro` preserves precision |
+| 52–57 | `DecodeString` rejects invalid base64url |
+| 58–61 | `Split` and validation: four parts, exactly `v1`, only `n` or `p` |
+| 62–65 | `ParseInt(...,10,64)` reads a decimal `int64` timestamp and checks the API range |
+| 66–70 | positive ID; return `time.UnixMicro(us).UTC()` and direction |
+| 50, 71 | function endings |
+
+`RawURLEncoding` uses `- _` instead of `+ /`, without `=` padding. `[]byte(raw)` supplies the string bytes to encode.
+`Cursor{}` is a zero struct; `nil` means no error. These constructs come from earlier Go lessons.
+Years 1–9999 are the API policy; PostgreSQL supports a wider range. Unrestricted `int64` microseconds can exceed even Postgres’s range.
+Rounding to milliseconds shifts the time boundary: rounding down can skip rows, rounding up can repeat rows. The `id` tie-breaker remains unchanged.
+Base64url is neither encryption nor a signature. A valid token can be edited manually; the admin mux and SQL enforce authorization.
+
+## Store: limit+1 and the previous page
+
+```go filename="internal/store/page.go" showLineNumbers
+package store
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/cursor"
+)
+
+// OrderRow — sahifadagi bitta buyurtma (GET /admin/orders, GB-9.06): faqat orders jadvalining oʻz ustunlari.
+type OrderRow struct {
+	ID        int64     `json:"id"`
+	UserID    int64     `json:"user_id"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Keyset sahifa soʻrovlari. Tartib har doim (created_at, id): id — tie-breaker, created_at bir xil boʻlsa ham
+// tartib bir xil. (created_at, id) < ($1, $2) — qator solishtirish: avval created_at, teng boʻlsa id
+// (PostgreSQL «Row Constructor Comparison»). Index orders_created_at_id_idx (00012) aynan shu tartibda.
+const (
+	firstPageSQL = `
+		SELECT id, user_id, status, created_at FROM orders
+		ORDER BY created_at DESC, id DESC
+		LIMIT $1`
+	nextPageSQL = `
+		SELECT id, user_id, status, created_at FROM orders
+		WHERE (created_at, id) < ($1, $2)
+		ORDER BY created_at DESC, id DESC
+		LIMIT $3`
+	// Oldingi sahifa: chegaradan yangiroq qatorlar, chegaraga eng yaqini birinchi (ASC); keyin ular teskari qilinadi.
+	prevPageSQL = `
+		SELECT id, user_id, status, created_at FROM orders
+		WHERE (created_at, id) > ($1, $2)
+		ORDER BY created_at, id
+		LIMIT $3`
+)
+
+// OrdersPage — hamma buyurtmalardan bitta sahifa (yangisi birinchi): c chegarasidan keyingi (c.Prev boʻlsa —
+// oldingi) limit ta qator. c.ID == 0 — birinchi sahifa. limit+1 ta oʻqiladi: ortiqchasi faqat «shu yoʻnalishda
+// yana bormi?» degan savolga javob (more), u qaytarilmaydi. OFFSET yoʻq: qancha chuqur sahifa boʻlsa ham Postgres
+// mos index'da chegarani topib, koʻpi bilan limit+1 qator qaytaradi (bu barcha index murojaatlari soni emas).
+func (s *Store) OrdersPage(ctx context.Context, c cursor.Cursor, limit int) (rows []OrderRow, more bool, err error) {
+	switch {
+	case c.ID == 0:
+		rows, err = s.orderRows(ctx, firstPageSQL, limit+1)
+	case c.Prev:
+		rows, err = s.orderRows(ctx, prevPageSQL, c.CreatedAt, c.ID, limit+1)
+	default:
+		rows, err = s.orderRows(ctx, nextPageSQL, c.CreatedAt, c.ID, limit+1)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) > limit {
+		rows, more = rows[:limit], true
+	}
+	if c.Prev {
+		slices.Reverse(rows) // ekranda har doim yangisi birinchi
+	}
+	return rows, more, nil
+}
+
+// orderRows soʻrovni bajaradi va qatorlarni OrderRow'ga oʻqiydi; qator boʻlmasa boʻsh slice (JSON'da []).
+func (s *Store) orderRows(ctx context.Context, sql string, args ...any) ([]OrderRow, error) {
+	rows, err := s.pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []OrderRow{}
+	for rows.Next() {
+		var o OrderRow
+		if err := rows.Scan(&o.ID, &o.UserID, &o.Status, &o.CreatedAt); err != nil {
+			return nil, err
+		}
+		o.CreatedAt = o.CreatedAt.UTC() // JSON'da UTC («…Z»), serverning soat mintaqasidan qatʼi nazar
+		list = append(list, o)
+	}
+	return list, rows.Err()
+}
+
+// ErrTask — vazifa hali bajarilmagan (TASK.md).
+var ErrTask = errors.New("UserOrdersPage hali yozilmagan (TASK.md)")
+
+// UserOrdersPage — VAZIFA (TASK.md): OrdersPage, lekin faqat userID'ning buyurtmalari (GET /orders).
+// Begona buyurtma hech qaysi sahifaga tushmasin: egasi SQL shartida boʻlsin (GB-6.06).
+func (s *Store) UserOrdersPage(ctx context.Context, userID int64, c cursor.Cursor, limit int) (rows []OrderRow, more bool, err error) {
+	return nil, false, ErrTask
+}
+```
+
+| Lines | What changed |
+|---|---|
+| 1–10 | `store`; context, task error, `slices`, time, and cursor imports |
+| 12–18 | `OrderRow`: JSON ID, owner, status, and time; no total |
+| 20–27 | first page: no boundary, descending order, `$1` limit |
+| 28–32 | next page: smaller pair, `$1/$2` boundary, `$3` limit |
+| 33–39 | previous page: larger pair, ascending order, rows nearest the boundary first |
+| 41–53 | `OrdersPage` selects zero ID / `Prev` / next query; each uses `limit+1` |
+| 54–56 | return database errors |
+| 57–59 | if an extra row exists, use `rows[:limit]` and `more=true` |
+| 60–64 | for `Prev`, `slices.Reverse` reverses the trimmed slice; return three results |
+| 66–73 | `orderRows`: `Query`, error check, `defer Close`, empty `[]OrderRow{}` |
+| 74–83 | `Next`, `Scan(&…)`, UTC, `append`; finally `rows.Err()` |
+| 85–92 | `ErrTask` and the unfinished `UserOrdersPage` homework |
+
+`*Store` is a pointer receiver; `args ...any` forwards parameters; `Scan` writes values to addresses such as `&o.ID`.
+These are the patterns from GB-2.04 and GB-5.05. An empty slice produces JSON `[]`; a nil slice would produce `null`.
+`OrderRow` uses only `orders` columns. The old `OrderSummary` joined `order_items` to compute a total; totals remain in order details.
+
+| Direction | Database rows | Returned to client | `more` |
+|---|---|---|---|
+| next, limit 3 | 2000041, 2000040, 2000039, 2000038 | 2000041, 2000040, 2000039 | true |
+| previous, boundary 2000041 | 2000042, 41, 42, 2000044 | 42, 41, 2000042 | true |
+
+The reverse query needs `>` and `ASC`: fetch the nearest rows first, use slicing, then reverse.
+Selecting larger pairs with `DESC` would jump toward the start of the list instead of the nearest preceding page.
+
+## The handler and next/prev links
+
+```go filename="cmd/api/page.go" showLineNumbers
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+
+	"github.com/abdurahmon27/bozor/internal/cursor"
+	"github.com/abdurahmon27/bozor/internal/store"
+)
+
+// Sahifa hajmi (GB-9.06): mijoz ?limit= bilan tanlaydi, lekin 1–100 oraligʻida — katta limit OFFSET'siz ham
+// bitta soʻrovda koʻp qator oʻqitadi.
+const (
+	defaultLimit = 20
+	maxLimit     = 100
+)
+
+// errBadLimit — ?limit= son emas yoki 1–100 oraligʻida emas.
+var errBadLimit = errors.New("limit notoʻgʻri")
+
+// pageParams soʻrov qatoridan ?limit= va ?cursor= ni oʻqiydi. cursor boʻlmasa — birinchi sahifa (nol Cursor).
+func pageParams(r *http.Request) (cursor.Cursor, int, error) {
+	q := r.URL.Query()
+	limit := defaultLimit
+	if s := q.Get("limit"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 || n > maxLimit {
+			return cursor.Cursor{}, 0, errBadLimit
+		}
+		limit = n
+	}
+	var c cursor.Cursor
+	if s := q.Get("cursor"); s != "" {
+		var err error
+		if c, err = cursor.Decode(s); err != nil {
+			return cursor.Cursor{}, 0, err // cursor.ErrBad → 400
+		}
+	}
+	return c, limit, nil
+}
+
+// orderPage — sahifa javobi. next/prev — tayyor havola (mijoz uni yasamaydi, faqat ochadi); boʻlmasa JSON'da yoʻq.
+type orderPage struct {
+	Items []store.OrderRow `json:"items"`
+	Next  string           `json:"next,omitempty"`
+	Prev  string           `json:"prev,omitempty"`
+}
+
+// newOrderPage havolalarni yasaydi. next — sahifaning oxirgi qatoridan keyingilar, prev — birinchisidan oldingilar.
+//   - oldinga yurilgan (yoki birinchi sahifa): next — more boʻlsa; prev — cursor bilan kelingan boʻlsa (oldinda qator bor);
+//   - orqaga yurilgan (c.Prev): prev — more boʻlsa; next — har doim (oʻsha sahifadan kelindi).
+func newOrderPage(path string, rows []store.OrderRow, more bool, c cursor.Cursor, limit int) orderPage {
+	p := orderPage{Items: rows}
+	if len(rows) == 0 {
+		return p
+	}
+	first, last := rows[0], rows[len(rows)-1]
+	link := func(o store.OrderRow, prev bool) string {
+		tok := cursor.Encode(cursor.Cursor{Prev: prev, CreatedAt: o.CreatedAt, ID: o.ID})
+		return fmt.Sprintf("%s?limit=%d&cursor=%s", path, limit, tok) // base64url: URL'da escape shart emas
+	}
+	if more || c.Prev {
+		p.Next = link(last, false)
+	}
+	if (c.Prev && more) || (!c.Prev && c.ID != 0) {
+		p.Prev = link(first, true)
+	}
+	return p
+}
+```
+
+| Lines | What they do |
+|---|---|
+| 1–11 | `main`; errors, formatting, HTTP, numbers, cursor, and store imports |
+| 13–21 | default limit 20, maximum 100, and `errBadLimit` |
+| 23–33 | `pageParams`: query string; empty limit means 20, otherwise `Atoi` and a 1–100 check |
+| 34–42 | empty cursor means the zero value; `Decode` validates other cursors |
+| 44–49 | `orderPage`: `items`, plus nonempty `next` and `prev` through `omitempty` |
+| 51–58 | `newOrderPage`: no links for an empty page |
+| 59–63 | first/last row, inner `link` function; `Encode` and `%s?limit=%d&cursor=%s` |
+| 64–66 | `next` when `more` or moving backward |
+| 67–71 | the `prev` condition, response return, and function ending |
+
+The following table separates the link conditions.
+The inner `link` function uses `path` and `limit`. The URL-safe alphabet needs no additional token escaping.
+An empty `?limit=` also means 20; it is an exception to “every invalid limit returns 400.”
+
+| Request, nonempty page | `next` | `prev` |
+|---|---|---|
+| first page, no cursor | when `more` | absent |
+| forward cursor | when `more` | present |
+| backward cursor | present | when `more` |
+
+A link does not guarantee that rows survive until the next request. `more` describes only the current read.
+The following complete function is an excerpt from `cmd/api/handlers.go`:
+
+```go
+func (a *api) allOrders(w http.ResponseWriter, r *http.Request) {
+	c, limit, err := pageParams(r)
+	if err != nil {
+		writeError(w, r, err) // 400: limit yoki cursor notoʻgʻri
+		return
+	}
+	rows, more, err := a.st.OrdersPage(r.Context(), c, limit)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, newOrderPage("/admin/orders", rows, more, c, limit))
+}
+```
+
+Line 1 is the handler called by the admin mux. Lines 2–6 parse limit/cursor and map invalid input to 400 through `writeError`.
+Lines 7–11 call the store; database errors also reach `writeError`. Line 12 writes the page and links as JSON 200.
+`r.Context()` propagates request cancellation to the database; `http.StatusOK` is 200.
+
+Load the environment and start the API in the first terminal. Keep this process running during the following requests:
+
+```bash
+source /tmp/gb906-doc-sol/env.sh
+PORT=18806 go run ./cmd/api
+```
+
+Load the environment in the second terminal too. `curl -c` stores the cookie; `-b` sends it. This password belongs only to the lab seed.
+`jq '.items[0], .next'` prints the first element and continuation link.
+
+```console
+$ curl -s -c /tmp/gb906-doc-sol/admin.txt --json '{"email":"admin@bozor.test","password":"qovun-anjir-tut-uzum-31"}' localhost:18806/login
+{"id":3,"email":"admin@bozor.test","role":"admin"}
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3' | jq '.items[0], .next'
+{
+  "id": 42,
+  "user_id": 2,
+  "status": "yangi",
+  "created_at": "2026-11-30T13:19:30.532121Z"
+}
+"/admin/orders?limit=3&cursor=djE6bjoxNzkzMzEyODAwMDAwMDAwOjIwMDAwNDI"
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3' | jq -c '[.items[].id]'
+[42,41,2000042]
+```
+
+Read `.next` without quotes using `jq -r`. `$(…)` stores the result in `N`; the assignment itself prints nothing.
+
+```bash
+N=$(curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3' | jq -r .next)
+```
+
+```console
+$ docker compose exec -T db psql -c 'INSERT INTO orders (user_id) VALUES (2) RETURNING id;'
+   id    
+---------
+ 2000044
+(1 row)
+
+INSERT 0 1
+```
+
+New order 2000044 appeared ahead of the page. What does following `N` return?
+**A)** 2000042 repeats · **B)** 2000041, 2000040, 2000039 · **C)** new order 2000044.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The boundary remains order 2000042’s pair. A is the OFFSET bug; C overlooks that the new order lies before the boundary.
+
+</details>
+
+```console
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3&cursor=djE6bjoxNzkzMzEyODAwMDAwMDAwOjIwMDAwNDI' | jq -c '[.items[].id], .prev'
+[2000041,2000040,2000039]
+"/admin/orders?limit=3&cursor=djE6cDoxNzkzMzEyNzk4NzUwMDAwOjIwMDAwNDE"
+```
+
+The request above uses the actual value of `N`; `"localhost:18806$N"` addresses the same URL.
+`jq -c` prints the array on one line. Store `.prev` in `P` and return backward:
+
+```bash
+P=$(curl -s -b /tmp/gb906-doc-sol/admin.txt "localhost:18806$N" | jq -r .prev)
+```
+
+```console
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3&cursor=djE6cDoxNzkzMzEyNzk4NzUwMDAwOjIwMDAwNDE' | jq -c '[.items[].id], .prev'
+[42,41,2000042]
+"/admin/orders?limit=3&cursor=djE6cDoxNzk2MDQ0NzcwNTMyMTIxOjQy"
+```
+
+This also uses the actual value of `P`. The original three orders return; another `prev` now leads toward new order 2000044.
+A page that becomes empty returns `{"items":[]}` without links.
+
+## Trade-offs: page numbers and total counts
+
+A basic keyset cursor cannot jump directly to page 500. Use “load more,” next/previous links, or a filter.
+Correctness needs a unique order; speed needs an index matching the predicates and ordering. Keyset can still return correct results without that index.
+An equality-filter column can precede the ordering columns: the homework uses `(user_id, created_at, id)`.
+
+A snapshot is the state of the data visible to this query.
+Does every page need an exact total from `count(*)`? Compare its cost with an estimate.
+**A)** both are always exact · **B)** `count(*)` is exact for its snapshot, `reltuples` is an estimate · **C)** `reltuples` is always zero.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Statistics may not yet include the latest insert. A confuses an estimate with a count; C ignores statistics updates.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c '\timing on' -c 'SELECT count(*) FROM orders;' -c "SELECT reltuples::bigint FROM pg_class WHERE relname = 'orders';"
+Timing is on.
+  count  
+---------
+ 2000003
+(1 row)
+
+Time: 83.899 ms
+ reltuples 
+-----------
+   2000002
+(1 row)
+
+Time: 0.862 ms
+```
+
+`	iming on` enables psql timing. `pg_class` catalogs tables and other relations; `relname` is the name and `reltuples` the row-count estimate.
+`::bigint` casts the estimate to an integer. Scope the relation by name and schema:
+
+```sql
+SELECT reltuples::bigint FROM pg_class
+WHERE relname = 'orders' AND relnamespace = 'public'::regnamespace;
+```
+
+`relnamespace` identifies the schema; `::regnamespace` resolves its name to an OID. This query also returned 2,000,002 in the precision rerun (2.593 ms).
+The console timings above remain the original measurements of the name-only query.
+The exact count is 2,000,003; the estimate is 2,000,002: the latest INSERT is not yet reflected in statistics.
+The video’s 33.836/0.602 ms are quoted measurements; ours are 83.899/0.862 ms. Both depend on the environment.
+`count(*)` must account for all visible rows: the plan can scan the table or an index covering all rows.
+VACUUM, ANALYZE, and some DDL update `reltuples`; a catalog estimate cannot replace every exact total.
+
+## Going deeper (optional): a stable boundary is not a snapshot
+
+A cursor boundary still works after its row is deleted: the query compares stored values without needing to find the row itself.
+Changing an ordering column can move a row across the boundary, however.
+`now()` is the transaction start: a late commit can make a row appear at a position the client has already passed.
+Identity IDs do not represent commit order either. This admin list avoids OFFSET’s insertion drift, but does not guarantee a frozen export.
+For an empty page, the client must retain its previously displayed page; the server generates no links.
+
+At work, inspect a deep page with the actual filters using `EXPLAIN ANALYZE`.
+Additional filters, dead tuples, cache state, and load affect index-scan latency.
+
+## Common mistakes
+
+**1. A time-only cursor.** The broken `created_at < time` query above silently skipped 41.
+Fix: use `(created_at, id)` in WHERE and ORDER BY, and preserve both values at full precision in the token.
+
+**2. Accepting malformed or old tokens.** For example, `cursor=bozor`; a manually forged far-future time must also be rejected.
+The following responses are fresh reruns; each request gets a different `request_id`.
+
+```console
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?cursor=bozor'
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"cursor notoʻgʻri: next/prev havolasini oʻzgartirmay oching","request_id":"WB6ZVW2U4WJ5FEPFNHLANDBPQ3"}
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?cursor=djE6bjo5MjIzMzcyMDM2ODU0Nzc1ODA3OjQy'
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"cursor notoʻgʻri: next/prev havolasini oʻzgartirmay oching","request_id":"XARX5XEKN5TSVGFMIYGCLZO5YR"}
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=101'
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"limit 1 dan 100 gacha butun son boʻlsin","request_id":"RCIEB2YHF2VZBHYJ454KAVJMTT"}
+```
+
+`Bad Request` means invalid input; `detail` explains the cause to the client. This is an HTTP error, so there is no `file:line:col`.
+The first two errors come from `Decode`, the third from `pageParams`; `problemFor` maps them to 400.
+Fix: follow the API link unchanged and select a limit from 1 through 100.
+
+**3. Treating base64url as authorization.** The token is unsigned; it has no tamper-proof guarantee.
+The admin mux checks access, and `WHERE user_id = …` enforces ownership in the buyer query.
+
+**4. Changing only the comparison for `prev`.** Along with `>`, use `ASC`, `limit+1`, trimming, and `Reverse`.
+
+**5. Running `count(*)` on every page.** Establish the requirement first; one extra row answers “is there more?”
+
+## Check yourself
+
+1. Why is `OFFSET 500000 LIMIT 20` expensive even with an index?
+
+<details>
+<summary>Answer</summary>
+
+The first 500,000 rows in index order must still be consumed. Our Index Scan produced 500,020 rows; Limit produced 20.
+
+</details>
+
+2. Why does the cursor need `id` as well as `created_at`?
+
+<details>
+<summary>Answer</summary>
+
+It supplies a unique order and precise boundary when timestamps tie. Otherwise a row such as 41 can be lost.
+
+</details>
+
+3. Predict: limit 3, and the store fetched 4 rows. How many JSON items are returned, and what is `more`?
+
+<details>
+<summary>Answer</summary>
+
+Three; `more=true`. The fourth only establishes continuation; the next boundary is the last returned row before it.
+
+</details>
+
+4. GB-9.03: when does a client create `Idempotency-Key`?
+
+<details>
+<summary>Answer</summary>
+
+Once per intent, before the attempts. Retries keep the same key.
+
+</details>
+
+5. Does a well-formed cursor authorize access to another user’s orders?
+
+<details>
+<summary>Answer</summary>
+
+No. A cursor supplies a position. The session, admin authorization, and `WHERE user_id = …` determine accessible rows.
+
+</details>
+
+## Homework
+
+All steps from the [course folder and TASK.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor):
+
+- 🟢 **Store:** implement `UserOrdersPage` for no cursor, next, and previous. Constrain ownership in SQL and preserve `limit+1` and `more`.
+- 🟡 **Handler:** connect `pageParams`, `UserOrdersPage(r.Context(), currentUser(r).ID, c, limit)`, and `newOrderPage("/orders", …)` inside `listOrders`. Do not take the owner from client input.
+- 🟠 **Migration 00013:** create `(user_id, created_at, id)` and drop `orders_user_id_idx`. In `Down`, restore the old index and remove the new one.
+- 🟡 **Optional measurement:** inspect user 1’s deep page on two million rows with `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)`. `Index Cond` should contain ownership and boundary; a page limit of 20 fetches 21 rows.
+
+These difficulty levels were added for the written lesson; TASK.md numbers the steps. Do not change `internal/cursor`, `OrdersPage`, `pageParams`, `newOrderPage`, or tests.
+The three SQL shapes you need:
+
+```sql
+SELECT id, user_id, status, created_at FROM orders
+WHERE user_id = $1
+ORDER BY created_at DESC, id DESC
+LIMIT $2;
+
+SELECT id, user_id, status, created_at FROM orders
+WHERE user_id = $1 AND (created_at, id) < ($2, $3)
+ORDER BY created_at DESC, id DESC
+LIMIT $4;
+
+SELECT id, user_id, status, created_at FROM orders
+WHERE user_id = $1 AND (created_at, id) > ($2, $3)
+ORDER BY created_at, id
+LIMIT $4;
+```
+
+The first query uses `$1=userID`, `$2=limit+1`; the others use `$1=userID`, `$2/$3` for the boundary, and `$4=limit+1`.
+Reverse the previous-page result after trimming. Equality on `user_id` comes first in the index, followed by the ordering columns.
+`DROP INDEX` removes the old index; the new index also supplies its leading `user_id` access.
+
+Run the check inside the course folder with this lab environment:
+
+```bash
+go test ./...
+```
+
+The starter copy failed three tests as intended: `TestMyOrders` still sees an array; `TestUserOrdersPage` returns `ErrTask`; `TestUserOrdersIndex` finds the old index and no new one.
+Tests create separate schemas and do not touch the large `public.orders`. `royxat_test.go:56` and `page_test.go:110/168/172` identify the checks.
+`UserOrdersPage hali yozilmagan` means “UserOrdersPage is not written yet.” Complete all three steps until every test passes.
+[Answers are in solution/](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor/solution).
+
+<details>
+<summary>Answer</summary>
+
+The answer passes the session owner as the first parameter of all three `UserOrdersPage` queries. The handler returns a page instead of the old array.
+Migration 00013 creates the new index and drops the old `user_id` index. `Down` reverses those changes.
+Tied timestamps survive page boundaries; tests check both owners, a new INSERT, and `prev`.
+Every package in the reference solution passed. The following command ran inside `solution`:
+
+</details>
+
+```console
+$ go test ./...
+?   	github.com/abdurahmon27/bozor	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/api	6.606s
+?   	github.com/abdurahmon27/bozor/cmd/bosim	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/dualwrite	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/olchov	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/qaytakod	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/relay	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/sms	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/tekshir	0.502s
+?   	github.com/abdurahmon27/bozor/cmd/tolov	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/worker	0.203s
+?   	github.com/abdurahmon27/bozor/cmd/xatolar	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/yetkazish	0.480s
+ok  	github.com/abdurahmon27/bozor/internal/cursor	(cached)
+ok  	github.com/abdurahmon27/bozor/internal/events	(cached)
+ok  	github.com/abdurahmon27/bozor/internal/idem	0.775s
+ok  	github.com/abdurahmon27/bozor/internal/jobs	2.538s
+ok  	github.com/abdurahmon27/bozor/internal/outbox	1.744s
+ok  	github.com/abdurahmon27/bozor/internal/password	(cached)
+?   	github.com/abdurahmon27/bozor/internal/pgtest	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/retry	(cached)
+?   	github.com/abdurahmon27/bozor/internal/sms	[no test files]
+?   	github.com/abdurahmon27/bozor/internal/smsfake	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/store	2.784s
+ok  	github.com/abdurahmon27/bozor/internal/webhook	(cached)
+```
+
+We also ran `go vet ./...` in the main lesson folder:
+
+```console
+$ go vet ./...
+
+```
+
+It printed nothing. Stop the API with Ctrl+C in its terminal. Then remove this specific lab, including its volume:
+
+```bash
+docker compose down -v
+```
+
+`COMPOSE_PROJECT_NAME=gb906-doc-sol` selects only this project’s container, network, and large seeded volume.
+Next: [GB-9.07 · Cache-aside](/lab/youtube/gb#gb-9-07).
+
+## Sources
+
+- [PostgreSQL 18: LIMIT and OFFSET](https://www.postgresql.org/docs/18/queries-limit.html).
+- [PostgreSQL 18: Row Constructor Comparison](https://www.postgresql.org/docs/18/functions-comparisons.html#ROW-WISE-COMPARISON).
+- [PostgreSQL 18: Indexes and ORDER BY](https://www.postgresql.org/docs/18/indexes-ordering.html), [Multicolumn Indexes](https://www.postgresql.org/docs/18/indexes-multicolumn.html).
+- [PostgreSQL 18: EXPLAIN](https://www.postgresql.org/docs/18/sql-explain.html), [Using EXPLAIN](https://www.postgresql.org/docs/18/using-explain.html), [ANALYZE details](https://www.postgresql.org/docs/18/using-explain.html#USING-EXPLAIN-ANALYZE), [measurement caveats](https://www.postgresql.org/docs/18/using-explain.html#USING-EXPLAIN-CAVEATS), [Release 18](https://www.postgresql.org/docs/18/release-18.html).
+- [PostgreSQL 18: ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html), [generate_series](https://www.postgresql.org/docs/18/functions-srf.html), [transaction time](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT), [timestamp range and precision](https://www.postgresql.org/docs/18/datatype-datetime.html), [visibility map](https://www.postgresql.org/docs/18/storage-vm.html).
+- [PostgreSQL 18: pg_class.reltuples](https://www.postgresql.org/docs/18/catalog-pg-class.html), [count(*) cost](https://www.postgresql.org/docs/18/functions-aggregate.html), [PostgreSQL wiki: Slow Counting](https://wiki.postgresql.org/wiki/Slow_Counting).
+- [Markus Winand: We need tool support for keyset pagination](https://use-the-index-luke.com/no-offset).
+- [Go: encoding/base64](https://pkg.go.dev/encoding/base64), [RawURLEncoding](https://pkg.go.dev/encoding/base64#pkg-variables), [Time.UnixMicro](https://pkg.go.dev/time#Time.UnixMicro), [slices.Reverse](https://pkg.go.dev/slices#Reverse), [RFC 4648 §5](https://www.rfc-editor.org/rfc/rfc4648#section-5), [jq manual](https://jqlang.org/manual/).
+- [GB-9.06: code and recorded outputs](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor), [GB-9.05: replay window](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-05-webhook), [GB-9.03: Idempotency-Key](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency).
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, PostgreSQL 18.7 (`postgres:18-alpine`), goose v3.30.2; 2026-11-30.
+Video measurements are labeled as quotations; all experiments shown were rerun. Timings, buffer state, migration time, and `request_id` vary.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor)
+
+---
+
+← Previous lesson: [GB-9.05](/lab/youtube/gb/gb-9-05/en) · Next lesson: [GB-9.07](/lab/youtube/gb#gb-9-07) → · [All lessons](/lab/youtube/gb)
+
+</div>
