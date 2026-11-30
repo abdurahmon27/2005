@@ -1,0 +1,976 @@
+---
+title: "Transactional outbox: commit the order and message together"
+date: "2026/11/30"
+description: "Reproduce dual-write failures, save events with orders, and prevent duplicate relay effects using consumer event IDs."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-04/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-04"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-04/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-04/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-04"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-9-04) · [Русский](/lab/youtube/gb/gb-9-04/ru) · **English**  
+Lesson GB-9.04 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-04) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-04-outbox)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+bozor saved an order, but the delivery service never learned about it. Why is there no courier record when the order exists?
+
+**One idea:** save the order and its outgoing message in one transaction. A separate process sends the message; the consumer recognizes duplicates by ID.
+
+After this lesson, you can:
+
+- reproduce a crash between two writes in both orders;
+- save an order and its message with one COMMIT;
+- observe duplicate delivery after a relay crash and prevent duplicate effects in the consumer;
+- preserve the order of one order's messages in `Claim`.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| dual write | two writes for one operation without a shared transaction | dual write |
+| transactional outbox and relay | save a message with the business record; a separate process sends it | transactional outbox, message relay |
+| deduplication | a processed message ID prevents a repeated effect | deduplication, idempotent consumer |
+
+An **event** is a message about something that happened. `order.created` says an order was created.
+Helpers: **ordering** means withholding an order's next event until its predecessor is sent; **LISTEN/NOTIFY** signals a waiting relay to wake up.
+
+## Before you start
+
+- [GB-9.03 · Idempotency key](/lab/youtube/gb/gb-9-03/en), [GB-9.01 · Postgres jobs queue](/lab/youtube/gb/gb-9-01/en): track prerequisites; ID and effect, `SKIP LOCKED`, lease, at-least-once delivery.
+- [GB-9.02 · Retry](/lab/youtube/gb/gb-9-02/en), [GB-4.02 · HTTP client](/lab/youtube/gb/gb-4-02/en): timeouts and uncertain outcomes, `Client.Timeout`.
+- [GB-5.02 · Postgres](/lab/youtube/gb/gb-5-02/en), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03/en), [GB-5.04 · Queries](/lab/youtube/gb/gb-5-04/en), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.06 · Migration](/lab/youtube/gb/gb-5-06/en): Compose, tables, `NULL`, pool, goose.
+- [GB-5.07 · Transaction](/lab/youtube/gb/gb-5-07/en), [GB-5.08 · Row locks](/lab/youtube/gb/gb-5-08/en), [GB-5.10 · Orders](/lab/youtube/gb/gb-5-10/en), [GB-6.06 · Authorization](/lab/youtube/gb/gb-6-06/en): `PlaceOrder`, `UpdateNote`, `RowsAffected`, READ COMMITTED.
+- [GB-1.04 · Formatting](/lab/youtube/gb/gb-1-04/en), [GB-1.06 · Loops](/lab/youtube/gb/gb-1-06/en), [GB-1.07 · Functions and errors](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en): `%d`, `\n`, `break`, checking results.
+- [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Interface](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Methods](/lab/youtube/gb/gb-2-05/en), [GB-2.07 · any](/lab/youtube/gb/gb-2-07/en), [GB-2.08 · Errors](/lab/youtube/gb/gb-2-08/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en): foundations for the Go code below.
+- [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/en), [GB-6.04 · Sessions](/lab/youtube/gb/gb-6-04/en), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/en), [GB-7.07 · Pipeline](/lab/youtube/gb/gb-7-07/en): `RawMessage`, `timestamptz`, `WithoutCancel`.
+- [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/en), [GB-8.02 · slog](/lab/youtube/gb/gb-8-02/en), [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03/en), [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04/en), [GB-8.08 · bozor v1](/lab/youtube/gb/gb-8-08/en): environment, logs, signals, and snapshot.
+
+**Recall, GB-9.02:** `POST /sms` timed out. Was the SMS sent? **A)** no · **B)** unknown · **C)** yes.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The request might have completed while its response was delayed. A and C assume an outcome the timeout does not establish.
+Today, the same uncertainty causes events to be resent.
+
+</details>
+
+**Environment.** Work in `go-backend-uz/lessons/gb-9-04-outbox`. You need Go, Bash, Docker Compose, and three terminals; Playground cannot run this external Postgres experiment.
+
+Create a separate lab without changing repository files: project `gb904-doc-sol`, Postgres `15594`, delivery service `18795`.
+The video uses `gb904`, `5594`, and `8795`. These ports must be free. Set the following environment in each terminal.
+`LAB_DIR` is the course folder; `LAB` holds temporary files. For this local experiment, `trust` enables passwordless connections; the port binds to loopback.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export LAB=/tmp/gb904-doc-sol LAB_DIR="$PWD"
+export COMPOSE_PROJECT_NAME=gb904-doc-sol COMPOSE_FILE="$LAB/compose.yaml"
+export DATABASE_URL='postgres://bozor@127.0.0.1:15594/bozor?sslmode=disable'
+mkdir -p "$LAB"
+cat > "$COMPOSE_FILE" <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_DB: bozor
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PGUSER: bozor
+      PGDATABASE: bozor
+    ports:
+      - '127.0.0.1:15594:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ${LAB_DIR}/holat.sql:/lab/holat.sql:ro
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'bozor', '-d', 'bozor']
+      interval: 1s
+      retries: 30
+volumes:
+  pgdata:
+YAML
+docker compose up -d --wait db
+```
+
+`mkdir -p` creates the temporary folder; `cat` writes a separate Compose file. `COMPOSE_FILE` and `COMPOSE_PROJECT_NAME` direct every Compose command to this project.
+`-d --wait db` starts only the database in the background and waits for readiness. The `pgdata` volume belongs to this project; `holat.sql` is mounted read-only.
+`GOTOOLCHAIN` selects the version; `CGO_ENABLED=0` builds without gcc. `DATABASE_URL` contains no secret.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+$ docker compose exec -T db psql -Atc 'SHOW server_version'
+18.7
+```
+
+`exec -T db` runs inside the container without a TTY. `psql -Atc` prints SQL output without headings. All subsequent outputs are our own runs from 2026-11-30.
+
+```console
+$ go build ./...
+$ go run ./_video/tayyorla
+```
+
+Both commands printed nothing. `go build ./...` checks the packages and populates the build cache.
+`tayyorla` (prepare) applies migrations through goose, executes `seed.sql`, and drops existing `deliveries` and `processed_events` tables.
+Run it only against your experiment database. Initial orders are 41 and 42.
+The migration is `00010`: `00009_idempotency_keys.sql` from GB-9.03 is also present; `00010_outbox.sql` follows it.
+
+## Two writes: either order can break
+
+The delivery service accepts JSON through `POST /events` and writes to `deliveries`. `yetkazish` means delivery and names this simulated service.
+Logically it is another service; in the lab, both services use separate tables in one Postgres instance. This lets `holat.sql` count both.
+`deliveries.order_id` deliberately lacks `UNIQUE`: we want to observe the duplicate effect. No actual courier is dispatched; only a record is created.
+
+Start it in the first terminal. `-addr` selects the address and port; `-dedup=false` disables duplicate recognition.
+
+```console
+$ go run ./cmd/yetkazish -addr 127.0.0.1:18795 -dedup=false
+yetkazish: 127.0.0.1:18795 tinglayapti · dedup=false
+```
+
+In the second terminal, `cmd/dualwrite` runs its `commitThenPublish` method. The complete method follows; imports and other methods are in the course folder:
+
+```go
+func (d *demo) commitThenPublish(ctx context.Context) error {
+	tx, err := d.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	o, err := store.WriteOrder(ctx, tx, jasur, note, items)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil { // 1-yozuv: Postgres
+		return err
+	}
+	fmt.Printf("buyurtma %d: COMMIT\n", o.ID)
+	d.crash()                                              // -oldir: shu yerda
+	if err := d.pub.Publish(ctx, created(o)); err != nil { // 2-yozuv: yetkazish
+		return err
+	}
+	fmt.Println("event yuborildi")
+	return nil
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1 | `d *demo`, `ctx`, `error` | pointer receiver for demonstration state, context, and error result |
+| 2–6 | `Begin`, error check, `defer Rollback` | opens a transaction; returns on error; schedules rollback on exit |
+| 7–10 | `WriteOrder` | writes `orders`, stock, and `order_items` through this `tx`; does not COMMIT |
+| 11–13 | `Commit` | commits writes in the first system |
+| 14 | `Printf` | prints `o.ID` through `%d`; `\n` ends the line |
+| 15 | `d.crash()` | terminates this process with SIGKILL when `-oldir` is enabled |
+| 16–18 | `Publish(ctx, created(o))` | constructs the order event and sends it over HTTP; returns an error on failure |
+| 19–21 | `Println`, `return nil`, `}` | prints the send confirmation and completes the method successfully |
+
+`demo` contains `pool`, publisher `pub`, and flag `kill`. `jasur` is the course fixture's user ID, `2`.
+`note` is the delivery note; `items` contains one apple. `created(o)` constructs an event without an outbox row, so its ID is `0`.
+For now, we send this path to the service with deduplication disabled.
+
+**Predict:** COMMIT succeeds, then SIGKILL before Publish. `holat.sql` prints the order count and delivery count.
+**A)** `0 | 0` · **B)** `1 | 0` · **C)** `1 | 1`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** A committed order is retained; Publish did not run. A loses the COMMIT too; C counts a POST that never happened.
+
+</details>
+
+```console
+$ go run ./cmd/dualwrite -url http://127.0.0.1:18795/events -yol commit-publish -oldir; echo "kod: $?"
+buyurtma 43: COMMIT
+signal: killed
+kod: 1
+$ docker compose exec -T db psql -v id=43 -f /lab/holat.sql
+ buyurtma | yetkazish 
+----------+-----------
+        1 |         0
+(1 row)
+```
+
+`-yol` selects the path; `-oldir` enables the artificial crash point. `-url` changes the delivery address.
+`echo "kod: $?"` prints the previous `go run` exit code. `go run` reports `signal: killed` for its child and returns `1`.
+This is not a compiler error. SIGKILL cannot be caught; deferred functions do not run. The order is saved, but the message was not sent.
+`psql -v id=43` supplies the SQL parameter; `-f /lab/holat.sql` runs the counting file. `(1 row)` means one output row.
+
+Now reverse the writes. The changed order in `publishThenCommit` is Publish first, COMMIT second; here is the complete method:
+
+```go
+func (d *demo) publishThenCommit(ctx context.Context) error {
+	tx, err := d.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	o, err := store.WriteOrder(ctx, tx, jasur, note, items)
+	if err != nil {
+		return err
+	}
+	if err := d.pub.Publish(ctx, created(o)); err != nil { // 1-yozuv: yetkazish servisi
+		return err
+	}
+	fmt.Printf("buyurtma %d: event yuborildi\n", o.ID)
+	d.crash()                              // -oldir: shu yerda, COMMIT'dan oldin
+	if err := tx.Commit(ctx); err != nil { // 2-yozuv: Postgres
+		return err
+	}
+	fmt.Println("COMMIT")
+	return nil
+}
+```
+
+The new sequence: lines 11–13 POST, line 14 prints the send confirmation, and line 15 is the crash point.
+The process might never reach COMMIT on lines 16–18. Other lines perform the same work as in the previous method.
+
+**Predict:** Publish succeeds, then SIGKILL before COMMIT. **A)** `0 | 0` · **B)** `0 | 1` · **C)** `1 | 1`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Delivery wrote its record, but the order transaction never committed. A assumes rollback reaches the external service; C assumes COMMIT happened.
+
+</details>
+
+```console
+$ go run ./cmd/dualwrite -url http://127.0.0.1:18795/events -yol publish-commit -oldir; echo "kod: $?"
+buyurtma 44: event yuborildi
+signal: killed
+kod: 1
+$ docker compose exec -T db psql -v id=44 -f /lab/holat.sql
+ buyurtma | yetkazish 
+----------+-----------
+        0 |         1
+(1 row)
+```
+
+When the connection closes, Postgres rolls back the open transaction. ID `44` is not reused: sequence values are not reclaimed by rollback.
+This is a **dual write**: two writes without one shared transaction. An ordinary retry policy cannot resume unsaved work in a dead process.
+
+| Path | Before the crash | After the crash |
+|---|---|---|
+| COMMIT → Publish | order saved | event not delivered |
+| Publish → COMMIT | event accepted | order rolled back |
+
+## Order and event in one COMMIT
+
+The message must also be written to the same database. **Transactional outbox** puts the event and business record in one transaction.
+External HTTP does not happen inside this transaction. A **relay** is a separate process that reads the outbox and then sends messages.
+This is the solution described in the [transactional outbox pattern](https://microservices.io/patterns/data/transactional-outbox.html).
+
+The table and index from `migrations/00010_outbox.sql`:
+
+```sql
+CREATE TABLE outbox (
+    id         bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    order_id   bigint      NOT NULL,
+    type       text        NOT NULL,
+    payload    jsonb       NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    sent_at    timestamptz
+);
+CREATE INDEX outbox_unsent_idx ON outbox (order_id, id) WHERE sent_at IS NULL;
+```
+
+| Line | Meaning |
+|---|---|
+| 1, 8 | start and end the table definition |
+| 2 | `bigint` event ID; `IDENTITY` generates it, `PRIMARY KEY` enforces uniqueness |
+| 3 | `order_id`: the order this event belongs to |
+| 4 | `type`: `order.created` or `order.note_changed` |
+| 5 | `payload`: event data stored as `jsonb` |
+| 6 | `created_at`: defaults to `now()`, the transaction start time |
+| 7 | `sent_at`: a committed database marker for sending; initially `NULL` |
+| 9 | a partial index on `(order_id, id)` for rows where `sent_at IS NULL` |
+
+Do not read `NULL` as “HTTP has never happened”: the relay can crash after POST.
+The claim technique is the same as GB-9.01; order events have a separate table.
+
+The complete `PlaceOrder` method from `internal/store/orders.go`:
+
+```go
+func (s *Store) PlaceOrder(ctx context.Context, userID int64, claim *idem.Claim, note string, items []OrderItem) (Order, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Order{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	o, err := WriteOrder(ctx, tx, userID, note, items)
+	if err != nil {
+		return Order{}, err
+	}
+	// GB-9.04: event — buyurtma bilan bitta transaction'da. Uni relay (cmd/relay) yetkazish servisiga yuboradi.
+	err = outbox.Add(ctx, tx, o.ID, events.OrderCreated,
+		events.Created{UserID: userID, Total: o.Total, Note: note})
+	if err != nil {
+		return Order{}, err
+	}
+	// GB-9.01: chek — job, buyurtma bilan bitta transaction'da: ikkalasi yoki hech biri.
+	err = jobs.Enqueue(ctx, tx, "chek", jobs.Receipt{OrderID: o.ID})
+	if err != nil {
+		return Order{}, err
+	}
+	// GB-9.03: javob kalit bilan, shu transaction'da: buyurtma bor — javobi ham bor.
+	if claim != nil {
+		resp, err := idem.Created(o)
+		if err != nil {
+			return Order{}, err
+		}
+		if err := claim.Finish(ctx, tx, resp); err != nil {
+			return Order{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Order{}, err
+	}
+	return o, nil
+}
+```
+
+New lines: 13–14 call `outbox.Add` with this exact `tx`; it does not open a separate transaction through `pool`.
+`Created{UserID, Total, Note}` contains the owner, total in tiyin, and note. `events.OrderCreated` is `"order.created"`.
+Lines 15–17 return an error. Lines 19–22 enqueue the `chek` (receipt) job. Lines 24–32 also save the response when the GB-9.03 `claim` exists.
+`idem.Created(o)` constructs the response; `claim.Finish(ctx, tx, resp)` saves it in this transaction. The demo passes `nil`, skipping this block.
+Lines 33–35 perform the single COMMIT; 36–37 return the order and close the method. The line 1 parameter `claim *idem.Claim` represents the optional idempotency result.
+Lines 1–12 are the existing `Begin` → `WriteOrder` → error check; comments and closing braces separate the blocks.
+`UpdateNote` also saves `order.note_changed` together with the address update in its own transaction.
+
+| Transaction state | `orders` | `outbox` | `jobs` |
+|---|---|---|---|
+| no COMMIT | new record uncommitted | new event uncommitted | new job uncommitted |
+| COMMIT succeeds | order exists | event exists | receipt job exists |
+
+**Predict:** `-yol outbox -oldir`: COMMIT, then SIGKILL; the relay starts later.
+**A)** event lost · **B)** event waits in the database, then the relay sends it · **C)** event immediately reached delivery.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The event was saved with the order. A ignores the outbox row; C counts a relay that has not run yet.
+
+</details>
+
+```console
+$ go run ./cmd/dualwrite -url http://127.0.0.1:18795/events -yol outbox -oldir; echo "kod: $?"
+buyurtma 45: COMMIT (event outbox'da)
+signal: killed
+kod: 1
+$ docker compose exec -T db psql -c 'SELECT id, order_id, type, sent_at FROM outbox'
+ id | order_id |     type      | sent_at 
+----+----------+---------------+---------
+  1 |       45 | order.created | 
+(1 row)
+```
+
+Event `1`, order `45`, empty `sent_at`. The order process died, but the database retained the information needed to send the message.
+
+## Relay: claim, POST, mark, COMMIT
+
+Now a process must resume sending. `cmd/relay` repeatedly calls `outbox.Relay.Once`.
+`-batch` defaults to `10`; `-listen=true` enables wakeups for new-event signals. That helper mechanism appears in “Going deeper.”
+
+The complete `internal/outbox/outbox.go` file follows. `Add` performs the write above, `Claim` claims rows, `Once` sends them, and `Cleanup` removes old rows.
+
+```go filename="internal/outbox/outbox.go" showLineNumbers
+// Package outbox — transactional outbox (GB-9.04).
+//
+// Muammo (dual write): buyurtma Postgres'ga, event esa boshqa servisga ketadi — ikki tizim, umumiy transaction yoʻq.
+// Qaysi tartibda yozmang, jarayon ikkisining orasida oʻlsa, bittasi bor, ikkinchisi yoʻq (cmd/dualwrite).
+//
+// Yechim: event ham Postgres'ga, buyurtma bilan BITTA transaction'da, outbox jadvaliga yoziladi (Add). Keyin alohida
+// jarayon — relay (Relay.Once, cmd/relay) — yuborilmagan event'larni oladi, qabul qiluvchiga yuboradi va sent_at'ni
+// qoʻyadi. Yuborish va belgilash orasida relay oʻlsa, event yana yuboriladi: kafolat at-least-once, demak qabul
+// qiluvchi takrorni event ID boʻyicha tashlab yuboradi (cmd/yetkazish: processed_events).
+//
+// Manba: microservices.io, «Pattern: Transactional outbox» — https://microservices.io/patterns/data/transactional-outbox.html
+package outbox
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/events"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Channel — LISTEN/NOTIFY kanali. Add COMMIT'dan keyin relay'ni uygʻotadi; bu faqat kechikishni qisqartiradi,
+// yetkazish kafolati — outbox jadvali (xabar yoʻqolsa ham, relay keyingi soʻrovda oladi).
+const Channel = "outbox"
+
+// Add tx ichida yangi event yozadi. tx oladi, pool emas: event uni yaratgan yozuv (buyurtma) bilan birga COMMIT
+// boʻladi yoki birga bekor boʻladi. payload JSON'ga aylantiriladi (pgx jsonb uchun json.Marshal qiladi).
+// NOTIFY ham shu transaction'niki: Postgres uni faqat COMMIT'dan keyin yetkazadi, ROLLBACK'da — yoʻq.
+func Add(ctx context.Context, tx pgx.Tx, orderID int64, typ string, payload any) error {
+	_, err := tx.Exec(ctx,
+		"INSERT INTO outbox (order_id, type, payload) VALUES ($1, $2, $3)", orderID, typ, payload)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "NOTIFY "+Channel)
+	return err
+}
+
+// Claimed — relay olgan event va uni yozgan transaction boshlangan vaqt (kechikishni oʻlchash uchun).
+type Claimed struct {
+	events.Event
+	CreatedAt time.Time
+}
+
+// Claim n tagacha yuborilmagan event'ni id tartibida oladi va ularni tx'ga qulflaydi (FOR UPDATE SKIP LOCKED,
+// GB-9.01): boshqa relay ularni shu paytda olmaydi, oʻtkazib yuboradi. Qulf tx tugaguncha turadi: relay oʻlsa,
+// ulanish uziladi, Postgres tx'ni bekor qiladi va qulf yechiladi — event'lar yana olinadi.
+//
+// TARTIB (vazifa, TASK.md): bitta buyurtmaning event'lari yaratilgan tartibda ketishi kerak. Hozir Claim
+// buyurtmaning keyingi event'ini ham oladi, oldingisi hali yuborilmagan (yoki boshqa relay'da qulflangan) boʻlsa ham.
+func Claim(ctx context.Context, tx pgx.Tx, n int) ([]Claimed, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id, order_id, type, payload, created_at FROM outbox
+		WHERE sent_at IS NULL
+		ORDER BY id LIMIT $1
+		FOR UPDATE SKIP LOCKED`, n)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Claimed, error) {
+		var c Claimed
+		var payload []byte
+		err := row.Scan(&c.ID, &c.OrderID, &c.Type, &payload, &c.CreatedAt)
+		c.Payload = json.RawMessage(payload)
+		return c, err
+	})
+}
+
+// Publisher — event'ni qabul qiluvchiga yetkazadi (events.Publisher; testlarda soxtasi).
+type Publisher interface {
+	Publish(ctx context.Context, e events.Event) error
+}
+
+// Relay — outbox'dan event'larni olib, yuboradigan jarayonning yadrosi (cmd/relay).
+type Relay struct {
+	Pool  *pgxpool.Pool
+	Pub   Publisher
+	Batch int // bitta Once'da koʻpi bilan shuncha event
+
+	// AfterPublish — faqat sinov uchun (cmd/relay -oldir, testlar): yuborishdan keyin, sent_at yozilishidan oldin
+	// chaqiriladi. Ishlab turgan relay'da nil.
+	AfterPublish func(events.Event)
+	// Sent — har yuborilgan event'dan keyin (log uchun); nil boʻlishi mumkin.
+	Sent func(Claimed)
+}
+
+// Once bitta tsikl: transaction ochadi, event'larni oladi (Claim), har birini yuboradi va sent_at qoʻyadi, COMMIT.
+// Yuborish xato bersa, qolganlari keyingi safarga qoladi (shu batch ichida tartib saqlansin): shu paytgacha yuborilganlar COMMIT
+// boʻladi, xato qaytadi. Nechta event yuborilganini qaytaradi.
+func (r *Relay) Once(ctx context.Context) (int, error) {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	evs, err := Claim(ctx, tx, r.Batch)
+	if err != nil {
+		return 0, err
+	}
+	sent := 0
+	var pubErr error
+	for _, e := range evs {
+		if pubErr = r.Pub.Publish(ctx, e.Event); pubErr != nil {
+			break // keyingilari kutadi: shu event'dan oldin ketmasin
+		}
+		if r.AfterPublish != nil {
+			r.AfterPublish(e.Event) // sinov: -oldir shu yerda
+		}
+		_, err = tx.Exec(ctx, "UPDATE outbox SET sent_at = now() WHERE id = $1", e.ID)
+		if err != nil {
+			return 0, err
+		}
+		sent++
+		if r.Sent != nil {
+			r.Sent(e)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return sent, pubErr
+}
+
+// Cleanup yuborilganiga keep'dan koʻp vaqt oʻtgan event'larni oʻchiradi (outbox cheksiz oʻsmasin). Yuborilmaganlarga
+// tegmaydi. processed_events saqlanish muddati takror kelishi mumkin boʻlgan butun oynani qoplasin; keepning oʻzi yetarli emas.
+func Cleanup(ctx context.Context, pool *pgxpool.Pool, keep time.Duration) (int64, error) {
+	tag, err := pool.Exec(ctx,
+		"DELETE FROM outbox WHERE sent_at < now() - $1::interval", keep)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–11 | package comments | problem, solution, and source |
+| 12–22 | `package`, `import` | context, JSON, time, events, pgx transactions, and pool types |
+| 24–26 | `Channel` | constant notification channel name |
+| 28–39 | `Add` | inserts through `tx.Exec`; passes `$1…$3` separately; returns on error; executes `NOTIFY` in the same transaction |
+| 41–45 | `Claimed` | embeds `Event` and adds `CreatedAt`; promoted event fields are accessible as `c.ID` |
+| 47–58 | `Claim`, SQL | takes up to `n` unmarked rows in ID order and locks them until the transaction ends |
+| 59–61 | `if err != nil` | returns no result on a query error |
+| 62–68 | `CollectRows` | callback per row; `Scan(&...)` fills five columns in order; converts JSON `[]byte` to `RawMessage` |
+| 71–74 | `Publisher` | interface requiring one `Publish` method |
+| 76–87 | `Relay` | `Pool`, `Pub`, `Batch`; test callback `AfterPublish`; log callback `Sent` |
+| 89–101 | `Once`, `Begin`, `Claim` | opens one transaction, schedules rollback, claims a batch, returns errors |
+| 102–107 | `sent`, `pubErr`, `for`, `break` | counts sends; one failed POST stops sending the remainder of this batch |
+| 108–110 | `AfterPublish` | calls the test hook if non-nil; `-oldir` kills the process here |
+| 111–115 | `UPDATE`, `sent++` | writes `sent_at` by event ID; an error prevents commit; increments the send count |
+| 116–118 | `Sent` | log callback, called before COMMIT |
+| 120–124 | `Commit`, `return` | commits all markers; returns the send count and Publish error |
+| 126–135 | `Cleanup` | deletes rows with old send markers; `RowsAffected()` returns the deletion count |
+
+`_` discards an unwanted result. `pgx.CollectRows` collects records and closes `rows`.
+`&` supplies writable field addresses to `Scan`; `*pgxpool.Pool` is a pointer to the pool. These are the Go rules from GB-2 and GB-5.
+
+`FOR UPDATE SKIP LOCKED` skips rows another relay locked without waiting. This relay writes no lease: row locks remain held during HTTP.
+`Publish` sends JSON to `POST /events`. `http.Client{Timeout: 2 * time.Second}` limits the call; a non-2xx response is an error.
+Ten POSTs give a batch an HTTP wait budget of roughly 20 seconds. This is not a strict transaction deadline: SQL and COMMIT also take time.
+`context.WithoutCancel(ctx)` prevents a signal from canceling a started batch; this code has no separate SQL deadline.
+
+| Step | Lock | `sent_at` on another connection | Consumer |
+|---|---|---|---|
+| Claim | held by relay | `NULL` | not received yet |
+| POST succeeds | held by relay | `NULL` | effect saved |
+| UPDATE, before COMMIT | held by relay | `NULL` | effect exists |
+| COMMIT | released | marker visible | effect exists |
+| SIGKILL after POST | released after connection closes | `NULL` | effect may already exist |
+
+Complete the second part of the earlier prediction: start the relay in the second terminal and press Ctrl+C after it sends the event.
+These are our complete logs; automation sent SIGINT to the process group instead of Ctrl+C, so no `^C` was printed.
+
+```console
+$ go run ./cmd/relay -url http://127.0.0.1:18795/events
+{"time":"2026-11-30T16:41:21.923620279+05:00","level":"INFO","msg":"relay ishga tushdi","url":"http://127.0.0.1:18795/events","listen":true}
+{"time":"2026-11-30T16:41:21.930272749+05:00","level":"INFO","msg":"event yuborildi","event":1,"type":"order.created","order_id":45,"kechikish":"631ms"}
+{"time":"2026-11-30T16:41:23.778856852+05:00","level":"INFO","msg":"relay toʻxtadi"}
+$ docker compose exec -T db psql -v id=45 -f /lab/holat.sql
+ buyurtma | yetkazish 
+----------+-----------
+        1 |         1
+(1 row)
+```
+
+`event yuborildi` means “event sent”: the HTTP call succeeded. The log alone does not prove the relay transaction committed.
+`kechikish` (delay) measures from `created_at` to the log after POST returns; `now()` records the transaction start.
+This run shows `631ms`; the README's `174ms` is quoted from an earlier run, not reproduced as that exact value here.
+
+## A relay crash delivers an event again
+
+**Predict:** new order `46`, event `2`. The relay crashes after POST but before writing `sent_at`, then restarts.
+How many deliveries occur? **A)** `0` · **B)** `1` · **C)** `2`.
+
+<details>
+<summary>Answer</summary>
+
+**C.** The first POST has an effect, but no marker. The next relay claims the same event again. A and B ignore uncertainty between the two systems.
+
+</details>
+
+Each ordinary relay below is stopped with Ctrl+C after the event. The `-oldir` relay terminates itself.
+
+```console
+$ go run ./cmd/dualwrite -yol outbox
+buyurtma 46: COMMIT (event outbox'da)
+$ go run ./cmd/relay -url http://127.0.0.1:18795/events -oldir; echo "kod: $?"
+{"time":"2026-11-30T16:41:24.34888044+05:00","level":"INFO","msg":"relay ishga tushdi","url":"http://127.0.0.1:18795/events","listen":true}
+signal: killed
+kod: 1
+$ docker compose exec -T db psql -c 'SELECT id, order_id, sent_at FROM outbox WHERE id = 2'
+ id | order_id | sent_at 
+----+----------+---------
+  2 |       46 | 
+(1 row)
+$ go run ./cmd/relay -url http://127.0.0.1:18795/events
+{"time":"2026-11-30T16:41:24.649496789+05:00","level":"INFO","msg":"relay ishga tushdi","url":"http://127.0.0.1:18795/events","listen":true}
+{"time":"2026-11-30T16:41:24.658924822+05:00","level":"INFO","msg":"event yuborildi","event":2,"type":"order.created","order_id":46,"kechikish":"493ms"}
+{"time":"2026-11-30T16:41:26.502179504+05:00","level":"INFO","msg":"relay toʻxtadi"}
+$ docker compose exec -T db psql -v id=46 -f /lab/holat.sql
+ buyurtma | yetkazish 
+----------+-----------
+        1 |         2
+(1 row)
+```
+
+Accumulated output from the same first-terminal session; do not start the command again:
+
+```console
+$ go run ./cmd/yetkazish -addr 127.0.0.1:18795 -dedup=false
+yetkazish: 127.0.0.1:18795 tinglayapti · dedup=false
+qabul: order.created · buyurtma 44
+qabul: event 1 · order.created · buyurtma 45
+qabul: event 2 · order.created · buyurtma 46
+qabul: event 2 · order.created · buyurtma 46
+```
+
+`qabul` means accepted. Event `2` was accepted twice, creating two delivery records.
+This is the **at-least-once** delivery model: duplicates are possible.
+The outbox retains a committed event for retry. Eventual delivery requires retained database data, a running relay, and a consumer that eventually accepts it.
+A permanently rejected event stays in the table; this code does not discard it automatically.
+
+## Consumer: ID and effect in one transaction
+
+We could not make HTTP and the relay database atomic. The consumer must now prevent the same event's effect from being applied again.
+**Deduplication** remembers the event ID and discards duplicates. This is the [idempotent consumer](https://microservices.io/patterns/communication-style/idempotent-consumer.html) pattern.
+In GB-9.03 the client supplied the key; here it is `outbox.id`.
+
+The table created at startup by `cmd/yetkazish/main.go`:
+
+```sql
+CREATE TABLE IF NOT EXISTS processed_events (
+    event_id     bigint      PRIMARY KEY,
+    processed_at timestamptz NOT NULL DEFAULT now()
+)
+```
+
+Line 1 uses `IF NOT EXISTS` to create only a missing table. Line 2 prevents the same ID from being inserted twice.
+Line 3 records the processing transaction's start time; line 4 closes the definition.
+IDs must be unique across the source. With multiple independent sources, use a key such as `(source, event_id)`.
+
+The complete `handle` method from that file:
+
+```go
+func (c *consumer) handle(ctx context.Context, e events.Event) (dup bool, err error) {
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	if c.dedup {
+		tag, err := tx.Exec(ctx,
+			"INSERT INTO processed_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING", e.ID)
+		if err != nil {
+			return false, err
+		}
+		if tag.RowsAffected() == 0 {
+			return true, nil // bu event allaqachon qayta ishlangan
+		}
+	}
+	if err := apply(ctx, tx, e); err != nil {
+		return false, err
+	}
+	return false, tx.Commit(ctx)
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1 | `(dup bool, err error)` | returns a duplicate flag and error |
+| 2–6 | `Begin`, check, `defer Rollback` | one transaction for the ID and effect |
+| 7–12 | `if c.dedup`, `INSERT` | attempts to record the ID; `ON CONFLICT DO NOTHING` inserts nothing for a duplicate key; other errors return |
+| 13–16 | `RowsAffected() == 0` | duplicate; does not call `apply`; returns `true, nil` |
+| 17–19 | `apply` | writes the new event's effect in this transaction |
+| 20–21 | `Commit` | commits the ID and effect together |
+
+`apply` INSERTs into `deliveries` for `order.created` and UPDATEs the address for `order.note_changed`.
+`serveEvent` returns `200 OK` for success and duplicates. With deduplication enabled, an ID of `0` returns `422`.
+That is why the two paths without an outbox used `-dedup=false`.
+
+Stop the old service in the first terminal with Ctrl+C and restart with deduplication enabled:
+
+```console
+$ go run ./cmd/yetkazish -addr 127.0.0.1:18795
+yetkazish: 127.0.0.1:18795 tinglayapti · dedup=true
+```
+
+**Predict:** order `47`, event `3`, again POST → SIGKILL → relay restart. How many delivery records?
+**A)** `0` · **B)** `1` · **C)** `2`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The first request commits the ID and effect. A duplicate ID conflicts, so `apply` does not run. A loses the first acceptance; C ignores deduplication.
+
+</details>
+
+```console
+$ go run ./cmd/dualwrite -yol outbox
+buyurtma 47: COMMIT (event outbox'da)
+$ go run ./cmd/relay -url http://127.0.0.1:18795/events -oldir; echo "kod: $?"
+{"time":"2026-11-30T16:41:29.011526184+05:00","level":"INFO","msg":"relay ishga tushdi","url":"http://127.0.0.1:18795/events","listen":true}
+signal: killed
+kod: 1
+$ go run ./cmd/relay -url http://127.0.0.1:18795/events
+{"time":"2026-11-30T16:41:29.174914996+05:00","level":"INFO","msg":"relay ishga tushdi","url":"http://127.0.0.1:18795/events","listen":true}
+{"time":"2026-11-30T16:41:29.181326328+05:00","level":"INFO","msg":"event yuborildi","event":3,"type":"order.created","order_id":47,"kechikish":"358ms"}
+{"time":"2026-11-30T16:41:31.033622986+05:00","level":"INFO","msg":"relay toʻxtadi"}
+$ docker compose exec -T db psql -v id=47 -f /lab/holat.sql
+ buyurtma | yetkazish 
+----------+-----------
+        1 |         1
+(1 row)
+$ docker compose exec -T db psql -c 'SELECT event_id FROM processed_events ORDER BY event_id'
+ event_id 
+----------
+        3
+(1 row)
+```
+
+Output from the same first-terminal session, through event `3`:
+
+```console
+$ go run ./cmd/yetkazish -addr 127.0.0.1:18795
+yetkazish: 127.0.0.1:18795 tinglayapti · dedup=true
+qabul: event 3 · order.created · buyurtma 47
+takror: event 3 · oʻtkazib yuborildi
+```
+
+`takror` means duplicate; `oʻtkazib yuborildi` means skipped: the effect was not written again. This does not guarantee one network delivery.
+
+| Arrival | `processed_events` | `deliveries` | HTTP |
+|---|---|---|---|
+| first event `3` | inserts ID `3` | one new row | `200` |
+| event `3` again | conflict, no new row | unchanged | `200` |
+| first transaction rolls back | ID rolls back too | effect rolls back too | relay retries |
+
+**Mid-lesson question:** `apply` and COMMIT succeeded, but the ID is to be written in another transaction. The process dies between them.
+**A)** duplicate discarded · **B)** event effect applied again · **C)** event lost.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The effect exists, but the deduplication marker does not. A resent event is treated as new. This is a dual write even within one database.
+Writing the ID separately first is also wrong: a crash can make unfinished work look like a duplicate.
+The fix is one COMMIT for ID and effect; a duplicate does not apply the effect again.
+
+</details>
+
+## Ordering events for one order
+
+Deduplication does not preserve ordering. If `order.note_changed` arrives first, `UPDATE deliveries` cannot find the row yet.
+SQL reports no error, but the new address is lost. Other orders should still make progress independently.
+
+| Step | Relay A | Relay B | Delivery |
+|---|---|---|---|
+| 1 | `-batch 1`: locks created | — | no row yet |
+| 2 | slow POST | skips created, claims note_changed | UPDATE 0 |
+| 3 | created arrives | — | INSERT with old note |
+
+This is a conceptual state table, not a log from an additional HTTP run. `-batch 1` makes it explicit that A locks only the earlier event.
+If A locked both events in one batch, B would skip both.
+The task is to exclude an event whenever an earlier unsent event exists for the same order.
+`NOT EXISTS` is true when the inner SELECT finds no rows; `o` names the outer row, and `prev` names an earlier row in the same table.
+In `SELECT 1`, the row's existence matters, not its value.
+
+`UpdateNote` locks the orders row, serializing writes for this order; event ID ordering relies on that in this code.
+The solution fixes the relays' claim order. Work continuing on a server after a timeout, or delayed duplicates, may also require consumer version checks.
+
+## Cleaning up sent events
+
+`Cleanup` above deletes only rows matching `sent_at < now() - $1::interval`.
+`keep` is a `time.Duration`; `$1::interval` maps it to a Postgres interval; the default `-saqlash` is seven days.
+`NULL < ...` is not true, so unsent events remain. The relay cleans up at startup and then on roughly hourly checks.
+
+| Row | `sent_at` | Seven-day Cleanup |
+|---|---|---|
+| unsent | `NULL` | retained |
+| recently sent | now | retained |
+| old sent event | eight days ago | deleted |
+
+Retention for `processed_events` must cover the entire period in which a duplicate may arrive.
+The course consumer does not clean this table automatically. The `Cleanup` comment reflects this rule: `keep` alone is not a sufficient criterion.
+For example, deleting a deduplication ID while retaining an event that can still be resent allows a repeated effect.
+
+## Going deeper (optional): LISTEN/NOTIFY reduces latency
+
+With periodic polling, the relay waits for `-har 1s`. After INSERT, `Add` executes `NOTIFY outbox` in the same transaction.
+The relay registers through `LISTEN outbox` on a separate connection; pgx `WaitForNotification` waits for a signal or timeout.
+A notification is not delivered before the sender commits. This does not mean the application wakes at the instant of COMMIT; listener transactions and the network also matter.
+A disconnected relay session does not receive a stored notification on reconnection. Periodic polling remains; the event stays in the table.
+
+| State | NOTIFY | Next action |
+|---|---|---|
+| transaction rolls back | not delivered | no new event either |
+| COMMIT, relay listening | signal delivered | checks the table |
+| COMMIT, relay offline | no signal reaches it | checks the table when restarted |
+
+The measurement created five orders per mode while the relay was running, with 0.1–0.9 seconds between them.
+Numbers come from `kechikish`: transaction start through the log after HTTP returns.
+
+| Mode | Frozen video run, ms | Our run, ms |
+|---|---|---|
+| `-listen=false` | 1010, 41, 574, 104, 908 | 44, 799, 362, 732, 862 |
+| `-listen=true` | 13, 13, 14, 13, 13 | 18, 13, 24, 21, 43 |
+
+Video numbers are quoted from `_video/relay-listen-*.txt`; the right column was remeasured. `14 ms` is not a guaranteed deadline.
+`go run` startup and machine load change the result. Our polling range was 44–862 ms; LISTEN was 13–43 ms.
+
+To repeat, keep the service running with deduplication enabled and stop other relays. Start the relay for each mode in the third terminal:
+
+```bash
+go run ./cmd/relay -url http://127.0.0.1:18795/events -listen=false
+go run ./cmd/relay -url http://127.0.0.1:18795/events -listen=true
+```
+
+These are successive experiments: stop the first with Ctrl+C before starting the second.
+While each runs, execute `go run ./cmd/dualwrite -yol outbox` five times in the second terminal, 0.1–0.9 seconds apart.
+After the initial experiment, these are orders 48–57 and events 4–13.
+
+## Common mistakes
+
+1. **Treating sequential COMMIT and POST as atomic.** Both broken methods appear in “Two writes.”
+   Real symptoms are `1 | 0` and `0 | 1`; the program reports `signal: killed`.
+   The first number counts orders, the second delivery records. Fix: insert the event in the `PlaceOrder` transaction.
+2. **Reading `sent_at IS NULL` as “never sent.”** Event `2` in “A relay crash” is the counterexample.
+   Fix: consumer deduplication by ID; the relay marker alone is insufficient.
+3. **Committing ID separately from effect.** The mid-lesson question shows the silent bug: duplicate effects or skipped unfinished work.
+   Fix: the single transaction in `handle`.
+4. **Assuming `ORDER BY id` orders all relays.** A locked predecessor can be skipped.
+   The real test below exposes this omission in `outbox_test.go`, line 113.
+
+```console
+$ go test ./internal/outbox
+--- FAIL: TestClaimOrder (0.19s)
+    outbox_test.go:113: bitta relay: Claim [1 2 3] qaytardi, kutilgan [1 3]: event 2 (buyurtma 41) event 1 yuborilmaguncha olinmasligi kerak — aks holda tartib buziladi (TASK.md)
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/outbox	1.399s
+FAIL
+```
+
+`FAIL` means the check failed. The message requires `[1 3]` instead of `[1 2 3]`: event `2` must wait.
+This is the expected starter failure; keep the test. Add a `NOT EXISTS` condition in `Claim` to check for an earlier unsent event.
+Durations depend on machine load; the earlier recorded test took `0.10s`, our run `0.19s`.
+
+## Check yourself
+
+1. COMMIT → crash → POST never runs. What is lost?
+
+<details>
+<summary>Answer</summary>
+
+The work of sending the event externally. The order exists, but no delivery record does; without an outbox there is no saved event to resume.
+
+</details>
+
+2. Why can an outbox event still arrive twice?
+
+<details>
+<summary>Answer</summary>
+
+POST may be accepted, then the relay dies before COMMIT or its response times out.
+An event without a saved marker is claimed again; the consumer deduplicates it.
+
+</details>
+
+3. From GB-9.01: what does `SKIP LOCKED` give two workers?
+
+<details>
+<summary>Answer</summary>
+
+They can claim another row without waiting for a row locked by the other worker. It does not itself order events for one order.
+
+</details>
+
+4. Predict: deduplication enabled; event `3` previously committed. Event `3` again: **A)** new delivery · **B)** `200`, no new effect · **C)** `500`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `ON CONFLICT DO NOTHING` inserts no ID, `RowsAffected()` is zero, and `apply` is not called.
+A processes a duplicate; C turns an expected duplicate into a server error.
+
+</details>
+
+## Homework
+
+🟢 [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-9-04-outbox/TASK.md) in the [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-04-outbox): change only `Claim` in `internal/outbox/outbox.go`.
+Do not change `Relay.Once`, `Add`, `Cleanup`, or the tests. The README has one required task and no additional levels.
+
+| State | Expected Claim |
+|---|---|
+| events `1` and `2`: order `41`; event `3`: order `42` | `[1 3]` |
+| A locks event `1`, no COMMIT yet | B claims `[3]` |
+| event `1` has a `sent_at` marker | `[2 3]` |
+
+Keep `sent_at IS NULL`, the columns, `ORDER BY id LIMIT $1`, and `FOR UPDATE SKIP LOCKED`.
+The inner query should find a row for the same order with a smaller `id` and `sent_at IS NULL`.
+Keep the database running in the separate Compose project above. After editing, run `go test ./internal/outbox`, then `go test ./...`.
+The starter's full suite also failed only `TestClaimOrder`; the reference solution's full suite passed.
+
+```console
+$ go vet ./... ./_video/tayyorla
+```
+
+`go vet` printed nothing. A separate check of the answer:
+
+```console
+$ (cd solution && go test ./internal/outbox)
+ok  	github.com/abdurahmon27/bozor/internal/outbox	(cached)
+```
+
+`cd solution` changes to the answer folder only for the parenthesized command. `(cached)` means a previous successful test result was reused.
+
+<details>
+<summary>Answer and explanation</summary>
+
+SQL from the [answer file](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-9-04-outbox/solution/internal/outbox/outbox.go):
+
+```sql
+SELECT id, order_id, type, payload, created_at FROM outbox o
+WHERE sent_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM outbox prev
+      WHERE prev.order_id = o.order_id
+        AND prev.id < o.id
+        AND prev.sent_at IS NULL)
+ORDER BY id LIMIT $1
+FOR UPDATE SKIP LOCKED
+```
+
+`prev.order_id = o.order_id` selects this order. `prev.id < o.id` looks for a predecessor.
+`prev.sent_at IS NULL` checks that it has not been marked sent. If the inner row exists, `NOT EXISTS` is false and the outer event is excluded.
+Under READ COMMITTED, the predecessor locked by A still appears unsent to B, so B cannot claim its successor.
+The oldest event for another order can still be claimed. This selects one event per order.
+
+</details>
+
+When finished, stop the relay and delivery service with Ctrl+C. In this environment, `docker compose down -v` removes only `gb904-doc-sol` resources.
+At work, look for the gap between two writes wherever a service sends another service a message.
+Next lesson: [GB-9.05 · Webhook](/lab/youtube/gb/gb-9-05/en).
+
+## Sources
+
+- Prerequisite labs: [GB-9.01](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati), [GB-9.02](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry).
+- [Course README and replay script](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-04-outbox), [complete video output](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-9-04-outbox/_video/chiqishlar.txt).
+- [Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html): one transaction and repeated sends; [Idempotent consumer](https://microservices.io/patterns/communication-style/idempotent-consumer.html): processed IDs.
+- PostgreSQL 18: [transactions](https://www.postgresql.org/docs/18/tutorial-transactions.html), [sequences and rollback](https://www.postgresql.org/docs/18/functions-sequence.html), [partial indexes](https://www.postgresql.org/docs/18/indexes-partial.html).
+- PostgreSQL 18: [SELECT, SKIP LOCKED](https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE), [ON CONFLICT](https://www.postgresql.org/docs/18/sql-insert.html#SQL-ON-CONFLICT), [READ COMMITTED](https://www.postgresql.org/docs/18/transaction-iso.html#XACT-READ-COMMITTED).
+- PostgreSQL 18: [NOTIFY](https://www.postgresql.org/docs/18/sql-notify.html), [LISTEN](https://www.postgresql.org/docs/18/sql-listen.html), [now(): transaction start](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT).
+- Go: [ProcessState.String](https://pkg.go.dev/os#ProcessState.String), [Process.Kill](https://pkg.go.dev/os#Process.Kill), [Client.Timeout](https://pkg.go.dev/net/http#Client), [WithoutCancel](https://pkg.go.dev/context#WithoutCancel); Linux [signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html).
+- pgx v5: [CollectRows](https://pkg.go.dev/github.com/jackc/pgx/v5#CollectRows), [WaitForNotification](https://pkg.go.dev/github.com/jackc/pgx/v5#Conn.WaitForNotification).
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, `postgres:18-alpine` (`18.7`), 2026-11-30.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-04-outbox)
+
+---
+
+← Previous lesson: [GB-9.03](/lab/youtube/gb/gb-9-03/en) · Next lesson: [GB-9.05](/lab/youtube/gb/gb-9-05/en) → · [All lessons](/lab/youtube/gb)
+
+</div>
