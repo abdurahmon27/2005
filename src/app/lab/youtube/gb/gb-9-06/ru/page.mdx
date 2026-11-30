@@ -1,0 +1,1130 @@
+---
+title: "Курсорная пагинация: почему OFFSET замедляется"
+date: "2026/11/30"
+description: "Измерьте OFFSET на двух миллионах заказов и реализуйте keyset, проверяемый курсор и ссылки next/prev."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 1
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-06/ru"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-06"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-06/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-06/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-06"
+---
+
+<div lang="ru">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-9-06) · **Русский** · [English](/lab/youtube/gb/gb-9-06/en)  
+Урок GB-9.06 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-06) · ▶️ видео скоро · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor)
+
+> Это полная письменная версия видеоурока: по ней можно учиться, не смотря (и не слушая) видео. Само видео на узбекском языке.
+
+## Что вы узнаете
+
+Админка bozor отправляет два миллиона заказов одним ответом. Как быстро получить нужную страницу без повторов?
+
+**Одна идея:** запрашивайте следующую страницу по значениям `(created_at, id)` последней увиденной строки, а не по числу пропускаемых строк.
+Однозначный порядок и подходящий индекс позволяют базе продолжить с границы.
+
+После урока вы:
+
+- измерите стоимость `LIMIT/OFFSET` из Go и через `EXPLAIN ANALYZE`;
+- воспроизведёте повторы и пропуски при вставке и удалении между страницами;
+- напишете keyset-запрос, сохраняющий заказы с одинаковым временем;
+- подключите проверку курсора, `limit+1`, `next` и `prev` к API.
+
+| Слово | Простой смысл | Английский термин |
+|---|---|---|
+| пагинация со смещением OFFSET | пропустить первые N строк и взять следующие | offset pagination |
+| keyset-пагинация | продолжить после последних значений сортировки | keyset pagination |
+| курсор | передаваемая через API граница и направление | cursor |
+
+Два вспомогательных понятия: **план запроса** — шаги выполнения в базе; **оценка числа строк** — общее количество по статистике.
+Старый API в видео: 116 889 227 байт, примерно 117 MB. Повторный запуск дал столько же байт: 2.459155, 2.031317, 2.026915 s.
+Время зависит от среды; размер ответа показывает, зачем нужна пагинация.
+
+## Что нужно знать заранее
+
+- [GB-9.05 · Webhook](/lab/youtube/gb/gb-9-05/ru) и [GB-5.04 · JOIN, GROUP BY, NULL](/lab/youtube/gb/gb-5-04/ru): зависимости из плана.
+- [GB-5.02 · Docker и Postgres](/lab/youtube/gb/gb-5-02/ru), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03/ru), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/ru), [GB-5.06 · Миграции](/lab/youtube/gb/gb-5-06/ru), [GB-5.07 · Транзакции](/lab/youtube/gb/gb-5-07/ru): SQL, параметры, `Query`, `Scan`, goose и транзакция.
+- [GB-6.02 · Problem JSON](/lab/youtube/gb/gb-6-02/ru), [GB-6.04 · Сессии](/lab/youtube/gb/gb-6-04/ru), [GB-6.05 · HMAC](/lab/youtube/gb/gb-6-05/ru), [GB-6.06 · Владелец заказа](/lab/youtube/gb/gb-6-06/ru), [GB-6.08 · Защищённый bozor](/lab/youtube/gb/gb-6-08/ru): ошибки, cookie, base64url, индекс и права администратора.
+- [GB-9.01 · Jobs](/lab/youtube/gb/gb-9-01/ru), [GB-9.03 · Ключ идемпотентности](/lab/youtube/gb/gb-9-03/ru), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/ru), [GB-8.02 · slog](/lab/youtube/gb/gb-8-02/ru): время, окружение и ID запроса.
+- [GB-1.04 · Строки](/lab/youtube/gb/gb-1-04/ru), [GB-1.07 · Функции и error](/lab/youtube/gb/gb-1-07/ru), [GB-1.08 · Тесты](/lab/youtube/gb/gb-1-08/ru), [GB-2.01 · Слайсы](/lab/youtube/gb/gb-2-01/ru), [GB-2.03 · Структуры](/lab/youtube/gb/gb-2-03/ru), [GB-2.04 · Указатели](/lab/youtube/gb/gb-2-04/ru), [GB-2.06 · Пакеты](/lab/youtube/gb/gb-2-06/ru), [GB-2.08 · Ошибки](/lab/youtube/gb/gb-2-08/ru), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/ru), [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/ru), [GB-4.03 · Обработчики](/lab/youtube/gb/gb-4-03/ru), [GB-4.05 · URL](/lab/youtube/gb/gb-4-05/ru): основы используемого Go-кода.
+
+**Вспомните:** перехваченный webhook из GB-9.05 повторно отправили без изменений через шесть минут. ID уже в базе.
+**A)** 200, повтор · **B)** 400, отказ · **C)** 202, принять снова.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Временное окно проверяется до поиска повторного ID. A считает наличия ID достаточным; C заново принимает устаревший запрос.
+
+</details>
+
+Выполняйте команды в `go-backend-uz/lessons/gb-9-06-cursor`. Вместо Go Playground нужны Docker Compose, Bash, curl, jq и goose v3.30.2 в PATH.
+Исходный проект Compose — `gb906`, порты `5596` и `8806`. Здесь используются отдельный проект `gb906-doc-sol`, порты `15596` и `18806`.
+Они должны быть свободны. Понадобится несколько сотен MB диска; два миллиона строк загружаются один раз.
+
+Следующие файлы Compose и окружения не входят в курс: создайте их в `/tmp/gb906-doc-sol`. Файлы курса не меняются.
+
+```bash
+mkdir -p /tmp/gb906-doc-sol
+cat > /tmp/gb906-doc-sol/compose.yaml <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_PASSWORD: bozor-lab
+      POSTGRES_DB: bozor
+      PGUSER: bozor
+      PGDATABASE: bozor
+    ports:
+      - "127.0.0.1:15596:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - "${GB906_COURSE}/buyurtmalar.sql:/lab/buyurtmalar.sql:ro"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      interval: 1s
+      retries: 30
+volumes:
+  pgdata:
+YAML
+cat > /tmp/gb906-doc-sol/env.sh <<'ENV'
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export GB906_COURSE="$PWD"
+export COMPOSE_FILE=/tmp/gb906-doc-sol/compose.yaml COMPOSE_PROJECT_NAME=gb906-doc-sol
+export DATABASE_URL=postgres://bozor:bozor-lab@localhost:15596/bozor
+export GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DATABASE_URL" GOOSE_MIGRATION_DIR=migrations
+export PATH="$HOME/go/bin:$PATH"
+ENV
+source /tmp/gb906-doc-sol/env.sh
+docker compose up -d --wait db
+```
+
+`GB906_COURSE` задаёт путь для монтирования. `COMPOSE_FILE` и `COMPOSE_PROJECT_NAME` отделяют эту лабораторию от остальных.
+`-d --wait db` запускает базу в фоне и ждёт готовности; `exec -T` выполняет команду в контейнере без псевдотерминала.
+`GOTOOLCHAIN` выбирает версию; `CGO_ENABLED=0` убирает зависимость от gcc. Используется пароль только для локальной лаборатории.
+В каждом новом терминале перейдите в папку курса и выполните `source /tmp/gb906-doc-sol/env.sh`. `cd` меняет рабочую папку.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+```console
+$ go run ./_video/tayyorla
+```
+
+`tayyorla` очищает схему `public` этой отдельной базы, применяет миграции до 11 и выполняет `seed.sql`. Команда ничего не вывела.
+Далее приведён наш повторный запуск. Числа из видео отдельно помечены как цитируемые результаты видео.
+
+## Однозначный порядок: что делать с равным временем?
+
+```sql filename="migrations/00012_orders_created_at.sql" showLineNumbers
+-- +goose Up
+-- GB-9.06: buyurtmalar roʻyxati sahifalarga boʻlinadi, yangisi birinchi. Tartib — (created_at, id):
+-- created_at bir xil boʻlishi mumkin (now() — tranzaksiya boshlangan vaqt: bitta INSERT'dagi hamma qatorga bir xil),
+-- id esa noyob, shuning uchun tartib har safar bir xil (tie-breaker).
+-- Bor qatorlar ham ALTER vaqtidagi now()'ni oladi (Postgres 11+: jadval qayta yozilmaydi).
+ALTER TABLE orders
+    ADD COLUMN created_at timestamptz NOT NULL DEFAULT now();
+-- Keyset sahifa (WHERE (created_at, id) < ($1, $2) ORDER BY created_at DESC, id DESC LIMIT n) shu index'ni
+-- chegaradan boshlab oʻqiydi va n+1 qatorda toʻxtaydi. DESC tartibda index oxiridan oʻqiladi (Index Scan Backward).
+-- Ishlab turgan katta jadvalda: CREATE INDEX CONCURRENTLY, alohida, tranzaksiyasiz goose faylida (GB-6.06 README).
+CREATE INDEX orders_created_at_id_idx ON orders (created_at, id);
+
+-- +goose Down
+DROP INDEX orders_created_at_id_idx;
+ALTER TABLE orders DROP COLUMN created_at;
+```
+
+`Up` применяет изменение; `Down` удаляет индекс и столбец. `ADD COLUMN` добавляет время.
+`timestamptz` хранит момент с точностью до микросекунды; `NOT NULL` запрещает отсутствующее значение.
+`DEFAULT now()` даёт новым строкам время начала транзакции. Для существующих строк миграция сохраняет одно значение.
+`CREATE INDEX` создаёт составной B-tree индекс. Обратное чтение возрастающего `(created_at, id)` обслуживает оба `DESC`.
+Обычный `CREATE INDEX` блокирует запись; на большой рабочей таблице `CONCURRENTLY` требует отдельной миграции с `-- +goose NO TRANSACTION`.
+Здесь миграция применяется к маленькой начальной таблице лаборатории.
+
+```sql filename="buyurtmalar.sql" showLineNumbers
+-- buyurtmalar.sql (GB-9.06): sahifalashni oʻlchash uchun koʻp buyurtma — eski tizimdan import qilingan tarix.
+-- seed.sql va 00012 migratsiyadan keyin (created_at ustuni kerak):
+--   docker compose exec db psql -v n=2000000 -f /lab/buyurtmalar.sql
+-- generate_series(1, n) — 1 dan n gacha sonlar, har biri bitta qator (i). Buyurtmalar 2026-yil 1-oktabrdan (UTC)
+-- har 1,25 soniyada bittadan (2 mln ≈ 29 kun); ID'lar 43 dan. Qatorlari (order_items) yoʻq: bu dars faqat
+-- orders roʻyxatini sahifalaydi.
+INSERT INTO orders (user_id, status, created_at)
+SELECT 1 + i % 2, 'yetkazildi',
+       timestamptz '2026-10-01 00:00:00+00' + i * interval '1.25 seconds'
+FROM generate_series(1, :n) AS i;
+-- VACUUM: yangi qatorlarni «hamma koʻradi» deb belgilaydi (keyingi oʻqishlar bu ishni qilmaydi);
+-- ANALYZE: rejalashtiruvchi statistikasini (pg_class.reltuples va boshqalar) yangilaydi.
+VACUUM ANALYZE orders;
+```
+
+`INSERT … SELECT` записывает заказ для каждого `i`. `generate_series(1, :n)` выдаёт числа от 1 до `n`.
+`1 + i % 2` выбирает владельца 1 или 2; `yetkazildi` означает «доставлен». Позиции заказов при импорте не создаются.
+Время растёт с 2026-10-01 UTC шагом 1.25 секунды. `:n` задаёт `psql -v n=…`; `-f` читает файл в контейнере.
+`VACUUM` может выставить all-visible для подходящих страниц heap; он не делает все новые строки безусловно видимыми.
+`ANALYZE` собирает статистику для планировщика, выбирающего способ выполнения запроса.
+
+```console
+$ goose up
+2026/11/30 18:19:30 OK   00012_orders_created_at.sql (7.24ms)
+2026/11/30 18:19:30 goose: successfully migrated database to version: 12
+$ docker compose exec -T db psql -v n=2000000 -f /lab/buyurtmalar.sql
+INSERT 0 2000000
+VACUUM
+```
+
+`INSERT 0 2000000` подтверждает два миллиона вставленных строк. Что произошло с начальными заказами 41 и 42?
+**A)** разное время · **B)** равное время, порядок определяет `id` · **C)** время NULL.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Две существующие строки получили одно время по умолчанию. A предполагает отдельное чтение часов для каждой строки; C забывает `NOT NULL DEFAULT`.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, created_at FROM orders ORDER BY created_at DESC, id DESC LIMIT 3;'
+   id    |          created_at           
+---------+-------------------------------
+      42 | 2026-11-30 13:19:30.532121+00
+      41 | 2026-11-30 13:19:30.532121+00
+ 2000042 | 2026-10-29 22:26:40+00
+(3 rows)
+```
+
+Одного времени недостаточно для однозначного порядка. **Tie-breaker** — дополнительный столбец, разрешающий равенство; здесь это уникальный `id`.
+`ORDER BY created_at DESC, id DESC` сначала возвращает более новое время, а при равенстве — больший ID.
+Такой порядок не замораживает изменения между транзакциями.
+
+| Шаг сортировки | Результат |
+|---|---|
+| `created_at DESC` | 41 и 42 равны |
+| дополнительный `id DESC` | 42, затем 41 |
+| старый импорт | 2000042 позже: ID больше, время старее |
+
+## OFFSET: индекс не отменяет пропуск строк
+
+```sql
+SELECT * FROM orders
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 40;
+```
+
+`*` выбирает все столбцы. `LIMIT 20` возвращает не больше 20 строк; `OFFSET 40` пропускает первые 40.
+Это третья страница: `(3 − 1) × 20`. Рабочий Go-запрос перечисляет нужные столбцы явно.
+Индекс даёт порядок, но не переход к строке 500 000 по её номеру. Сколько строк выдаст внутренний узел следующего плана?
+**A)** 20 · **B)** 500 020 · **C)** 2 000 002.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Index Scan выдаёт 500 020 строк, Limit пропускает 500 000. A путает работу с размером ответа; C завышает работу этого плана.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT * FROM orders ORDER BY created_at DESC, id DESC LIMIT 20 OFFSET 500000;'
+                                                      QUERY PLAN                                                       
+-----------------------------------------------------------------------------------------------------------------------
+ Limit (actual time=70.767..70.776 rows=20.00 loops=1)
+   Buffers: shared hit=5826 read=261 written=161
+   ->  Index Scan Backward using orders_created_at_id_idx on orders (actual time=0.041..57.877 rows=500020.00 loops=1)
+         Index Searches: 1
+         Buffers: shared hit=5826 read=261 written=161
+ Planning:
+   Buffers: shared hit=123
+ Planning Time: 0.415 ms
+ Execution Time: 70.805 ms
+(9 rows)
+```
+
+Это второй запуск после первого выполнения. `EXPLAIN` показывает план; `ANALYZE` действительно выполняет запрос.
+`BUFFERS` показывает использование буферов; в PostgreSQL 18 `ANALYZE` также включает его автоматически.
+`COSTS OFF` скрывает оценочные cost, количество строк и ширину; фактические измерения остаются.
+
+| Строка | Как читать |
+|---|---|
+| `Limit … rows=20.00 loops=1` | клиенту 20 строк; узел выполнен один раз |
+| `actual time=70.767..70.776` | ms до первой строки и до завершения узла; при нескольких циклах — среднее |
+| `-> Index Scan Backward … rows=500020.00` | внутренний узел прочитал индекс назад и передал Limit 500 020 строк |
+| `Index Searches: 1` | общее количество поисков по индексу этого узла |
+| `hit=5826 read=261 written=161` | обращения: найдены в памяти, прочитаны в shared buffers и записаны |
+| `Buffers` у Limit | включает внутренние узлы; не складывайте повторяющиеся строки |
+| `Planning` / `Planning Time` | буферы и время подготовки плана |
+| `Execution Time: 70.805 ms` | полное время выполнения; планирование отдельно |
+
+На этом сервере `block_size=8192`: 8 KiB. `hit` считает обращения, а не уникальные страницы.
+`read` означает чтение блока, отсутствовавшего в shared buffers; кэш ОС может исключить физическое чтение диска.
+`written` — буферы, записанные этим выполнением; это не обязательно данные, изменённые самим запросом.
+
+500 000 строк, пропущенных OFFSET, не появляются как `Rows Removed by Filter`: их отбрасывает Limit, а не Filter.
+Работу показывает `500020 − 20 = 500000`. Если план содержит `Rows Removed by Filter`, это отдельный счётчик строк, отброшенных фильтром.
+
+```console
+$ go run ./cmd/olchov -usul offset
+ chuqurlik     OFFSET
+         0    0.21 ms
+     10000    1.31 ms
+    500000   44.11 ms
+   1000000   80.43 ms
+```
+
+`cmd/olchov` выполняет 21 запрос на каждой глубине. Среднее по позиции значение отсортированных времён — **медиана**.
+`-usul offset` измеряет только OFFSET. `chuqurlik` означает глубину, число пропускаемых строк; `ms` — миллисекунды.
+Измерение Go включает сеть и чтение строк. `EXPLAIN ANALYZE` добавляет расходы на измерение каждого узла.
+Работа растёт с глубиной; время не обязано каждый раз удваиваться точно.
+
+## INSERT и DELETE между страницами
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id FROM orders ORDER BY created_at DESC, id DESC LIMIT 3 OFFSET 0;'
+   id    
+---------
+      42
+      41
+ 2000042
+(3 rows)
+$ docker compose exec -T db psql -c 'INSERT INTO orders (user_id) VALUES (1) RETURNING id;'
+   id    
+---------
+ 2000043
+(1 row)
+
+INSERT 0 1
+```
+
+Первая страница была `[42,41,2000042]`. Новый `2000043` появился перед ней.
+С чего начнётся вторая страница с `LIMIT 3 OFFSET 3`?
+**A)** 2000041 · **B)** 2000042 · **C)** 2000043.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Теперь первые три строки — `2000043,42,41`. A считает по старому порядку; C не применяет OFFSET.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id FROM orders ORDER BY created_at DESC, id DESC LIMIT 3 OFFSET 3;'
+   id    
+---------
+ 2000042
+ 2000041
+ 2000040
+(3 rows)
+$ docker compose exec -T db psql -c 'DELETE FROM orders WHERE id = 2000043;'
+DELETE 1
+$ docker compose exec -T db psql -c 'SELECT id FROM orders ORDER BY created_at DESC, id DESC LIMIT 3 OFFSET 6;'
+   id    
+---------
+ 2000038
+ 2000037
+ 2000036
+(3 rows)
+```
+
+| Шаг | Показанные ID | Следствие |
+|---|---|---|
+| страница 1 | 42, 41, 2000042 | исходная граница |
+| INSERT, затем страница 2 | 2000042, 2000041, 2000040 | повтор 2000042 |
+| DELETE, затем страница 3 | 2000038, 2000037, 2000036 | пропуск 2000039 |
+
+Ошибки SQL нет. Каждый запрос считает строки на свой момент; OFFSET не помнит границу предыдущей страницы.
+Проблема проявляется при чтении страниц отдельными запросами.
+
+## Keyset: продолжение после последней пары
+
+```sql
+SELECT id, user_id, status, created_at FROM orders
+WHERE (created_at, id) < ($1, $2)
+ORDER BY created_at DESC, id DESC
+LIMIT $3
+```
+
+Это текст `nextPageSQL` из `internal/store/page.go`. `$1`, `$2` — время границы и ID; `$3` в приложении равен `limit+1`.
+`WHERE` сравнивает пары слева направо: меньшее время проходит; при равенстве проходит меньший ID.
+При `DESC` меньшая пара означает более старую строку, показываемую позже. Оба столбца `NOT NULL`: сравнение с NULL здесь не мешает.
+
+Граница `(X,42)`, другая строка `(X,41)`. Пройдёт ли она?
+**A)** да, 41 &lt; 42 · **B)** нет, время равно · **C)** только с OFFSET.
+
+<details>
+<summary>Ответ</summary>
+
+**A.** Первые компоненты равны, а во вторых 41 &lt; 42. B забывает второй столбец; C не нужен для сравнения значений.
+
+</details>
+
+Теперь намеренно воспроизведём ошибку: курсор хранит только время. Неверный запрос взят из эксперимента курса; время соответствует нашей миграции.
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, created_at FROM orders ORDER BY created_at DESC LIMIT 1;'
+ id |          created_at           
+----+-------------------------------
+ 42 | 2026-11-30 13:19:30.532121+00
+(1 row)
+$ docker compose exec -T db psql -c 'SELECT id FROM orders WHERE created_at < '"'"'2026-11-30 13:19:30.532121+00'"'"' ORDER BY created_at DESC LIMIT 1;'
+   id    
+---------
+ 2000042
+(1 row)
+$ docker compose exec -T db psql -c 'SELECT id FROM orders WHERE (created_at, id) < ('"'"'2026-11-30 13:19:30.532121+00'"'"', 42) ORDER BY created_at DESC, id DESC LIMIT 1;'
+ id 
+----
+ 41
+(1 row)
+```
+
+Запрос только по времени пропустил 41; пара и однозначный `ORDER BY` вернули его. Это тихая логическая ошибка без сообщения сервера.
+
+Теперь один раз найдём пару строки 500 000. Настоящий клиент получает её из предыдущего ответа, а не ищет через OFFSET каждый раз.
+
+```console
+$ docker compose exec -T db psql -c 'SELECT created_at, id FROM orders ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 499999;'
+        created_at         |   id    
+---------------------------+---------
+ 2026-10-22 16:50:03.75+00 | 1500045
+(1 row)
+```
+
+Сколько результирующих строк выдаст внутренний узел следующего запроса с подходящим индексом?
+**A)** 20 · **B)** 500 020 · **C)** 250 000.
+
+<details>
+<summary>Ответ</summary>
+
+**A.** Граница попадает в условие индекса, затем берутся 20 строк. B повторяет работу OFFSET; C не следует из запроса. Поиск по дереву индекса тоже требует работы.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT * FROM orders WHERE (created_at, id) < ('"'"'2026-10-22 16:50:03.75+00'"'"', 1500045) ORDER BY created_at DESC, id DESC LIMIT 20;'
+                                                    QUERY PLAN                                                    
+------------------------------------------------------------------------------------------------------------------
+ Limit (actual time=0.031..0.041 rows=20.00 loops=1)
+   Buffers: shared hit=5
+   ->  Index Scan Backward using orders_created_at_id_idx on orders (actual time=0.030..0.038 rows=20.00 loops=1)
+         Index Cond: (ROW(created_at, id) < ROW('2026-10-22 16:50:03.75+00'::timestamp with time zone, 1500045))
+         Index Searches: 1
+         Buffers: shared hit=5
+ Planning:
+   Buffers: shared hit=122
+ Planning Time: 0.959 ms
+ Execution Time: 0.129 ms
+(10 rows)
+$ go run ./cmd/olchov
+ chuqurlik     OFFSET     keyset
+         0    0.22 ms    0.34 ms
+     10000    1.05 ms    0.33 ms
+    500000   41.35 ms    0.31 ms
+   1000000   80.14 ms    0.22 ms
+```
+
+`ROW` в `Index Cond` обозначает сравнение пар: граница применена внутри индекса.
+`rows=20` — строки, выданные узлом; это не означает обращения только к 20 записям всего B-tree.
+Преимущество keyset — отсутствие подсчёта предыдущих строк: поиск границы и небольшая страница.
+
+Столбцы «видео» ниже цитируют сохранённые измерения, а не новый запуск. «Этот запуск» соответствует фактическому выводу выше.
+
+| Глубина | Видео OFFSET, ms | Этот запуск OFFSET, ms | Видео keyset, ms | Этот запуск keyset, ms |
+|---|---|---|---|---|
+| 0 | 0.22 | 0.22 | 0.32 | 0.34 |
+| 10 000 | 1.50 | 1.05 | 0.27 | 0.33 |
+| 500 000 | 46.03 | 41.35 | 0.20 | 0.31 |
+| 1 000 000 | 88.20 | 80.14 | 0.26 | 0.22 |
+
+EXPLAIN: в видео OFFSET 75.528 ms, `hit=6087`; здесь 70.805 ms, `hit=5826 read=261`.
+Keyset: в видео 0.098 ms, здесь 0.129 ms; оба плана показывают 20 строк и `hit=5`.
+Наш первый запуск OFFSET занял 159.799 ms. Одно чтение не гарантирует сохранения всех блоков в shared buffers.
+Главное: OFFSET растёт с глубиной, keyset в этом опыте почти ровный. Это не гарантия постоянного времени при любой нагрузке и запросе.
+`cmd/olchov` не включает предварительный поиск границы в измерение; в API она уже есть в предыдущей ссылке.
+
+## Курсор: граница, направление и версия
+
+Если клиент сам собирает время и ID, он зависит от формата. Сервер создаёт один **курсор**, клиент возвращает его без изменений.
+Это opaque-контракт: клиент не должен полагаться на внутренний формат. API с отдельными параметрами тоже можно версионировать; токен облегчает изменение формата.
+`v1:n:1793312800000000:2000042` → base64url → `djE6bjoxNzkzMzEyODAwMDAwMDAwOjIwMDAwNDI`.
+`n` — следующая, `p` — предыдущая; время в микросекундах с 1970-01-01 UTC. Это время заказа 2000042, а не миграции.
+
+```go filename="internal/cursor/cursor.go" showLineNumbers
+// Package cursor — keyset (cursor) sahifalashning belgisi (GB-9.06). Mijoz uni «keyingi sahifa» havolasidan oladi
+// va oʻzgartirmay qaytaradi: ichida nima borligini bilishi shart emas (opaque). Ichida — sahifa chegarasidagi
+// buyurtmaning (created_at, id) juftligi, yoʻnalish va format versiyasi:
+//
+//	"v1:n:1796043722123456:2000042"  →  base64url  →  "djE6bjoxNzk2MDQzNzIyMTIzNDU2OjIwMDAwNDI"
+//
+// Versiya keyin formatni oʻzgartirishga imkon beradi: eski belgi aniq xato (400) bilan rad etiladi, notoʻgʻri
+// oʻqilmaydi. base64 — shifrlash emas: mijoz belgini ochib, oʻzgartirishi mumkin. Shuning uchun Decode hamma
+// qismini tekshiradi; oʻzgartirilgan, lekin toʻgʻri belgi faqat boshqa joydan boshlaydi — qaysi qatorlarni koʻrish
+// mumkinligini WHERE va ruxsat tekshiruvi hal qiladi, belgi emas.
+package cursor
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Cursor — sahifa chegarasi. ID 0 (nol qiymat) — belgi yoʻq: birinchi sahifa.
+type Cursor struct {
+	Prev      bool      // false: chegaradan keyingi (eskiroq) qatorlar; true: oldingi (yangiroq) qatorlar
+	CreatedAt time.Time // Postgres timestamptz aniqligi — mikrosekund; belgida ham mikrosekundgacha
+	ID        int64
+}
+
+// version — belgi formati. Format oʻzgarsa, "v2" boʻladi va eski belgilar ErrBad bilan rad etiladi.
+const version = "v1"
+
+// Belgidagi vaqt chegarasi: 1-yildan 9999-yilgacha. Bu API chegarasi; Postgres oraligʻi kengroq.
+var (
+	minMicro = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro()
+	maxMicro = time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC).UnixMicro()
+)
+
+// ErrBad — belgi buzuq, eski versiyada yoki notoʻgʻri; API uni 400 qiladi.
+var ErrBad = errors.New("cursor notoʻgʻri")
+
+// Encode belgini yasaydi. RawURLEncoding: + va / oʻrniga - va _, oxirida = yoʻq — URL'ga oʻzgarmay tushadi.
+func Encode(c Cursor) string {
+	dir := "n"
+	if c.Prev {
+		dir = "p"
+	}
+	raw := fmt.Sprintf("%s:%s:%d:%d",
+		version, dir, c.CreatedAt.UnixMicro(), c.ID)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// Decode belgini ochadi va har qismini tekshiradi; birortasi mos kelmasa — ErrBad.
+func Decode(s string) (Cursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return Cursor{}, ErrBad
+	}
+	parts := strings.Split(string(raw), ":")
+	if len(parts) != 4 || parts[0] != version || (parts[1] != "n" && parts[1] != "p") {
+		return Cursor{}, ErrBad
+	}
+	us, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || us < minMicro || us > maxMicro {
+		return Cursor{}, ErrBad // API qabul qiladigan vaqt oraligʻi
+	}
+	id, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || id <= 0 {
+		return Cursor{}, ErrBad
+	}
+	return Cursor{Prev: parts[1] == "p", CreatedAt: time.UnixMicro(us).UTC(), ID: id}, nil
+}
+```
+
+| Строки | Что делают |
+|---|---|
+| 1–10 | комментарий пакета: токен задаёт границу, не права |
+| 11–20 | `package cursor`; пакеты base64, ошибок, форматирования, чисел, строк и времени |
+| 22–27 | `Cursor`: направление `Prev`, `CreatedAt` и `ID`; нулевой ID — первая страница |
+| 29–36 | `v1` и микросекундные границы принимаемых API лет 1–9999 |
+| 38–39 | sentinel-ошибка `ErrBad`; API преобразует её в 400 |
+| 41–46 | `Encode` выбирает `n`, либо `p` при `Prev` |
+| 47–50 | `Sprintf` соединяет четыре части; `%s` — строка, `%d` — целое; `UnixMicro` сохраняет точность |
+| 52–57 | `DecodeString` отклоняет неверный base64url |
+| 58–61 | `Split` и проверка: четыре части, именно `v1`, только `n` или `p` |
+| 62–65 | `ParseInt(...,10,64)` читает десятичное `int64` времени и проверяет диапазон API |
+| 66–70 | положительный ID; возврат `time.UnixMicro(us).UTC()` и направления |
+| 50, 71 | завершение функций |
+
+У `RawURLEncoding` вместо `+ /` используются `- _`; padding `=` отсутствует. `[]byte(raw)` передаёт байты кодируемой строки.
+`Cursor{}` — нулевая структура; `nil` означает отсутствие ошибки. Эти конструкции изучены в предыдущих уроках Go.
+Годы 1–9999 — политика API; PostgreSQL поддерживает более широкий диапазон. Произвольные микросекунды `int64` могут выйти и за диапазон Postgres.
+Округление до миллисекунд сдвигает временную границу: вниз — возможен пропуск строк, вверх — повтор. Поле `id` для разрешения равенства не меняется.
+Base64url не является шифрованием или подписью. Корректный токен можно изменить вручную; права проверяют admin mux и SQL.
+
+## Store: limit+1 и обратная страница
+
+```go filename="internal/store/page.go" showLineNumbers
+package store
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/cursor"
+)
+
+// OrderRow — sahifadagi bitta buyurtma (GET /admin/orders, GB-9.06): faqat orders jadvalining oʻz ustunlari.
+type OrderRow struct {
+	ID        int64     `json:"id"`
+	UserID    int64     `json:"user_id"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Keyset sahifa soʻrovlari. Tartib har doim (created_at, id): id — tie-breaker, created_at bir xil boʻlsa ham
+// tartib bir xil. (created_at, id) < ($1, $2) — qator solishtirish: avval created_at, teng boʻlsa id
+// (PostgreSQL «Row Constructor Comparison»). Index orders_created_at_id_idx (00012) aynan shu tartibda.
+const (
+	firstPageSQL = `
+		SELECT id, user_id, status, created_at FROM orders
+		ORDER BY created_at DESC, id DESC
+		LIMIT $1`
+	nextPageSQL = `
+		SELECT id, user_id, status, created_at FROM orders
+		WHERE (created_at, id) < ($1, $2)
+		ORDER BY created_at DESC, id DESC
+		LIMIT $3`
+	// Oldingi sahifa: chegaradan yangiroq qatorlar, chegaraga eng yaqini birinchi (ASC); keyin ular teskari qilinadi.
+	prevPageSQL = `
+		SELECT id, user_id, status, created_at FROM orders
+		WHERE (created_at, id) > ($1, $2)
+		ORDER BY created_at, id
+		LIMIT $3`
+)
+
+// OrdersPage — hamma buyurtmalardan bitta sahifa (yangisi birinchi): c chegarasidan keyingi (c.Prev boʻlsa —
+// oldingi) limit ta qator. c.ID == 0 — birinchi sahifa. limit+1 ta oʻqiladi: ortiqchasi faqat «shu yoʻnalishda
+// yana bormi?» degan savolga javob (more), u qaytarilmaydi. OFFSET yoʻq: qancha chuqur sahifa boʻlsa ham Postgres
+// mos index'da chegarani topib, koʻpi bilan limit+1 qator qaytaradi (bu barcha index murojaatlari soni emas).
+func (s *Store) OrdersPage(ctx context.Context, c cursor.Cursor, limit int) (rows []OrderRow, more bool, err error) {
+	switch {
+	case c.ID == 0:
+		rows, err = s.orderRows(ctx, firstPageSQL, limit+1)
+	case c.Prev:
+		rows, err = s.orderRows(ctx, prevPageSQL, c.CreatedAt, c.ID, limit+1)
+	default:
+		rows, err = s.orderRows(ctx, nextPageSQL, c.CreatedAt, c.ID, limit+1)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) > limit {
+		rows, more = rows[:limit], true
+	}
+	if c.Prev {
+		slices.Reverse(rows) // ekranda har doim yangisi birinchi
+	}
+	return rows, more, nil
+}
+
+// orderRows soʻrovni bajaradi va qatorlarni OrderRow'ga oʻqiydi; qator boʻlmasa boʻsh slice (JSON'da []).
+func (s *Store) orderRows(ctx context.Context, sql string, args ...any) ([]OrderRow, error) {
+	rows, err := s.pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []OrderRow{}
+	for rows.Next() {
+		var o OrderRow
+		if err := rows.Scan(&o.ID, &o.UserID, &o.Status, &o.CreatedAt); err != nil {
+			return nil, err
+		}
+		o.CreatedAt = o.CreatedAt.UTC() // JSON'da UTC («…Z»), serverning soat mintaqasidan qatʼi nazar
+		list = append(list, o)
+	}
+	return list, rows.Err()
+}
+
+// ErrTask — vazifa hali bajarilmagan (TASK.md).
+var ErrTask = errors.New("UserOrdersPage hali yozilmagan (TASK.md)")
+
+// UserOrdersPage — VAZIFA (TASK.md): OrdersPage, lekin faqat userID'ning buyurtmalari (GET /orders).
+// Begona buyurtma hech qaysi sahifaga tushmasin: egasi SQL shartida boʻlsin (GB-6.06).
+func (s *Store) UserOrdersPage(ctx context.Context, userID int64, c cursor.Cursor, limit int) (rows []OrderRow, more bool, err error) {
+	return nil, false, ErrTask
+}
+```
+
+| Строки | Что изменилось |
+|---|---|
+| 1–10 | `store`; импорты context, ошибки задания, `slices`, времени и cursor |
+| 12–18 | `OrderRow`: ID, владелец, статус, время в JSON; без суммы |
+| 20–27 | первая страница: без границы, убывание, `$1` — лимит |
+| 28–32 | следующая: меньшая пара, `$1/$2` — граница, `$3` — лимит |
+| 33–39 | предыдущая: большая пара, возрастание, ближайшие к границе строки |
+| 41–53 | `OrdersPage` выбирает нулевой ID / `Prev` / следующий запрос; везде `limit+1` |
+| 54–56 | возврат ошибки базы |
+| 57–59 | при лишней строке — `rows[:limit]`, `more=true` |
+| 60–64 | для `Prev` функция `slices.Reverse` разворачивает обрезанный слайс; возвращаются три результата |
+| 66–73 | `orderRows`: `Query`, проверка ошибки, `defer Close`, пустой `[]OrderRow{}` |
+| 74–83 | `Next`, `Scan(&…)`, UTC, `append`; в конце `rows.Err()` |
+| 85–92 | `ErrTask` и незавершённый `UserOrdersPage` — домашнее задание |
+
+`*Store` — pointer receiver, `args ...any` передаёт параметры; `Scan` записывает значения по адресам вроде `&o.ID`.
+Это приёмы из GB-2.04 и GB-5.05. Пустой слайс даёт JSON `[]`; nil-слайс дал бы `null`.
+`OrderRow` использует только столбцы `orders`. Старый `OrderSummary` присоединял `order_items` и считал сумму; сумма остаётся в деталях заказа.
+
+| Направление | Получено из базы | Возвращено клиенту | `more` |
+|---|---|---|---|
+| вперёд, limit 3 | 2000041, 2000040, 2000039, 2000038 | 2000041, 2000040, 2000039 | true |
+| назад, граница 2000041 | 2000042, 41, 42, 2000044 | 42, 41, 2000042 | true |
+
+Для обратного запроса нужны `>` и `ASC`: сначала ближайшие к границе строки, затем операция среза и разворот.
+Если взять большие пары с `DESC`, вы попадёте к началу списка вместо ближайшей предыдущей страницы.
+
+## Обработчик и ссылки next/prev
+
+```go filename="cmd/api/page.go" showLineNumbers
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+
+	"github.com/abdurahmon27/bozor/internal/cursor"
+	"github.com/abdurahmon27/bozor/internal/store"
+)
+
+// Sahifa hajmi (GB-9.06): mijoz ?limit= bilan tanlaydi, lekin 1–100 oraligʻida — katta limit OFFSET'siz ham
+// bitta soʻrovda koʻp qator oʻqitadi.
+const (
+	defaultLimit = 20
+	maxLimit     = 100
+)
+
+// errBadLimit — ?limit= son emas yoki 1–100 oraligʻida emas.
+var errBadLimit = errors.New("limit notoʻgʻri")
+
+// pageParams soʻrov qatoridan ?limit= va ?cursor= ni oʻqiydi. cursor boʻlmasa — birinchi sahifa (nol Cursor).
+func pageParams(r *http.Request) (cursor.Cursor, int, error) {
+	q := r.URL.Query()
+	limit := defaultLimit
+	if s := q.Get("limit"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 || n > maxLimit {
+			return cursor.Cursor{}, 0, errBadLimit
+		}
+		limit = n
+	}
+	var c cursor.Cursor
+	if s := q.Get("cursor"); s != "" {
+		var err error
+		if c, err = cursor.Decode(s); err != nil {
+			return cursor.Cursor{}, 0, err // cursor.ErrBad → 400
+		}
+	}
+	return c, limit, nil
+}
+
+// orderPage — sahifa javobi. next/prev — tayyor havola (mijoz uni yasamaydi, faqat ochadi); boʻlmasa JSON'da yoʻq.
+type orderPage struct {
+	Items []store.OrderRow `json:"items"`
+	Next  string           `json:"next,omitempty"`
+	Prev  string           `json:"prev,omitempty"`
+}
+
+// newOrderPage havolalarni yasaydi. next — sahifaning oxirgi qatoridan keyingilar, prev — birinchisidan oldingilar.
+//   - oldinga yurilgan (yoki birinchi sahifa): next — more boʻlsa; prev — cursor bilan kelingan boʻlsa (oldinda qator bor);
+//   - orqaga yurilgan (c.Prev): prev — more boʻlsa; next — har doim (oʻsha sahifadan kelindi).
+func newOrderPage(path string, rows []store.OrderRow, more bool, c cursor.Cursor, limit int) orderPage {
+	p := orderPage{Items: rows}
+	if len(rows) == 0 {
+		return p
+	}
+	first, last := rows[0], rows[len(rows)-1]
+	link := func(o store.OrderRow, prev bool) string {
+		tok := cursor.Encode(cursor.Cursor{Prev: prev, CreatedAt: o.CreatedAt, ID: o.ID})
+		return fmt.Sprintf("%s?limit=%d&cursor=%s", path, limit, tok) // base64url: URL'da escape shart emas
+	}
+	if more || c.Prev {
+		p.Next = link(last, false)
+	}
+	if (c.Prev && more) || (!c.Prev && c.ID != 0) {
+		p.Prev = link(first, true)
+	}
+	return p
+}
+```
+
+| Строки | Что делают |
+|---|---|
+| 1–11 | `main`; импорты ошибок, форматирования, HTTP, чисел, cursor и store |
+| 13–21 | лимит по умолчанию 20, максимум 100 и `errBadLimit` |
+| 23–33 | `pageParams`: query string; пустой лимит — 20, иначе `Atoi` и проверка 1–100 |
+| 34–42 | пустой курсор — нулевое значение; остальные проверяет `Decode` |
+| 44–49 | `orderPage`: `items`, непустые `next` и `prev`; это задаёт `omitempty` |
+| 51–58 | `newOrderPage`: на пустой странице ссылок нет |
+| 59–63 | первая/последняя строка, внутренняя функция `link`; `Encode` и `%s?limit=%d&cursor=%s` |
+| 64–66 | `next`, если `more` либо движение назад |
+| 67–71 | условие `prev`, возврат ответа и завершение функции |
+
+Условия ссылок вынесены в следующую таблицу.
+Внутренняя функция `link` использует `path` и `limit`. Безопасный для URL алфавит не требует дополнительного экранирования токена.
+Пустой `?limit=` тоже означает 20; это исключение из формулировки «неверный лимит всегда даёт 400».
+
+| Вход, непустая страница | `next` | `prev` |
+|---|---|---|
+| первая страница, курсора нет | при `more` | нет |
+| курсор вперёд | при `more` | есть |
+| курсор назад | есть | при `more` |
+
+Наличие ссылки не гарантирует, что строки доживут до следующего запроса. `more` относится только к текущему чтению.
+Следующая полная функция — фрагмент `cmd/api/handlers.go`:
+
+```go
+func (a *api) allOrders(w http.ResponseWriter, r *http.Request) {
+	c, limit, err := pageParams(r)
+	if err != nil {
+		writeError(w, r, err) // 400: limit yoki cursor notoʻgʻri
+		return
+	}
+	rows, more, err := a.st.OrdersPage(r.Context(), c, limit)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, newOrderPage("/admin/orders", rows, more, c, limit))
+}
+```
+
+Строка 1 — обработчик, вызываемый admin mux. Строки 2–6 читают лимит/курсор и превращают ошибку в 400 через `writeError`.
+Строки 7–11 вызывают store; ошибки базы тоже идут в `writeError`. Строка 12 записывает страницу со ссылками как JSON 200.
+`r.Context()` передаёт отмену запроса в базу; `http.StatusOK` — 200.
+
+В первом терминале загрузите окружение и запустите API. Оставьте процесс работающим на время следующих запросов:
+
+```bash
+source /tmp/gb906-doc-sol/env.sh
+PORT=18806 go run ./cmd/api
+```
+
+Во втором терминале тоже загрузите окружение. `curl -c` сохраняет cookie, `-b` отправляет его; пароль относится только к seed лаборатории.
+`jq '.items[0], .next'` выводит первый элемент заказов и ссылку продолжения.
+
+```console
+$ curl -s -c /tmp/gb906-doc-sol/admin.txt --json '{"email":"admin@bozor.test","password":"qovun-anjir-tut-uzum-31"}' localhost:18806/login
+{"id":3,"email":"admin@bozor.test","role":"admin"}
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3' | jq '.items[0], .next'
+{
+  "id": 42,
+  "user_id": 2,
+  "status": "yangi",
+  "created_at": "2026-11-30T13:19:30.532121Z"
+}
+"/admin/orders?limit=3&cursor=djE6bjoxNzkzMzEyODAwMDAwMDAwOjIwMDAwNDI"
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3' | jq -c '[.items[].id]'
+[42,41,2000042]
+```
+
+Получите `.next` без кавычек через `jq -r`. `$(…)` записывает результат в `N`; само присваивание ничего не выводит.
+
+```bash
+N=$(curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3' | jq -r .next)
+```
+
+```console
+$ docker compose exec -T db psql -c 'INSERT INTO orders (user_id) VALUES (2) RETURNING id;'
+   id    
+---------
+ 2000044
+(1 row)
+
+INSERT 0 1
+```
+
+Новый 2000044 появился перед страницей. Что вернёт продолжение по `N`?
+**A)** повтор 2000042 · **B)** 2000041, 2000040, 2000039 · **C)** новый 2000044.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Границей осталась пара заказа 2000042. A — ошибка OFFSET; C забывает, что новый заказ расположен до границы.
+
+</details>
+
+```console
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3&cursor=djE6bjoxNzkzMzEyODAwMDAwMDAwOjIwMDAwNDI' | jq -c '[.items[].id], .prev'
+[2000041,2000040,2000039]
+"/admin/orders?limit=3&cursor=djE6cDoxNzkzMzEyNzk4NzUwMDAwOjIwMDAwNDE"
+```
+
+Выше запрос показан с фактическим значением `N`; `"localhost:18806$N"` задаёт тот же адрес.
+`jq -c` печатает массив в одну строку. Сохраним `.prev` в `P` и вернёмся назад:
+
+```bash
+P=$(curl -s -b /tmp/gb906-doc-sol/admin.txt "localhost:18806$N" | jq -r .prev)
+```
+
+```console
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=3&cursor=djE6cDoxNzkzMzEyNzk4NzUwMDAwOjIwMDAwNDE' | jq -c '[.items[].id], .prev'
+[42,41,2000042]
+"/admin/orders?limit=3&cursor=djE6cDoxNzk2MDQ0NzcwNTMyMTIxOjQy"
+```
+
+Здесь также показано фактическое значение `P`. Вернулась старая тройка; теперь есть ещё `prev` к новому 2000044.
+Опустевшая страница возвращает `{"items":[]}` без ссылок.
+
+## Цена: номера страниц и общее количество
+
+Обычный keyset-курсор не позволяет сразу перейти на страницу 500. Используйте «загрузить ещё», ссылки вперёд/назад или фильтр.
+Для корректности нужен однозначный порядок; для скорости — индекс, подходящий условиям и сортировке. Без индекса keyset тоже может дать правильный ответ.
+Перед сортировкой может стоять столбец фильтра равенства: в задании `(user_id, created_at, id)`.
+
+Snapshot (снимок) — состояние данных, видимое этому запросу.
+Нужен ли точный итог через `count(*)` под каждой страницей? Сравним стоимость с оценкой.
+**A)** оба значения всегда точны · **B)** `count(*)` точен для snapshot, `reltuples` — оценка · **C)** `reltuples` всегда ноль.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Статистика может ещё не учитывать последнюю вставку. A путает оценку с подсчётом; C игнорирует обновление статистики.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c '\timing on' -c 'SELECT count(*) FROM orders;' -c "SELECT reltuples::bigint FROM pg_class WHERE relname = 'orders';"
+Timing is on.
+  count  
+---------
+ 2000003
+(1 row)
+
+Time: 83.899 ms
+ reltuples 
+-----------
+   2000002
+(1 row)
+
+Time: 0.862 ms
+```
+
+`	iming on` включает измерение времени psql. `pg_class` — каталог таблиц и других объектов базы (relations); `relname` — имя, `reltuples` — оценка числа строк.
+`::bigint` приводит оценку к целому числу. Ограничьте выборку именем и схемой:
+
+```sql
+SELECT reltuples::bigint FROM pg_class
+WHERE relname = 'orders' AND relnamespace = 'public'::regnamespace;
+```
+
+`relnamespace` указывает схему; `::regnamespace` получает её OID по имени. При проверке точности этот запрос тоже вернул 2 000 002 (2.593 ms).
+Время выше сохранено из первоначального измерения запроса, ограниченного только именем.
+Точный итог — 2 000 003, оценка — 2 000 002: последняя вставка ещё не отражена в статистике.
+33.836/0.602 ms из видео — цитируемые числа; у нас 83.899/0.862 ms. Оба измерения зависят от среды.
+`count(*)` должен учесть все видимые строки: план может сканировать таблицу либо индекс, покрывающий все строки.
+`reltuples` обновляют VACUUM, ANALYZE и некоторые DDL; значение из каталога подходит не вместо любого точного итога.
+
+## Глубже (необязательно): стабильная граница не означает snapshot
+
+Граница курсора работает и после удаления граничной строки: запрос сравнивает сохранённые значения, не обязан находить саму строку.
+Однако изменение столбца сортировки может перенести строку на другую сторону границы.
+`now()` — начало транзакции: поздно закоммиченная строка может появиться там, где клиент уже прошёл.
+Identity ID тоже не задаёт порядок commit. Эта админка не сдвигается как OFFSET при новой вставке, но не гарантирует неизменную выгрузку.
+На пустой странице клиент должен сохранить уже показанную предыдущую страницу; сервер ссылок не создаёт.
+
+Применяя подход на работе, проверяйте глубокую страницу с реальными фильтрами через `EXPLAIN ANALYZE`.
+Дополнительные фильтры, мёртвые tuple, кэш и нагрузка влияют на время индексного сканирования.
+
+## Частые ошибки
+
+**1. Курсор только по времени.** Неверный запрос `created_at < время` выше молча пропустил 41.
+Исправление: `(created_at, id)` в WHERE и ORDER BY; сохраняйте обе величины с полной точностью.
+
+**2. Принимать повреждённый или старый токен.** Например, `cursor=bozor`; вручную заданное далёкое время тоже нужно отклонять.
+Следующие ответы получены заново; `request_id` меняется в каждом запросе.
+
+```console
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?cursor=bozor'
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"cursor notoʻgʻri: next/prev havolasini oʻzgartirmay oching","request_id":"WB6ZVW2U4WJ5FEPFNHLANDBPQ3"}
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?cursor=djE6bjo5MjIzMzcyMDM2ODU0Nzc1ODA3OjQy'
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"cursor notoʻgʻri: next/prev havolasini oʻzgartirmay oching","request_id":"XARX5XEKN5TSVGFMIYGCLZO5YR"}
+$ curl -s -b /tmp/gb906-doc-sol/admin.txt 'localhost:18806/admin/orders?limit=101'
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"limit 1 dan 100 gacha butun son boʻlsin","request_id":"RCIEB2YHF2VZBHYJ454KAVJMTT"}
+```
+
+`Bad Request` — неверный запрос; `detail` объясняет причину клиенту. Это HTTP-ошибка, поэтому `file:line:col` отсутствует.
+Первые две ошибки возникают в `Decode`, третья — в `pageParams`; `problemFor` отображает их в 400.
+Исправление: отправляйте ссылку API без изменений и выбирайте лимит 1–100.
+
+**3. Считать base64url доказательством прав.** Токен не подписан; неизменность не гарантируется.
+Admin mux проверяет права, а `WHERE user_id = …` — владельца в запросе покупателя.
+
+**4. Для `prev` заменить только сравнение.** Вместе с `>` нужны `ASC`, `limit+1`, обрезка и `Reverse`.
+
+**5. Считать `count(*)` на каждой странице.** Сначала уточните требование; на вопрос «есть ли ещё?» отвечает одна лишняя строка.
+
+## Проверьте себя
+
+1. Почему `OFFSET 500000 LIMIT 20` дорог даже с индексом?
+
+<details>
+<summary>Ответ</summary>
+
+Первые 500 000 строк индексного порядка тоже потребляются. В нашем плане Index Scan выдал 500 020, Limit — 20 строк.
+
+</details>
+
+2. Зачем хранить `id` вместе с `created_at` в курсоре?
+
+<details>
+<summary>Ответ</summary>
+
+Для однозначного порядка и точной границы при одинаковом времени. Иначе строка вроде 41 может потеряться.
+
+</details>
+
+3. Предскажите: лимит 3, store получил 4 строки. Сколько элементов будет в JSON и чему равен `more`?
+
+<details>
+<summary>Ответ</summary>
+
+Три; `more=true`. Четвёртая только подтверждает продолжение; граница следующей страницы — последняя возвращённая строка перед ней.
+
+</details>
+
+4. GB-9.03: когда клиент создаёт `Idempotency-Key`?
+
+<details>
+<summary>Ответ</summary>
+
+Один раз для одного намерения, до попыток. При повторе сохраняется тот же ключ.
+
+</details>
+
+5. Даёт ли корректный курсор доступ к заказам другого пользователя?
+
+<details>
+<summary>Ответ</summary>
+
+Нет. Курсор задаёт позицию. Сессия, права администратора и `WHERE user_id = …` ограничивают доступные строки.
+
+</details>
+
+## Домашнее задание
+
+Все шаги из [папки курса и TASK.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor):
+
+- 🟢 **Store:** реализуйте `UserOrdersPage` для трёх случаев: без курсора, вперёд, назад. Ограничьте владельца в SQL, сохраните `limit+1` и `more`.
+- 🟡 **Обработчик:** соедините в `listOrders` функции `pageParams`, `UserOrdersPage(r.Context(), currentUser(r).ID, c, limit)` и `newOrderPage("/orders", …)`. Не берите владельца от клиента.
+- 🟠 **Миграция 00013:** создайте индекс `(user_id, created_at, id)`, удалите `orders_user_id_idx`. В `Down` восстановите старый и удалите новый.
+- 🟡 **Необязательное измерение:** проверьте глубокую страницу пользователя 1 на двух миллионах строк через `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)`. В `Index Cond` нужны владелец и граница; при лимите страницы 20 — 21 строка.
+
+Уровни добавлены в письменном уроке; TASK.md нумерует шаги. Не меняйте `internal/cursor`, `OrdersPage`, `pageParams`, `newOrderPage` и тесты.
+Три необходимые формы SQL:
+
+```sql
+SELECT id, user_id, status, created_at FROM orders
+WHERE user_id = $1
+ORDER BY created_at DESC, id DESC
+LIMIT $2;
+
+SELECT id, user_id, status, created_at FROM orders
+WHERE user_id = $1 AND (created_at, id) < ($2, $3)
+ORDER BY created_at DESC, id DESC
+LIMIT $4;
+
+SELECT id, user_id, status, created_at FROM orders
+WHERE user_id = $1 AND (created_at, id) > ($2, $3)
+ORDER BY created_at, id
+LIMIT $4;
+```
+
+В первом запросе `$1=userID`, `$2=limit+1`; в остальных `$1=userID`, `$2/$3` — граница, `$4=limit+1`.
+Результат обратного запроса разворачивайте после обрезки. Равенство `user_id` идёт первым в индексе, столбцы сортировки — следом.
+`DROP INDEX` удаляет старый индекс; новый также обслуживает его начальный `user_id`.
+
+Проверяйте в папке курса с окружением этой лаборатории:
+
+```bash
+go test ./...
+```
+
+На стартовой копии ожидаемо упали три теста: `TestMyOrders` — ответ ещё массив; `TestUserOrdersPage` — `ErrTask`; `TestUserOrdersIndex` — нового индекса нет, старый остался.
+Тесты создают отдельные схемы и не трогают большую `public.orders`. `royxat_test.go:56` и `page_test.go:110/168/172` указывают места проверок.
+`UserOrdersPage hali yozilmagan` означает «UserOrdersPage ещё не написан». Завершите три шага до прохождения всех тестов.
+[Ответы в solution/](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor/solution).
+
+<details>
+<summary>Ответ</summary>
+
+В ответе `UserOrdersPage` передаёт владельца сессии первым параметром во все три запроса. Обработчик возвращает страницу вместо старого массива.
+00013 создаёт новый индекс и удаляет старый индекс `user_id`. `Down` делает обратное.
+Строки с одинаковым временем сохраняются и на границе; тесты проверяют обоих владельцев, новый INSERT и `prev`.
+Все пакеты эталонного решения прошли проверку. Следующая команда выполнена внутри `solution`:
+
+</details>
+
+```console
+$ go test ./...
+?   	github.com/abdurahmon27/bozor	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/api	6.606s
+?   	github.com/abdurahmon27/bozor/cmd/bosim	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/dualwrite	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/olchov	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/qaytakod	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/relay	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/sms	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/tekshir	0.502s
+?   	github.com/abdurahmon27/bozor/cmd/tolov	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/worker	0.203s
+?   	github.com/abdurahmon27/bozor/cmd/xatolar	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/yetkazish	0.480s
+ok  	github.com/abdurahmon27/bozor/internal/cursor	(cached)
+ok  	github.com/abdurahmon27/bozor/internal/events	(cached)
+ok  	github.com/abdurahmon27/bozor/internal/idem	0.775s
+ok  	github.com/abdurahmon27/bozor/internal/jobs	2.538s
+ok  	github.com/abdurahmon27/bozor/internal/outbox	1.744s
+ok  	github.com/abdurahmon27/bozor/internal/password	(cached)
+?   	github.com/abdurahmon27/bozor/internal/pgtest	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/retry	(cached)
+?   	github.com/abdurahmon27/bozor/internal/sms	[no test files]
+?   	github.com/abdurahmon27/bozor/internal/smsfake	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/store	2.784s
+ok  	github.com/abdurahmon27/bozor/internal/webhook	(cached)
+```
+
+В основной папке также выполнен `go vet ./...`:
+
+```console
+$ go vet ./...
+
+```
+
+Команда ничего не вывела. Остановите API через Ctrl+C в его терминале. Затем удалите именно эту лабораторию вместе с томом:
+
+```bash
+docker compose down -v
+```
+
+`COMPOSE_PROJECT_NAME=gb906-doc-sol` выбирает контейнер, сеть и большой заполненный том только этого проекта.
+Следующий урок — [GB-9.07 · Cache-aside](/lab/youtube/gb#gb-9-07).
+
+## Источники
+
+- [PostgreSQL 18: LIMIT and OFFSET](https://www.postgresql.org/docs/18/queries-limit.html).
+- [PostgreSQL 18: Row Constructor Comparison](https://www.postgresql.org/docs/18/functions-comparisons.html#ROW-WISE-COMPARISON).
+- [PostgreSQL 18: Indexes and ORDER BY](https://www.postgresql.org/docs/18/indexes-ordering.html), [Multicolumn Indexes](https://www.postgresql.org/docs/18/indexes-multicolumn.html).
+- [PostgreSQL 18: EXPLAIN](https://www.postgresql.org/docs/18/sql-explain.html), [Using EXPLAIN](https://www.postgresql.org/docs/18/using-explain.html), [ANALYZE details](https://www.postgresql.org/docs/18/using-explain.html#USING-EXPLAIN-ANALYZE), [measurement caveats](https://www.postgresql.org/docs/18/using-explain.html#USING-EXPLAIN-CAVEATS), [Release 18](https://www.postgresql.org/docs/18/release-18.html).
+- [PostgreSQL 18: ALTER TABLE](https://www.postgresql.org/docs/18/sql-altertable.html), [generate_series](https://www.postgresql.org/docs/18/functions-srf.html), [transaction time](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT), [timestamp range and precision](https://www.postgresql.org/docs/18/datatype-datetime.html), [visibility map](https://www.postgresql.org/docs/18/storage-vm.html).
+- [PostgreSQL 18: pg_class.reltuples](https://www.postgresql.org/docs/18/catalog-pg-class.html), [count(*) cost](https://www.postgresql.org/docs/18/functions-aggregate.html), [PostgreSQL wiki: Slow Counting](https://wiki.postgresql.org/wiki/Slow_Counting).
+- [Markus Winand: We need tool support for keyset pagination](https://use-the-index-luke.com/no-offset).
+- [Go: encoding/base64](https://pkg.go.dev/encoding/base64), [RawURLEncoding](https://pkg.go.dev/encoding/base64#pkg-variables), [Time.UnixMicro](https://pkg.go.dev/time#Time.UnixMicro), [slices.Reverse](https://pkg.go.dev/slices#Reverse), [RFC 4648 §5](https://www.rfc-editor.org/rfc/rfc4648#section-5), [jq manual](https://jqlang.org/manual/).
+- [GB-9.06: code and recorded outputs](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor), [GB-9.05: replay window](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-05-webhook), [GB-9.03: Idempotency-Key](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency).
+
+Результаты: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, PostgreSQL 18.7 (`postgres:18-alpine`), goose v3.30.2; 2026-11-30.
+Измерения видео помечены как цитируемые; все показанные эксперименты выполнены заново. Время, состояние буферов, время миграции и `request_id` меняются.
+
+## Видео и код
+
+▶️ Видео скоро выйдет. Эта страница объясняет урок полностью, ждать видео не обязательно.
+
+💻 [Код и ответы к домашнему заданию на GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-06-cursor)
+
+---
+
+← Предыдущий урок: [GB-9.05](/lab/youtube/gb/gb-9-05/ru) · Следующий урок: [GB-9.07](/lab/youtube/gb#gb-9-07) → · [Все уроки](/lab/youtube/gb)
+
+</div>
