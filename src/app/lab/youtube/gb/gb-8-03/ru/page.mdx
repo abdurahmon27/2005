@@ -1,0 +1,819 @@
+---
+title: "Graceful shutdown: не обрывать запрос после SIGTERM"
+date: "2026/11/28"
+description: "Корректно остановите bozor API: signal.NotifyContext, http.Server.Shutdown с дедлайном, ожидание фоновых задач и таймауты сервера."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 1
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-8-03/ru"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-8-03"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-8-03/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-8-03/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-8-03"
+---
+
+<div lang="ru">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-8-03) · **Русский** · [English](/lab/youtube/gb/gb-8-03/en)  
+Урок GB-8.03 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-8-03) · ▶️ видео скоро · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-03-graceful-shutdown)
+
+> Это полная письменная версия видеоурока: по ней можно учиться, не смотря (и не слушая) видео. Само видео на узбекском языке.
+
+## Что вы узнаете
+
+При выпуске новой версии старый процесс bozor останавливается. Что случится с текущим запросом и чеком заказа?
+
+**Одна идея:** остановка тоже часть работы. Сначала перестаём принимать соединения, ждём активные HTTP-запросы, затем фоновые задачи и закрываем базу.
+У ожидания должен быть срок, а его истечение должно возвращать ошибку. Это **корректная остановка** (graceful shutdown).
+
+После урока вы сможете:
+
+- превращать `SIGINT` и `SIGTERM` в отмену контекста;
+- отклонять новые соединения, позволяя активным запросам завершиться;
+- назначить сервер владельцем горутин отправки чеков, который дождётся их завершения;
+- настроить четыре таймаута сервера и проверить задание `waitBG` тестами.
+
+| Слово | Простой смысл | Английский термин |
+|---|---|---|
+| сигнал | короткое уведомление от операционной системы процессу | signal |
+| корректная остановка | отказ от новой работы и ограниченное ожидание уже начатой | graceful shutdown |
+| владелец горутины | код, отвечающий за ожидание работы, которую он начал | goroutine owner |
+
+Вспомогательные понятия: **таймауты сервера** ограничивают чтение, запись и ожидание в соединениях.
+`time.ParseDuration` превращает строку `"3s"` в длительность три секунды.
+
+## Что нужно знать заранее
+
+- [GB-8.02 · slog и request_id](/lab/youtube/gb/gb-8-02/ru): JSON-логи, логгер запроса, `loggerFrom`.
+- [GB-7.03 · select и context](/lab/youtube/gb/gb-7-03/ru), [GB-7.02 · Каналы](/lab/youtube/gb/gb-7-02/ru): `<-`, буфер, `Done`, `Err`, `WithTimeout`.
+- [GB-7.01 · Жизнь горутины](/lab/youtube/gb/gb-7-01/ru), [GB-7.06 · Проверка утечек](/lab/youtube/gb/gb-7-06/ru), [GB-7.07 · Импортёр](/lab/youtube/gb/gb-7-07/ru): `WaitGroup.Go`, владелец и контекст завершения.
+- [GB-8.01 · Конфигурация](/lab/youtube/gb/gb-8-01/ru), [GB-4.04 · HTTP-сервер](/lab/youtube/gb/gb-4-04/ru), [GB-4.03 · Обработчик](/lab/youtube/gb/gb-4-03/ru), [GB-4.01 · HTTP](/lab/youtube/gb/gb-4-01/ru): `run`, `http.Server`, `/health`, curl и nc.
+- [GB-5.02 · Docker](/lab/youtube/gb/gb-5-02/ru), [GB-5.05 · pgxpool](/lab/youtube/gb/gb-5-05/ru), [GB-5.06 · Миграции](/lab/youtube/gb/gb-5-06/ru): локальный Postgres, пул, goose и начальные данные.
+- [GB-5.10 · API заказов](/lab/youtube/gb/gb-5-10/ru), [GB-6.04 · Сессии](/lab/youtube/gb/gb-6-04/ru), [GB-6.06 · Владелец заказа](/lab/youtube/gb/gb-6-06/ru), [GB-6.01 · Middleware](/lab/youtube/gb/gb-6-01/ru): `PlaceOrder`, вход и цепочка обработки запроса.
+- [GB-2.04 · Указатели](/lab/youtube/gb/gb-2-04/ru), [GB-2.08 · Ошибки](/lab/youtube/gb/gb-2-08/ru), [GB-2.09 · defer и recover](/lab/youtube/gb/gb-2-09/ru), [GB-1.08 · Тесты](/lab/youtube/gb/gb-1-08/ru): `&`, `*`, `%w`, выход и проверки.
+
+Код запускается в `go-backend-uz/lessons/gb-8-03-graceful-shutdown`, с собственным `go.mod`. Опытам с HTTP и Postgres нужен локальный терминал.
+Работайте в копии папки урока. Для старого сервера понадобится также копия `gb-8-02-slog/solution`.
+
+При повторной проверке использовались порт API `18883`, порт Postgres `55883` и проект Compose `gb803docs`.
+В видео порты `8783` и `5583`. В копии измените привязку в `compose.yaml` на `127.0.0.1:55883:5432`.
+Подготовьте `DATABASE_URL` для этой базы в локальном `.env`, как в GB-8.01; не выводите данные подключения на страницу или в логи.
+Проект создаёт собственный volume `gb803docs_pgdata`. Нужны Go 1.27.4, Docker Compose, goose, Bash, curl и OpenBSD nc.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+set -a; . ./.env; set +a
+docker compose -p gb803docs up -d --wait
+GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DATABASE_URL" GOOSE_MIGRATION_DIR=migrations goose up
+docker compose -p gb803docs exec -T db psql -q -f /lab/seed.sql
+```
+
+`GOTOOLCHAIN` выбирает версию Go; `CGO_ENABLED=0` позволяет собирать без компилятора C.
+`set -a` и `. ./.env` экспортируют настройки в окружение; `set +a` отключает автоматический экспорт.
+`-p` отделяет проект Compose; `--wait` ждёт готовности. Goose создаёт схему, `seed.sql` — демонстрационные данные.
+Если при первом запуске база ещё отклоняет соединения, повторите миграцию после её готовности.
+
+**Вспомните GB-8.02:** какое поле связывает все строки лога одного запроса?
+**A)** `time` · **B)** `request_id` · **C)** `path`
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Middleware `requestID` присваивает каждому запросу ID. `time` — время; `path` может совпадать у разных запросов.
+Сегодня этот же логгер поможет проследить чек и остановку.
+
+</details>
+
+## Без обработки сигнала запрос обрывается
+
+Процесс должен получать просьбу об остановке извне. В Linux **сигнал** передаёт это уведомление с именем и номером.
+
+| Сигнал | Номер | Источник и результат |
+|---|---|---|
+| `SIGINT` | 2 | Ctrl+C в терминале; обычная программа Go завершается |
+| `SIGTERM` | 15 | `kill`, `pkill`, обычный `docker stop` или systemd; обычная программа Go завершается |
+| `SIGKILL` | 9 | принудительное завершение; программа не может перехватить сигнал |
+
+Это опыт в Linux; номера сигналов не являются общим правилом для всех систем.
+Несмотря на имя, `kill` отправляет сигнал. `pkill` ищет процессы по имени; по умолчанию отправляет `SIGTERM`.
+
+Для медленного запроса временно замените `healthHandler` в `cmd/api/handlers.go` вашей копии:
+
+```go
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	d, _ := time.ParseDuration(r.FormValue("sekin")) // namoyish uchun, vaqtincha
+	time.Sleep(d)
+	fmt.Fprintln(w, "ok")
+}
+```
+
+Это демонстрационный фрагмент: двух строк задержки в файле курса нет. Импорт `time` в нём уже есть.
+
+| Строка | Код | Что делает |
+|---|---|---|
+| 1 | `healthHandler(w, r)` | `w` записывает ответ, `r` хранит входящий запрос |
+| 2 | `r.FormValue("sekin")` | в этом GET-запросе получает параметр URL; «sekin» означает «медленно» |
+| 2 | `d, _ := time.ParseDuration(...)` | сохраняет длительность в `d`, `_` отбрасывает ошибку; без параметра `d = 0` |
+| 3 | `time.Sleep(d)` | заставляет текущую горутину обработчика ждать указанное время |
+| 4–5 | `fmt.Fprintln(w, "ok")` | записывает `ok` с переводом строки и возвращается |
+
+Этот пример не проверяет входное значение; не оставляйте его в настоящем `/health`.
+Запустите сервер из копии предыдущего урока в первом терминале:
+
+```bash
+go build -o gb803docs ./cmd/api
+./gb803docs -port 18883 >api.log 2>&1; echo "kod: $?"
+```
+
+`-o gb803docs` выбирает имя бинарного файла, отделяя сервер от других лабораторий.
+`>api.log 2>&1` направляет оба потока вывода в файл. `; echo` после остановки печатает код завершения из Bash-параметра `$?`.
+
+Во втором терминале запустите curl с трёхсекундным запросом. Через секунду в третьем выполните `pkill -e -x gb803docs`.
+`-x` задаёт полное совпадение имени; `-e` печатает PID получателя сигнала. Такое имя должно быть только у процесса этой лаборатории.
+
+**Предскажите:** что получит curl от старого сервера? **A)** `ok` · **B)** обрыв без ответа · **C)** бесконечное ожидание
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Старый `run` не перехватывает сигнал. Процесс завершается, не дожидаясь активного запроса.
+A предполагает неявное ожидание; C — что после сигнала процесс останется жив.
+
+</details>
+
+```console
+$ curl -sS 'localhost:18883/health?sekin=3s'
+curl: (52) Empty reply from server
+```
+
+`Empty reply from server` означает, что сервер закрыл соединение без ответа. `(52)` — код ошибки curl.
+При повторном запуске сервер завершился со статусом `kod: 143` («код: 143»), как и в видео.
+`143 = 128 + 15`: так Bash сообщает о завершении команды сигналом. Сервер не вызывал `os.Exit(143)`.
+Сообщение `Terminated` тоже выводит shell, а не логгер Go. При создании заказа такой обрыв оставляет результат неизвестным клиенту.
+
+## `NotifyContext`: превращаем сигнал в наблюдаемое состояние
+
+Вместо немедленного выхода передадим управление коду остановки. В начале `run`, до подключения к базе:
+
+```go
+sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+defer stop()
+```
+
+Первая строка создаёт контекст `sigCtx` и функцию `stop`. Пакет `os/signal` следит за сигналами.
+`os.Interrupt` — это `SIGINT`; `syscall.SIGTERM` выбирает второй сигнал Linux.
+Сигнал, отмена родительского контекста или `stop()` закрывают канал `Done()` возвращённого контекста.
+`defer stop()` освобождает ресурсы наблюдения на каждом пути возврата из `run`.
+
+`stop()` отменяет эту регистрацию. В обычном терминале, если других подписчиков не осталось, следующий Ctrl+C снова завершит программу.
+Это не безусловная гарантия: процесс мог унаследовать игнорирование `SIGINT`.
+Поэтому проверочный фоновый скрипт перед запуском восстанавливал стандартную обработку `SIGINT`, как в терминале.
+
+`ListenAndServe` блокирует выполнение. Перенесём его в отдельную горутину, чтобы `run` мог следить и за сигналом:
+
+```go
+var bg sync.WaitGroup
+srv := newServer(cfg.addr(), store.New(pool), logger, &bg)
+errc := make(chan error, 1)
+go func() { errc <- srv.ListenAndServe() }()
+
+select {
+case err := <-errc:
+	return err // server signalsiz toʻxtadi: masalan, port band
+case <-sigCtx.Done():
+}
+```
+
+| Строка | Код | Что делает |
+|---|---|---|
+| 1–2 | `bg`, `&bg`, `newServer` | создаёт учёт фоновых задач и передаёт серверу его адрес; используется один общий WaitGroup |
+| 3 | `make(chan error, 1)` | создаёт `errc`, канал с буфером для одной ошибки |
+| 4 | `go func() { ... }()` | запускает сервер и отправляет возвращённую ошибку в `errc` через `<-` |
+| 6–8 | `case err := <-errc` | возвращает ошибку запуска сервера, например занятый порт |
+| 9–10 | `<-sigCtx.Done()` | получает из закрытого канала и переходит к остановке |
+
+Даже если после сигнала `errc` больше не читают, одна отправка помещается в буфер. Отправляющая горутина не зависает.
+Если обе ветки готовы одновременно, `select` случайно выбирает одну из готовых.
+
+| Состояние | Горутина сервера | `run` |
+|---|---|---|
+| работает | внутри `ListenAndServe` | ждёт в `select` |
+| порт занят | отправляет ошибку в `errc` | возвращает ошибку |
+| пришёл сигнал | активный запрос ещё есть | переходит к `Shutdown` |
+
+## `Shutdown`: перестаём принимать новое и ждём начатое
+
+После сигнала `sigCtx` уже отменён. Для завершения создайте независимый дедлайн:
+
+```go
+stop()
+logger.Info("toʻxtash boshlandi")
+shCtx, shCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+defer shCancel()
+if err := srv.Shutdown(shCtx); err != nil {
+	srv.Close()
+	return fmt.Errorf("shutdown: %w", err)
+}
+```
+
+- `stop()` позволяет следующему сигналу снова действовать обычным образом; затем записывается лог начала остановки.
+- `shCtx` и `shCancel` — контекст завершения с восемью секундами поверх `Background()` и функция освобождения его ресурсов.
+- `defer shCancel()` освобождает таймер при возврате из `run`.
+- `srv.Shutdown(shCtx)` ждёт синхронно. При ошибке `Close` пытается оборвать оставшиеся управляемые соединения.
+- `%w` сохраняет исходную ошибку, добавляя префикс `shutdown:`.
+
+[Официальный контракт Shutdown](https://pkg.go.dev/net/http#Server.Shutdown) определяет три этапа:
+
+| Этап | До | После |
+|---|---|---|
+| закрытие слушателя | порт принимает новые соединения | новые соединения не принимаются |
+| закрытие простаивающих соединений | keep-alive ждёт следующий запрос | простаивающие соединения закрыты |
+| ожидание активных соединений | обработчик выполняет запрос | освободившееся соединение закрывается либо возвращается ошибка дедлайна |
+
+**Keep-alive** — HTTP-соединение, оставленное открытым для следующего запроса.
+`Shutdown` может вернуть ошибку контекста или закрытия слушателя; успех — `nil`.
+Истечение дедлайна само по себе не закрывает активные соединения принудительно: поэтому при ошибке вызывается `srv.Close()`.
+`Close` не знает о перехваченных соединениях и не ждёт завершения горутин обработчиков.
+
+При начале `Shutdown` `ListenAndServe` возвращает `http.ErrServerClosed`. `main` не должен немедленно выходить.
+В нашем коде ожидание находится внутри `run`: он продолжает работу до возврата `Shutdown`.
+
+**Предскажите:** что получат старый трёхсекундный curl и новый curl после сигнала?
+**A)** оба `ok` · **B)** старый `ok`, новому отказ · **C)** оба оборвутся
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Слушатель закрыт, но активный запрос ещё ожидается. A предполагает, что новые соединения по-прежнему доступны.
+C путает `Shutdown` с `Close`, который сразу обрывает активные соединения.
+
+</details>
+
+Добавьте временный медленный обработчик в копию нового урока. Повторите тот же запуск и сигнал через секунду.
+Новый запрос в третьем терминале:
+
+```console
+$ curl -sS localhost:18883/health
+curl: (7) Failed to connect to localhost:18883 after 0 ms: Could not connect to server
+```
+
+`Failed to connect` — соединение установить не удалось; `(7)` — ошибка подключения curl. Старый запрос получает:
+
+```console
+$ curl -sS 'localhost:18883/health?sekin=3s'
+ok
+```
+
+Порядок логов при проверке: `toʻxtash boshlandi` («остановка началась») → `/health`, статус `200` → `toʻxtadi` («остановлен»); код завершения `0`.
+В видео результат тот же. Получение сигнала больше не означает автоматический статус `143`: приложение завершает работу самостоятельно.
+
+## Истёк дедлайн: ошибка и принудительное закрытие
+
+**Промежуточный вопрос:** обработчик ждёт 15 секунд, сигнал приходит через секунду. `shutdownTimeout` — восемь секунд.
+**A)** через 15 секунд `ok`, код `0` · **B)** примерно через 8 секунд после сигнала ошибка, код `1` · **C)** сразу код `143`
+
+<details>
+<summary>Ответ</summary>
+
+**B.** `Shutdown` не может ждать оставшиеся 14 секунд. `Close` разрывает соединение, `run` возвращает ошибку, а `main` выходит с кодом `1`.
+A игнорирует дедлайн; C — обработку сигналов.
+
+</details>
+
+Повторите опыт на том же сервере с `sekin=15s`:
+
+```console
+$ curl -sS 'localhost:18883/health?sekin=15s'
+curl: (52) Empty reply from server
+```
+
+Две строки из повторно полученного вывода сервера; конфигурация и JSON-логи опущены:
+
+```text
+xato: shutdown: context deadline exceeded
+kod: 1
+```
+
+`context deadline exceeded` означает истечение срока контекста. При проверке прошло 9 секунд: 1 до сигнала и 8 после.
+В видео тоже 9 секунд. Обычно Docker ждёт Linux-контейнер 10 секунд, но настройки или `--timeout` меняют это значение.
+Здесь `8 / 10 = 0.8`: замысел — оставить две секунды до внешнего принудительного завершения.
+Важен этот запас; восемь секунд не являются готовым выбором для любого сервиса.
+
+Восемь секунд — общий бюджет для `Shutdown` и `waitBG`, а не строгая общая гарантия для `Close`, задержавшегося обработчика или `pool.Close()`.
+Код, игнорирующий отмену, может задержать очистку. Начальный `waitBG` тоже пока игнорирует дедлайн: это исправляется в задании.
+
+В отдельном опыте второй `SIGINT` отправлен через 0.5 секунды после первого. При обычной обработке сигналов терминала результат — `kod: 130`.
+Для Bash это `128 + 2`; сигнал после `stop()` завершил процесс.
+Код `1` для ошибок выбирает само приложение; определение успеха в systemd также зависит от его настроек.
+
+## `Shutdown` не ждёт горутину отправки чека
+
+**Перехваченное соединение** — соединение, выведенное из управления `net/http`, например WebSocket через HTTP/1.
+`Shutdown` не закрывает и не ждёт его. `RegisterOnShutdown` регистрирует callback, начинающий остановку конкретного протокола.
+Callback не должен ждать завершения; приложение организует ожидание отдельно. `Close` тоже не закрывает такие соединения.
+
+Самостоятельная горутина, запущенная обработчиком, тоже не равна времени жизни HTTP-запроса.
+После успешной записи заказа через `PlaceOrder` прежний простой вариант выглядел так:
+
+```go
+logger := loggerFrom(r.Context())
+go sendReceipt(logger, o)
+writeJSON(w, http.StatusCreated, o)
+```
+
+`o` — записанный заказ. `loggerFrom` получает логгер с атрибутом `request_id` этого запроса.
+`go` запускает отправку чека без ожидания; `writeJSON` отправляет ответ `201`.
+
+**Предскажите:** появится ли `chek yuborildi` («чек отправлен»), если сразу после заказа придёт сигнал?
+**A)** до `toʻxtadi` · **B)** нет · **C)** гарантированно после `toʻxtadi`
+
+<details>
+<summary>Ответ</summary>
+
+**B, в этой двухсекундной демонстрации.** HTTP-обработчик уже завершился; сервер не учитывает отправку чека.
+При возврате из `main` другие горутины не ожидаются. A и C предполагают, что кто-то гарантирует продолжение жизни процесса.
+
+</details>
+
+При проверке в копии временно заменили `a.bg.Go(...)` на `go sendReceipt(logger, o)`:
+
+```console
+$ ./buyurtma.sh 18883 && pkill -x gb803docs
+POST /orders → 201
+```
+
+`buyurtma.sh` («заказ.sh») входит под локальной демонстрационной учётной записью и отправляет один заказ. Данные доступа не печатает.
+`&&` выполняет вторую команду только при успехе первой.
+При проверке были `201`, `toʻxtash boshlandi`, `toʻxtadi` и код `0`, но строки чека не было.
+Это тихая ошибка: код `0` не доказывает завершение всей бизнес-работы.
+
+Назначим владельцем сервер. Поле в `api` и отслеживаемый вызов внутри `createOrder`:
+
+```go
+bg *sync.WaitGroup
+```
+
+```go
+logger := loggerFrom(r.Context())
+a.bg.Go(func() { sendReceipt(logger, o) })
+writeJSON(w, http.StatusCreated, o)
+```
+
+`*sync.WaitGroup` — указатель на один общий счётчик задач. `a.bg.Go` запускает функцию в горутине и учитывает её завершение.
+Созданный в `run` адрес `&bg` попадает в `api` через `newServer` → `newHandler` → `newMux`.
+Только после успешного `Shutdown`:
+
+```go
+if err := waitBG(shCtx, &bg); err != nil {
+	return fmt.Errorf("fon ishlari: %w", err)
+}
+logger.Info("toʻxtadi")
+return nil
+```
+
+Ошибка `waitBG` получает префикс `fon ishlari:` («фоновые задачи:»); при успехе записывается `toʻxtadi` и возвращается `nil`.
+К этому моменту все обработчики завершились, поэтому после начала `waitBG` обработчик не добавит новый чек.
+Добавление новой работы при нулевом счётчике WaitGroup должно происходить до начала `Wait`.
+
+Повтор той же команды с исходным `a.bg.Go` дождался и чека. Порядок логов:
+`toʻxtash boshlandi` → `chek yuborildi`, `order_id: 44` → `toʻxtadi` → код `0`.
+При проверке чек записан примерно через 1.98 секунды после сигнала, в видео — примерно через 2 секунды.
+
+Ниже полный `receipt.go` из курса. Отправку email заменяют две секунды ожидания и лог:
+
+```go filename="cmd/api/receipt.go" showLineNumbers
+package main
+
+// Chek (GB-7.01'dagi vaʼda). Buyurtma yozilgach xaridorga chek yuboriladi. Email servisi bu laboratoriyada
+// simulyatsiya: receiptDelay kutib, log'ga bitta qator yozadi. Javob chekni kutib qolmasin deb chek fonda,
+// alohida goroutine'da ketadi.
+//
+// Har goroutine'ning egasi bor (GB-7.01): chek goroutine'larining egasi — server. createOrder ularni bg.Go bilan
+// boshlaydi, run esa toʻxtashda Shutdown'dan keyin waitBG bilan kutadi. «go sendReceipt(…)» boʻlsa, Shutdown
+// handler'lar tugashini kutadi, lekin ular boshlagan goroutine'larni bilmaydi: jarayon chiqqanda chek yoʻqoladi.
+//
+// Goroutine'ga r.Context() emas, logger beriladi: soʻrov context'i handler qaytganda bekor boʻladi
+// (go doc net/http.Request.Context), chek esa handler'dan keyin ham ishlaydi.
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/store"
+)
+
+// receiptDelay — email servisining javob vaqti (simulyatsiya). Testlar uni qisqartiradi.
+var receiptDelay = 2 * time.Second
+
+// sendReceipt — chekni yuborish (simulyatsiya): kutadi va log'ga yozadi.
+// Fon goroutine'idagi panic'ni recoverPanic middleware ushlamaydi (u boshqa goroutine'da) va butun server
+// yiqiladi (GB-7.01, GB-6.01): shuning uchun chek oʻz panic'ini oʻzi ushlab, log'ga yozadi.
+func sendReceipt(logger *slog.Logger, o store.Order) {
+	defer func() {
+		if v := recover(); v != nil {
+			logger.Error("chek: panic", "order_id", o.ID, "panic", v)
+		}
+	}()
+	time.Sleep(receiptDelay)
+	logger.Info("chek yuborildi", "order_id", o.ID)
+}
+
+// waitBG — bg'dagi hamma fon ishi tugaguncha kutadi.
+// VAZIFA (TASK.md): ctx tugasa (Shutdown'ning muddati), kutishni toʻxtatib ctx.Err() qaytarsin.
+// Hozir ctx eʼtiborsiz: chek osilib qolsa, run ham osilib qoladi va docker stop jarayonni SIGKILL bilan oʻldiradi.
+func waitBG(ctx context.Context, bg *sync.WaitGroup) error {
+	bg.Wait()
+	return nil
+}
+```
+
+| Строка | Код | Что делает |
+|---|---|---|
+| 1 | `package main` | входит в исполняемый пакет API |
+| 3–12, 23, 26–28, 39–41 | комментарии | объясняют владельца чека, контекст и границы задания |
+| 14–21 | `import` | подключает контекст, логгер, WaitGroup, время и тип заказа |
+| 24 | `receiptDelay` | переменная пакета с задержкой две секунды; тесты её сокращают |
+| 29 | `sendReceipt(logger, o)` | принимает указатель на логгер и значение заказа |
+| 30–34 | `defer func() ... recover()` | перехватывает панику именно этой горутины и записывает ошибку с ID заказа |
+| 35–37 | `Sleep`, `Info` | ждёт, записывает завершение чека и возвращается |
+| 42 | `waitBG(ctx, bg) error` | принимает контекст с дедлайном и общий WaitGroup |
+| 43–45 | `bg.Wait(); return nil` | ждёт все задачи, пока не проверяя контекст |
+
+Middleware `recoverPanic` не ловит панику другой горутины, поэтому у `sendReceipt` собственный `defer`.
+Чеку не передают `r.Context()`: этот контекст отменяется при возврате обработчика. Логгер сохраняет ID запроса.
+
+## Полный `main.go` и порядок освобождения ресурсов
+
+Фрагменты собираются в следующую программу. Файл курса приведён точно; временный медленный обработчик находится в другом файле.
+
+```go filename="cmd/api/main.go" showLineNumbers
+// api — bozor API'si (GB-6.08'dagi himoyalangan bozor), sozlamasi tashqaridan (GB-8.01), log'lari slog bilan (GB-8.02),
+// endi signal kelganda yumshoq toʻxtaydi (GB-8.03, graceful shutdown):
+//
+//	SIGINT (Ctrl+C) yoki SIGTERM (kill, docker stop, systemctl stop) → yangi ulanish qabul qilinmaydi,
+//	ishlayotgan soʻrovlar oxirigacha bajariladi, fon ishlari (chek) kutiladi, keyin Postgres pool'i yopiladi.
+//	Hammasi shutdownTimeout ichida; ulgurmasa — xato va 1 kodi.
+//
+//	docker compose up -d --wait
+//	goose up                     (GOOSE_DRIVER, GOOSE_DBSTRING, GOOSE_MIGRATION_DIR: GB-5.06)
+//	docker compose exec db psql -f /lab/seed.sql
+//	cp .env.example .env         (bir marta; .env gitga tushmaydi)
+//	set -a; . ./.env; set +a     (.env'dagi qatorlarni muhitga eksport qiladi)
+//	go build ./cmd/api && ./api  → JSON log qatorlari stdout'ga (GB-8.02); Ctrl+C → "toʻxtash boshlandi", "toʻxtadi"
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/store"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// shutdownTimeout — signaldan keyin toʻxtashga beriladigan eng koʻp vaqt: Shutdown va fon ishlari birgalikda.
+// docker stop standart holda 10 soniya kutadi, keyin SIGKILL yuboradi (uni ushlab boʻlmaydi): muddat undan qisqa.
+const shutdownTimeout = 8 * time.Second
+
+// newServer — bozor API serveri (GB-4.04). Handler — newHandler: middleware zanjiri, ichida newMux (GB-6.01).
+// logger — asosiy logger (GB-8.02). bg — handler'lar boshlagan fon ishlari (chek, receipt.go); ularni run kutadi.
+// Toʻrt timeout (GB-8.03): har biri bitta ulanish serverni qancha band qila olishini cheklaydi.
+func newServer(addr string, st *store.Store, logger *slog.Logger, bg *sync.WaitGroup) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           newHandler(st, logger, bg),
+		ReadHeaderTimeout: 5 * time.Second,  // soʻrov qatori va sarlavhalar
+		ReadTimeout:       10 * time.Second, // butun soʻrov, body bilan
+		WriteTimeout:      30 * time.Second, // sarlavhalar oʻqilgandan javob yozilib boʻlguncha
+		IdleTimeout:       time.Minute,      // keep-alive ulanish keyingi soʻrovni kutishi
+	}
+}
+
+func main() {
+	err := run(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return // -h: flag yordam matnini chiqardi, bu xato emas
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "xato:", err)
+		os.Exit(1)
+	}
+}
+
+// run — dasturning hammasi shu yerda (GB-5.10): xato qaytaradi, defer'lar ishlaydi, chiqish kodini main hal qiladi.
+// Toʻxtash tartibi defer'lar bilan: run Shutdown va fon ishlari tugagandagina qaytadi, keyin defer pool.Close() —
+// Postgres'ni ishlatayotgan soʻrov qolmaganda.
+func run(args []string) error {
+	cfg, err := loadConfig(args)
+	if err != nil {
+		return err
+	}
+	// GB-8.02: log — JSON qatorlar, stdout'ga (Twelve-Factor App, XI. Logs). nil — standart sozlama: daraja Info.
+	handler := slog.NewJSONHandler(os.Stdout, nil)
+	logger := slog.New(handler)
+	// slog.Default() ham shu logger: loggerFrom'ning zaxirasi va log paketi ham JSON yozadi, stdout'ga.
+	slog.SetDefault(logger)
+	logger.Info("config", "config", cfg) // cfg.LogValue() chaqiriladi: parol chiqmaydi
+
+	// GB-8.03: SIGINT (Ctrl+C) yoki SIGTERM kelganda sigCtx bekor boʻladi. Signal endi dasturni oʻldirmaydi.
+	// Eng boshida: Postgres'ga ulanish paytida kelgan signal ham ulanishni bekor qiladi (ctx sigCtx'dan).
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	ctx, cancel := context.WithTimeout(sigCtx, 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, cfg.databaseURL)
+	if err != nil {
+		return err
+	}
+	// defer'lar teskari tartibda ishlaydi: pool.Close() eng oxirida, server va fon ishlari tugagandan keyin.
+	defer pool.Close()
+	if err := pool.Ping(ctx); err != nil { // baza ishlamasa server ishga tushmaydi
+		return err
+	}
+	logger.Debug("Postgres ulandi") // Debug < Info: standart sozlamada yozilmaydi
+
+	// bg — handler'lar boshlagan fon ishlari. bg.Go faqat handler ichida chaqiriladi, Shutdown esa hamma handler
+	// tugashini kutadi: waitBG boshlanganda yangi bg.Go boʻlmaydi (sync.WaitGroup: Wait bilan parallel Add mumkin emas).
+	var bg sync.WaitGroup
+	srv := newServer(cfg.addr(), store.New(pool), logger, &bg)
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	logger.Info("bozor API ishga tushdi", "addr", cfg.addr())
+
+	select {
+	case err := <-errc:
+		return err // server signalsiz toʻxtadi: masalan, port band
+	case <-sigCtx.Done():
+	}
+	stop() // signal kuzatuvi oʻchdi: ikkinchi Ctrl+C dasturni darhol toʻxtatadi
+	logger.Info("toʻxtash boshlandi")
+
+	shCtx, shCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer shCancel()
+	if err := srv.Shutdown(shCtx); err != nil {
+		// Muddat tugadi: qolgan ulanishlarni uzamiz. Ularning r.Context()'i bekor boʻladi, r.Context() bilan ketgan
+		// SQL soʻrovlar qaytib, pool ulanishlarini qaytaradi — shunda defer pool.Close() osilib qolmaydi.
+		// Fon ishlari bu yoʻlda kutilmaydi: muddat allaqachon tugagan.
+		srv.Close()
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	if err := waitBG(shCtx, &bg); err != nil {
+		return fmt.Errorf("fon ishlari: %w", err)
+	}
+	logger.Info("toʻxtadi")
+	return nil
+}
+```
+
+Уже объяснённые строки сигналов, каналов и ожидания стоят на своих местах. Остальные строки делают следующее:
+
+| Строка | Код | Что делает |
+|---|---|---|
+| 1–13, 33–34, 37–39, 62–64 | комментарии | описывают замысел запуска и остановки; не исполняются |
+| 14 | `package main` | исполняемый пакет |
+| 16–31 | `import` | контекст, ошибки, флаги, вывод, slog, HTTP, OS, сигналы, синхронизация, syscall, время, store и пул |
+| 35 | `const shutdownTimeout` | общий восьмисекундный бюджет завершения |
+| 40–43 | `newServer`, `return &http.Server` | принимает адрес, store, логгер и WaitGroup; возвращает указатель сервера; `Addr` — адрес прослушивания, `Handler` — цепочка запроса |
+| 44–49 | четыре таймаута | сроки соединения; следующий раздел разбирает каждый |
+| 51–55 | `main`, `run`, `errors.Is` | передаёт аргументы без имени программы; при запросе справки возвращается обычным образом |
+| 56–60 | `Fprintln`, `os.Exit(1)` | пишет ошибку в stderr и выходит с кодом `1`; при успехе `main` завершается обычным образом |
+| 65–69 | `loadConfig(args)` | проверяет конфигурацию; при ошибке не запускает службы |
+| 70–75 | `NewJSONHandler`, `New`, `SetDefault`, `Info` | создаёт JSON-логгер в stdout, заменяет стандартный логгер и записывает конфигурацию через `LogValue` |
+| 77–83 | сигналы и контекст подключения | регистрация сигналов и производный пятисекундный срок запуска; обе функции освобождения отложены через `defer` |
+| 84–92 | `pgxpool.New`, `defer`, `Ping` | создаёт пул, откладывает закрытие, проверяет готовность базы и возвращает ошибку |
+| 93 | `Debug` | сообщение о подключении, скрытое при стандартном уровне Info |
+| 95–101 | `bg`, `srv`, `errc`, `go`, `Info` | готовит владельца задач и сервер, запускает горутину и пишет о попытке запуска |
+| 103–109 | `select`, `stop`, `Info` | ждёт ошибку сервера или сигнал; на пути сигнала снимает регистрацию и пишет лог |
+| 111–119 | контекст завершения, `Shutdown`, `Close`, `%w` | ждёт HTTP до дедлайна; при ошибке закрывает соединения и возвращает обёрнутую ошибку |
+| 120–125 | `waitBG`, `Info`, `return nil` | ждёт чеки с оставшимся бюджетом, затем записывает успех и возвращает результат |
+
+`:=` объявляет новые локальные переменные; `if err := ...; err != nil` проверяет ошибку в области этого `if`.
+`&bg` берёт адрес, `*sync.WaitGroup` обозначает тип указателя. `()` вызывает, `{}` ограничивает тело или значение структуры.
+`nil` означает отсутствие ошибки; `%w` оборачивает ошибку. Эти записи разобраны в уроках из списка подготовки.
+Лог `ishga tushdi` («запущен») не проверяет готовность: горутина ещё может вернуть ошибку открытия порта.
+
+| Порядок | Что ожидается | Состояние базы |
+|---|---|---|
+| 1. `srv.Shutdown` | активные HTTP-запросы | пул ещё открыт |
+| 2. `waitBG` | чеки, принадлежащие серверу | пул ещё открыт |
+| 3. возврат из `run` | выполняется `defer pool.Close()` | ожидается возврат выданных соединений |
+| 4. `main` | обычный возврат или код `1` по результату | процесс завершается |
+
+Пул закрывается при возврате из `run`, после ожидания работы сервера. Причина не в том, что его `defer` первый: до него есть `stop` и `cancel`.
+`shCancel` зарегистрирован позже, поэтому выполняется до `pool.Close`. Главное — ожидание HTTP и фоновых задач находится внутри `run`.
+
+`pool.Close()` ждёт возврата занятых соединений. На пути дедлайна `srv.Close()` разрывает сетевые соединения и отменяет контексты активных запросов.
+Операции базы должны учитывать эти контексты. На этом пути `waitBG` пропускается: бюджет истёк.
+
+## Четыре таймаута работающего сервера
+
+Дедлайн остановки относится к завершению процесса. **Таймауты сервера** ограничивают влияние медленного клиента на работающий сервер.
+В показанном `newServer` заданы значения:
+
+| Поле | Значение | Начало и конец ограничения |
+|---|---|---|
+| `ReadHeaderTimeout` | 5 s | чтение строки запроса и заголовков |
+| `ReadTimeout` | 10 s | чтение всего запроса вместе с телом; после заголовков не выдаются ещё отдельные 10 s |
+| `WriteTimeout` | 30 s | в этом опыте с обычным HTTP/1 — срок записи ответа после чтения заголовков; обновляется для заголовков следующего запроса |
+| `IdleTimeout` | 1 минута | ожидание следующего запроса в keep-alive-соединении |
+
+При `ReadHeaderTimeout = 0` используется `ReadTimeout`; если оба значения не положительны, срока чтения заголовков нет.
+`IdleTimeout = 0` тоже использует `ReadTimeout`. Нулевые или отрицательные `ReadTimeout` и `WriteTimeout` отключают свои ограничения.
+`WriteTimeout` не останавливает вычисления обработчика. Самой работе нужен дедлайн контекста; ограничить ответ может и `http.TimeoutHandler`.
+
+Отправим только строку запроса, без пустой строки завершения заголовков. Сервер работает; OpenBSD nc держит соединение открытым.
+**Предскажите:** сколько? **A)** бесконечно · **B)** примерно 5 s · **C)** примерно 10 s
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Заголовки ещё не закончились, действует пятисекундный предел. C предполагает, что срок всего запроса заменяет срок заголовков.
+A игнорирует настроенные таймауты.
+
+</details>
+
+```console
+$ time printf 'GET /health HTTP/1.1\r\n' | nc localhost 18883
+
+real	0m5.009s
+user	0m0.001s
+sys	0m0.003s
+```
+
+`printf` отправляет одну строку HTTP с `\r\n`; `|` передаёт байты в nc.
+В выводе `time` `real` — прошедшее реальное время; `0m` означает ноль минут. `user` и `sys` — процессорное время.
+HTTP-ответа сервер не отправил. Видео: `5.032 s`; проверка: `5.009 s`, то есть `1.0064` и `1.0018` от заданных `5 s`.
+Это не соревнование скорости: важно закрытие примерно через пять секунд вместо бесконечного ожидания. Задержка планирования зависит от нагрузки машины.
+
+Множество медленных клиентов, занимающих соединения незавершёнными заголовками, образуют атаку **slowloris**.
+Мы проверили таймаут одним локальным соединением. Удалите строки задержки из демонстрационной копии.
+
+## Частые ошибки
+
+1. **Считать, что `Shutdown` дождётся `go sendReceipt`.** Выше есть `201` и код `0`, но нет чека.
+   Исправление: `a.bg.Go` и `waitBG` после HTTP; `main` не ждёт все горутины автоматически.
+2. **Вызывать `log.Fatal` после возврата `ListenAndServe`.** При начале остановки `ErrServerClosed` ожидаем.
+   Исправление: основной поток ждёт возврата `Shutdown`; ошибки сервера приходят через канал.
+3. **Создавать контекст завершения от отменённого `sigCtx`.** Дочерний контекст тоже сразу отменён.
+   Исправление: показанный `WithTimeout(context.Background(), shutdownTimeout)`. Реальный вид ошибки дедлайна выше: `context deadline exceeded`.
+4. **Закрывать пул раньше сервера.** Обработчики и фоновые задачи ещё могут им пользоваться.
+   Исправление: HTTP → фоновые задачи → пул; не считайте, что само закрытие пула строго ограничено восемью секундами.
+5. **Считать, что `WriteTimeout` убивает обработчик.** Это срок записи. Вычислениям и SQL нужен код, учитывающий отмену контекста.
+
+## Проверьте себя
+
+1. Что получит новый curl после закрытия слушателя через `Shutdown`?
+
+<details>
+<summary>Ответ</summary>
+
+В этом локальном опыте curl `(7)`: новому соединению отказано. Уже принятый активный запрос может завершиться в пределах дедлайна.
+
+</details>
+
+2. Почему пул Postgres закрывается после ожидания HTTP и чеков?
+
+<details>
+<summary>Ответ</summary>
+
+Они могут пользоваться базой. `run` их ждёт, затем при возврате выполняется `defer pool.Close()`.
+
+</details>
+
+3. GB-7.07: почему `Commit` импортёра не отменяется немедленно после Ctrl+C?
+
+<details>
+<summary>Ответ</summary>
+
+Он получает собственный срок через `context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)`.
+Отмена от сигнала не наследуется, но пятисекундный дедлайн остаётся. Успех Commit всё равно проверяют по ошибке.
+
+</details>
+
+4. На пути сигнала `run` больше не читает `errc`. Зависнет ли горутина, отправляющая ошибку из `ListenAndServe`?
+**A)** да · **B)** нет, один результат помещается в буфер · **C)** всегда будет panic
+
+<details>
+<summary>Ответ</summary>
+
+**B.** `make(chan error, 1)` оставляет место ровно для одной отправки. Без буфера отправитель мог бы остаться ждать.
+
+</details>
+
+## Домашнее задание
+
+🟢 В [папке курса](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-03-graceful-shutdown) выполните
+[TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-03-graceful-shutdown/TASK.md):
+пусть `waitBG(ctx, bg)` в `cmd/api/receipt.go` учитывает дедлайн. Тестовый файл не меняйте.
+
+- Если работа закончилась до завершения контекста, дождаться её и вернуть `nil`.
+- Если контекст завершился первым, вернуть `ctx.Err()`, не ожидая работу.
+- Тест использует зависший чек и срок 100 ms. Postgres не нужен; `-run WaitBG` выбирает тесты с совпадением `WaitBG` в имени.
+
+Повторно полученная ошибка начального варианта:
+
+```console
+$ go test ./cmd/api -run WaitBG
+--- FAIL: TestWaitBGDeadline (2.00s)
+    toxtash_test.go:57: waitBG muddat (100 ms) tugagach 2 s oʻtdi, hali ham chekni kutyapti: ctx.Done() yopilganda kutishni toʻxtatib, ctx.Err() qaytarishi kerak (TASK.md)
+FAIL
+FAIL	github.com/abdurahmon27/bozor/cmd/api	2.130s
+FAIL
+```
+
+`toxtash_test.go:57` указывает место сообщения теста. `FAIL` — не ошибка компилятора: ограничение ожидания не работает.
+Узбекское сообщение говорит, что `waitBG` ещё ждёт чек и должен вернуть `ctx.Err()` при закрытии `ctx.Done()`.
+`2.00s` — защитное ожидание теста, не восьмисекундный бюджет API.
+
+[Ответ](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-03-graceful-shutdown/solution/cmd/api/receipt.go)
+и [полное решение](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-03-graceful-shutdown/solution).
+
+<details>
+<summary>Ответ и объяснение</summary>
+
+```go
+func waitBG(ctx context.Context, bg *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() {
+		bg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+```
+
+`done := make(chan struct{})` создаёт канал, не передающий данные. `struct{}` — тип без полей.
+Новая горутина закрывает канал после `bg.Wait()`. `select` ждёт это закрытие или `ctx.Done()`.
+Первый путь возвращает `nil`, второй — `ctx.Err()`. У самого `WaitGroup.Wait` нет операции отмены.
+
+Если оба канала готовы одновременно, возможен любой результат: `select` выбирает случайно.
+При возврате по дедлайну остаётся горутина, ожидающая `bg.Wait()`. Функция вызывается один раз при выходе процесса.
+Повторение этого подхода в долгоживущих обработчиках может привести к утечке горутины. Настоящая фоновая работа тоже должна поддерживать остановку.
+
+Функцию из `solution` скопировали в демонстрационную копию и повторили ту же команду:
+
+```console
+$ go test ./cmd/api -run WaitBG
+ok  	github.com/abdurahmon27/bozor/cmd/api	0.209s
+```
+
+В видео ответ тоже `ok`; время выполнения зависит от нагрузки и кэша.
+
+</details>
+
+Затем проверьте все пакеты с Postgres; в копии с решённым заданием все тесты должны пройти:
+
+```bash
+go test ./...
+docker compose -p gb803docs down -v
+```
+
+`./...` означает все пакеты модуля; `down -v` удаляет контейнер и volume именно этого проекта.
+Перед этим остановите и API. После нашей проверки процессов API, проекта и volume не осталось.
+
+## Источники
+
+- [log/slog](https://pkg.go.dev/log/slog), [curl: код 52](https://curl.se/libcurl/c/libcurl-errors.html#CURLEGOTNOTHING), [curl: код 7](https://curl.se/libcurl/c/libcurl-errors.html#CURLECOULDNTCONNECT).
+
+- [Go Server.Shutdown](https://pkg.go.dev/net/http#Server.Shutdown), [Server.Close](https://pkg.go.dev/net/http#Server.Close), [RegisterOnShutdown](https://pkg.go.dev/net/http#Server.RegisterOnShutdown), [Поля таймаутов Server](https://pkg.go.dev/net/http#Server), [ErrServerClosed](https://pkg.go.dev/net/http#ErrServerClosed), [Request.Context](https://pkg.go.dev/net/http#Request.Context).
+- [signal.NotifyContext](https://pkg.go.dev/os/signal#NotifyContext), [Стандартная обработка сигналов Go](https://pkg.go.dev/os/signal#hdr-Default_behavior_of_signals_in_Go_programs), [syscall.SIGTERM](https://pkg.go.dev/syscall#SIGTERM).
+- [sync.WaitGroup.Go](https://pkg.go.dev/sync#WaitGroup.Go), [time.ParseDuration](https://pkg.go.dev/time#ParseDuration), [context.WithoutCancel](https://pkg.go.dev/context#WithoutCancel).
+- [Go: select](https://go.dev/ref/spec#Select_statements), [defer](https://go.dev/ref/spec#Defer_statements), [завершение программы](https://go.dev/ref/spec#Program_execution), [pgxpool.Pool.Close](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool#Pool.Close).
+- [Docker stop](https://docs.docker.com/reference/cli/docker/container/stop/), [Linux signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html), [pkill(1)](https://man7.org/linux/man-pages/man1/pkill.1.html).
+- [Bash: Exit Status](https://www.gnu.org/software/bash/manual/bash.html#Exit-Status), [Bash: `$?`](https://www.gnu.org/software/bash/manual/bash.html#Special-Parameters), [Коды ошибок curl](https://curl.se/libcurl/c/libcurl-errors.html), [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
+- [HTTP/1.1 keep-alive](https://www.rfc-editor.org/rfc/rfc9112#section-9.3), [Определение Slowloris](https://www.cloudflare.com/learning/ddos/ddos-attack-tools/slowloris/), [Правило владельца горутины](https://dave.cheney.net/2016/12/22/never-start-a-goroutine-without-knowing-how-it-will-stop).
+- Alex Edwards, [Let's Go Further](https://lets-go-further.alexedwards.net/): главы 11 и 13.4; [сохранённый вывод видео](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-03-graceful-shutdown/_video/chiqishlar.txt).
+
+Результаты: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, PostgreSQL 18 (`postgres:18-alpine`), 2026-11-28.
+Все опыты повторены в отдельной копии. Числа видео явно отмечены как цитата; последовательности логов в тексте сокращены.
+
+## Видео и код
+
+▶️ Видео скоро выйдет. Эта страница объясняет урок полностью, ждать видео не обязательно.
+
+💻 [Код и ответы к домашнему заданию на GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-03-graceful-shutdown)
+
+---
+
+← Предыдущий урок: [GB-8.02](/lab/youtube/gb/gb-8-02/ru) · Следующий урок: [GB-8.04](/lab/youtube/gb#gb-8-04) → · [Все уроки](/lab/youtube/gb)
+
+</div>
