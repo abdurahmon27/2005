@@ -1,0 +1,1013 @@
+---
+title: "Retry: backoff, jitter and retry budget"
+date: "2026/11/30"
+description: "Classify SMS errors, spread retries with full jitter, and limit extra load with a shared retry budget."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-02/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-02"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-02/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-02/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-02"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-9-02) · [Русский](/lab/youtube/gb/gb-9-02/ru) · **English**  
+Lesson GB-9.02 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-02) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+bozor sent 200 receipts to an SMS provider at once. The provider is busy: `503`. Will repeating all requests together give it room to recover?
+
+**One idea:** retrying adds load to an external service. Classify the error, spread waiting times randomly, and bound total time and retries.
+
+After this lesson, you can:
+
+- identify which of five real errors permit a retry;
+- read `Policy.Do` with a growing wait window, random delay, and context deadline;
+- measure waves from 200 clients and cap load with a shared retry budget;
+- schedule another attempt after a worker error through `jobs.Fail`.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| transient failure | the same request may produce a different result later | transient failure |
+| exponential backoff + full jitter | the wait window grows; the actual delay is chosen randomly inside it | exponential backoff, full jitter |
+| retry budget | retry permissions shared by all clients | retry budget |
+
+A **retry** repeats an attempt. A **permanent failure** in this policy means repeating an unchanged request is unhelpful.
+Helpers: **Retry-After** is the server's suggested wait; `rand.N` selects a random value using `math/rand/v2`.
+
+## Before you start
+
+- [GB-9.01 · Postgres jobs queue](/lab/youtube/gb/gb-9-01/en): `Claim`, `Done`, `Fail`, lease, and `attempts`.
+- [GB-2.02 · Map](/lab/youtube/gb/gb-2-02/en), [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Interface](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Methods](/lab/youtube/gb/gb-2-05/en), [GB-2.08 · Errors](/lab/youtube/gb/gb-2-08/en): `errors.Is`, `errors.AsType`, `%w`.
+- [GB-1.03 · Numbers](/lab/youtube/gb/gb-1-03/en), [GB-1.06 · Loops](/lab/youtube/gb/gb-1-06/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en): integer division, `for range n`, verification.
+- [GB-4.02 · HTTP client](/lab/youtube/gb/gb-4-02/en), [GB-4.05 · HTTP tests](/lab/youtube/gb/gb-4-05/en), [GB-4.06 · JSON validation](/lab/youtube/gb/gb-4-06/en): `Client.Timeout`, `httptest`, `422`.
+- [GB-4.07 · Mutex](/lab/youtube/gb/gb-4-07/en), [GB-6.07 · Rate limit](/lab/youtube/gb/gb-6-07/en), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/en): shared state, token bucket, `select`, `ctx.Done()`.
+- [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-8.02 · slog](/lab/youtube/gb/gb-8-02/en), [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04/en), [GB-8.07 · Restore](/lab/youtube/gb/gb-8-07/en): the exercise environment and recall question.
+
+Work inside `go-backend-uz/lessons/gb-9-02-retry`. It is a separate module: use local Go rather than Playground.
+Measurements need no Postgres; `internal/jobs` tests use Postgres through Docker.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+`GOTOOLCHAIN` selects the exact Go version. `CGO_ENABLED=0` disables cgo; this machine has no gcc.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+**Recall:** worker B claimed a job and died. Lease is `10s`. **A)** the job is lost · **B)** another worker can claim it after the lease expires · **C)** it becomes available immediately.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The lease starts at `locked_at`. After expiry, a subsequent `Claim` can take the job and increment `attempts` to `2`.
+This does not guarantee a claim exactly 10 seconds after the worker dies. Today we choose when to return after an error.
+
+</details>
+
+## Preserve the error type first
+
+Here is the complete `internal/sms/sms.go` file. `Message` holds the order number and text; `Client` holds the provider address and HTTP client.
+`Send` makes one attempt. `http.Client.Do` returns network errors; HTTP `503` alone is not an error for `Do`.
+We therefore turn non-2xx responses into `StatusError` ourselves. [Client.Do documentation](https://pkg.go.dev/net/http#Client.Do).
+
+```go filename="internal/sms/sms.go" showLineNumbers
+// Package sms — SMS provayderiga HTTP mijoz (GB-9.02). bozor chekni SMS bilan yuboradi; provayder bu kursda
+// soxta (internal/smsfake, cmd/sms), lekin soʻrov haqiqiy HTTP.
+//
+// Send xatolari retry.Retryable tushunadigan shaklda: tarmoq xatosi (*url.Error: timeout, connection refused)
+// oʻzgarmay qaytadi, 2xx boʻlmagan javob — *retry.StatusError (kod va Retry-After).
+package sms
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/retry"
+)
+
+// Message — bitta SMS: qaysi buyurtma va matn.
+type Message struct {
+	OrderID int64  `json:"order_id"`
+	Text    string `json:"text"`
+}
+
+// Client — provayder manzili va HTTP mijoz. HTTP'da Timeout boʻlsin: javob bermayotgan provayder bitta urinishni
+// cheksiz ushlab turmasin (GB-4.02).
+type Client struct {
+	URL  string // masalan, http://127.0.0.1:8793
+	HTTP *http.Client
+}
+
+// Send bitta SMS'ni POST /sms bilan yuboradi. Javob 2xx boʻlmasa — *retry.StatusError.
+func (c *Client) Send(ctx context.Context, m Message) error {
+	body, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL+"/sms", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err // tarmoq xatosi: timeout, connection refused
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16)) // tanani oxirigacha oʻqish: ulanish qayta ishlatiladi
+	if resp.StatusCode/100 != 2 {
+		retryAfter := retry.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return &retry.StatusError{Code: resp.StatusCode, RetryAfter: retryAfter}
+	}
+	return nil
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–6 | comments, `package sms` | package purpose and name |
+| 8–17 | `import` | byte reader, context, JSON, streams, HTTP, time, and the internal retry package |
+| 19–23 | `Message` | `OrderID int64`, `Text string`; JSON tags define external names |
+| 25–30 | `Client` | `URL string`; `HTTP *http.Client` is a pointer to the client |
+| 32–37 | `Send`, `json.Marshal` | pointer receiver; uses `ctx` and `m`; returns JSON encoding errors |
+| 38–42 | `NewRequestWithContext` | contextual `POST /sms`; `bytes.NewReader(body)` reads the JSON bytes; sets Content-Type |
+| 43–46 | `c.HTTP.Do(req)` | sends the request; preserves network errors |
+| 47–48 | `Close`, `io.Copy` | closes the body; reads and discards at most `1<<16`, or 65,536 bytes; `_` discards results |
+| 49–51 | `/100 != 2` | checks 2xx using integer division; `&StatusError` preserves status and wait |
+| 53–54 | `return nil` | success under this policy |
+
+Line 48 bounds body reading. Reusing the connection is not guaranteed if the body remains unread or reading fails.
+`2xx` is success as defined by this lab; it is not a delivery confirmation from a real SMS operator.
+
+Next, `Retryable` inspects the error tree. These are file excerpts, not standalone programs:
+
+```go
+var transient = map[int]bool{408: true, 429: true, 500: true, 502: true, 503: true, 504: true}
+
+// Retryable xato vaqtinchalikmi, yaʼni xuddi shu soʻrovni keyinroq yuborish boshqa natija berishi mumkinmi.
+// Muddat tugashi (net.Error Timeout) — ha: bu urinishning muddati ham, job'ning muddati ham (provayder sekin).
+// Chaqiruvchining ctx'i bekor qilingani yoki tugaganini Do alohida tekshiradi (ctx.Err()).
+func Retryable(err error) bool {
+	if se, ok := errors.AsType[*StatusError](err); ok {
+		return transient[se.Code]
+	}
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+```
+
+A missing code in `map[int]bool` gives `false`. `errors.AsType[*StatusError]` checks the status, while `errors.AsType[net.Error]` checks `Timeout()`.
+`&&` requires both conditions. `errors.Is` finds a wrapped `syscall.ECONNREFUSED`: connection refused.
+
+| Error | This policy | Reason |
+|---|---|---|
+| 408, 429, 500, 502, 503, 504 | `true` | a different result may be possible later |
+| `net.Error`, `Timeout() == true` | `true` | the attempt timed out |
+| `ECONNREFUSED` | `true` | this connection was not established |
+| 400, 422, remaining 4xx, 501, 505, ordinary error | `false` | automatic repetition was not selected |
+
+This is not a universal rule for every API. For example, `500` may result from a persistent program bug; hence the attempt limit.
+`Retryable` does not guarantee that repeating the operation is harmless.
+
+`cmd/xatolar` creates a closed port, a slow response, 503, 429, and 422 with empty text.
+How many lines say `true`? **A)** only 503 and 429: 2 · **B)** 4 · **C)** 5.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Connection refusal and timeout are also classified as transient. Repeating `422` with unchanged text does not fix the request.
+A misses network errors; C repeats the invalid request too.
+
+</details>
+
+```console
+$ go run ./cmd/xatolar
+true   Post "http://127.0.0.1:45025/sms": dial tcp 127.0.0.1:45025: connect: connection refused
+true   Post "http://127.0.0.1:43859/sms": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+true   HTTP 503 Service Unavailable
+true   HTTP 429 Too Many Requests (Retry-After: 2s)
+false  HTTP 422 Unprocessable Entity
+```
+
+This is a fresh run. Ports are chosen from free local ports; the video abbreviates them.
+`dial tcp` means opening a connection; `connection refused` means that connection was rejected.
+`Client.Timeout exceeded while awaiting headers` means the response-header wait exceeded the client's timeout.
+`Service Unavailable`, `Too Many Requests`, and `Unprocessable Entity` describe the three HTTP errors.
+The last phrase is Go's exact output; RFC 9110 calls that status “Unprocessable Content”.
+
+**Timeout question:** was the SMS sent? **A)** no · **B)** unknown · **C)** yes.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The provider may have completed the work while its response was delayed. Retrying may create a second SMS or charge.
+Connection refusal in the closed-port example means this attempt's request did not arrive.
+[Idempotency](/lab/youtube/gb#gb-9-03) preserves the result under repeated execution; `idempotency key` is covered next.
+[RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2) requires a basis for safe automatic repetition or knowing that the previous attempt was not applied.
+
+</details>
+
+## The wait window grows; the delay is random
+
+An immediate retry may leave a busy provider no time to recover. **Exponential backoff** doubles the wait window.
+`Window` computes `min(base × 2^attempt, limit)`; `attempt` starts at zero. Excerpt from `internal/retry/retry.go`:
+
+```go
+func Window(attempt int, base, limit time.Duration) time.Duration {
+	d := base
+	for range attempt {
+		if d >= limit {
+			break
+		}
+		d *= 2
+	}
+	return min(d, limit)
+}
+```
+
+`d := base` sets the initial window. `for range attempt` grows it the required number of times; `d *= 2` means `d = d * 2`.
+At `d >= limit`, `break` stops growth; `min` returns the smaller value. This calculation assumes the small positive durations used here.
+
+| `attempt` | `Window`, base 500 ms, limit 4 s | Full jitter delay |
+|---|---|---|
+| 0 | 500 ms | 0 ≤ delay &lt; 500 ms |
+| 1 | 1 s | 0 ≤ delay &lt; 1 s |
+| 2 | 2 s | 0 ≤ delay &lt; 2 s |
+| 3 and later | 4 s | 0 ≤ delay &lt; 4 s |
+
+If 200 clients wait the same 500 ms, they return together. **Full jitter** chooses each client's delay randomly from the entire window:
+
+```go
+func Backoff(attempt int, base, limit time.Duration) time.Duration {
+	if d := Window(attempt, base, limit); d > 0 {
+		return rand.N(d)
+	}
+	return 0
+}
+```
+
+`rand.N(d)` returns a value in `[0, d)`: it excludes `d`. `N` panics for `d <= 0`; the guard prevents that.
+This is the [AWS full jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/) algorithm; [Go rand.N](https://pkg.go.dev/math/rand/v2#N) specifies the same interval.
+
+**Retry-After** may extend the wait. The header contains seconds or an HTTP date; `ParseRetryAfter` converts it to `time.Duration`.
+`RetryAfter(err)` extracts that value from `StatusError`, returning `0` for other errors.
+The code caps numeric seconds at 24 hours; the date form has no such cap.
+Thus this parser does not preserve the original advice for every large value. [RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3).
+
+## Policy.Do: bound time and attempts
+
+`Policy.MaxAttempts` includes the first attempt. `Base` and `Max` define the window; `Wait == nil` selects full jitter.
+`Wait` lets the lab supply a variant without jitter. We examine `Budget` in the next section.
+`fn func(context.Context) error` is one attempt; it must honor the supplied context deadline.
+
+```go
+// Do fn'ni chaqiradi; vaqtinchalik xatoda kutib, qayta chaqiradi. Toʻxtaydi: muvaffaqiyat, doimiy xato,
+// MaxAttempts, ctx muddati yoki budget tugashi. Qaytadi: nil yoki oxirgi xato.
+func (p Policy) Do(ctx context.Context, fn func(context.Context) error) error {
+	for attempt := 0; ; attempt++ {
+		err := fn(ctx)
+		if err == nil {
+			p.Budget.Deposit() // chelakka +ratio
+			return nil
+		}
+		if !Retryable(err) || attempt+1 >= p.MaxAttempts || ctx.Err() != nil {
+			return err
+		}
+		wait := max(p.backoff(attempt), RetryAfter(err))
+		if d, ok := ctx.Deadline(); ok && time.Until(d) < wait {
+			return err // kutish muddatdan oshadi: uxlab vaqt yoʻqotmaymiz
+		}
+		if !p.Budget.Withdraw() { // token bormi? −1
+			return fmt.Errorf("%w: %w", ErrBudget, err)
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}
+```
+
+| Step | State → action |
+|---|---|
+| `for attempt := 0; ; attempt++` | loop without a condition; `return` exits; `attempt++` advances the index |
+| `err := fn(ctx)` | one call; `nil` triggers `Deposit` and successful return |
+| `!Retryable`, `attempt+1 >= MaxAttempts`, or `ctx.Err() != nil` | `||` needs any one condition: return the last error |
+| `max(backoff, RetryAfter)` | the larger of the two waits |
+| deadline arrives before the wait ends | `ctx.Deadline()`'s `ok` reports a deadline; `time.Until(d)` is time remaining; return the error immediately |
+| `Withdraw` denies permission | wrap budget exhaustion and the last cause with `%w: %w` |
+| `select` | `<-ctx.Done()` exits; `<-time.After(wait)` leads to the next attempt |
+
+Context interrupts waiting but cannot forcibly stop an uncooperative `fn`. The HTTP request receives context and a separate `Client.Timeout`.
+On cancellation, `Do` returns the last attempt's error; this need not be `ctx.Err()`.
+Even with an already expired context, the code first calls `fn(ctx)`. [Context contract](https://pkg.go.dev/context#Context).
+
+## Measurement: five waves or spread attempts
+
+When retries amplify overload, this is a **retry storm**.
+`cmd/bosim` creates `httptest.NewServer` and 200 goroutine clients in one process. Each works on one SMS.
+The provider handles 10 requests concurrently; each job takes 50 ms. Excess requests are not queued: they receive `503` immediately.
+The nominal sustained throughput is `10 / 0.05 = 200` jobs/second. This does not mean exactly 20 admissions in every 100 ms bucket.
+Even these 503 responses require real HTTP, CPU work, and connections; they only skip the 50 ms work.
+
+Policy: 5 total attempts, windows from 500 ms to 4 s; each client has a 10 s context deadline.
+`-jitter=false` supplies the exact `Window` through `Wait`; `-budget=false` disables the shared cap.
+
+**Predict:** jitter is off and 200 clients start together. How many deliveries? **A)** 200 · **B)** about 100 · **C)** 50.
+
+<details>
+<summary>Answer</summary>
+
+**C for the synchronized waves in this model.** Each wave admits 10 requests; `5 × 10 = 50`.
+A forgets the attempt limit; B assumes more spread in arrivals. Scheduling differences on another machine may change the exact count.
+
+</details>
+
+```console
+$ go run ./cmd/bosim -jitter=false -budget=false
+soʻrovlar: 900 · yetkazildi: 50 · voz kechdi: 150 · oxirgisi: 7.6 s
+100 ms ichida: boshida 200, keyin eng koʻp 190
+```
+
+`soʻrovlar` counts all HTTP requests seen by the provider; `yetkazildi` counts clients that finished successfully.
+`voz kechdi` counts clients that finished with an error; `oxirgisi` is time until the last client finishes.
+The second line reports requests in the first 100 ms bucket and the largest subsequent bucket.
+
+This fresh run matches the video. Initial attempts arrive at `t ≈ 0`; retries follow near 0.5, 1.5, 3.5, and 7.5 s.
+Ten leave each wave: `200 → 190 → 180 → 170 → 160`. Total: `900`; finally 150 clients exhaust their attempts.
+
+Now enable full jitter; keep budget off. **A)** 50 again · **B)** about 100 · **C)** close to 200.
+
+<details>
+<summary>Answer</summary>
+
+**C is the expected direction, not a guarantee.** Retries spread out, letting the provider admit other clients between them.
+A ignores jitter; B is not a fixed limit. Attempts and total time remain bounded.
+
+</details>
+
+```console
+$ go run ./cmd/bosim -budget=false
+soʻrovlar: 516 · yetkazildi: 200 · voz kechdi: 0 · oxirgisi: 5.0 s
+100 ms ichida: boshida 220, keyin eng koʻp 47
+```
+
+| Measurement | Video: quoted | This page: fresh run |
+|---|---:|---:|
+| total requests | 520 | 516 |
+| delivered / gave up | 200 / 0 | 200 / 0 |
+| last client | 2.7 s | 5.0 s |
+| first 100 ms | 231 | 220 |
+| largest later 100 ms | 53 | 47 |
+
+The video column is quoted from `_video/chiqishlar.txt`, not rerun output. Random delays and scheduling change the numbers.
+What matters: synchronized return waves spread out, reducing load after the initial peak. Full jitter completed more work using fewer requests.
+Here, `516 − 200 = 316` requests failed: jitter does not remove the capacity limit.
+
+The chart uses separate fresh `-gist` runs. Each point counts requests in 100 ms; it shows the start of the first second.
+`-gist` prints every `ms count` row; this fresh jitter run had 533 requests, 200 deliveries, and a later peak of 56.
+
+```mermaid
+xychart-beta
+    title "Fresh run: initial 100 ms buckets"
+    x-axis "ms" [0, 100, 200, 300, 400, 500, 600, 700, 800, 900]
+    y-axis "requests" 0 --> 240
+    line [200, 0, 0, 0, 0, 190, 0, 0, 0, 0]
+    line [219, 45, 41, 45, 56, 30, 11, 13, 8, 9]
+```
+
+The first line has no jitter; the second uses full jitter. The initial peak remains; short retries can join the first bucket.
+Commands to regenerate chart data:
+
+```bash
+go run ./cmd/bosim -jitter=false -budget=false -gist
+go run ./cmd/bosim -budget=false -gist
+```
+
+## Retry budget: stop extra load on a failed service
+
+Jitter spreads timing but cannot create successes at a completely failed provider. With 200 clients and 5 attempts each, that means 1,000 useless requests.
+A **retry budget** is a permission counter shared by all goroutines. `NewBudget(10, 0.1)` starts with 10 tokens.
+Before a retry, `Withdraw` takes one token. Each success returns `0.1` through `Deposit`, capped at 10.
+First attempts need no token. `sync.Mutex` protects concurrent reads and writes; GB-6.07's token bucket refilled with time, this counter refills with successes.
+
+```go
+type Budget struct {
+	mu     sync.Mutex
+	tokens float64 // boshida max; retry −1, muvaffaqiyat +ratio
+	max    float64
+	ratio  float64
+}
+
+// NewBudget — size tokenli toʻla chelak; har muvaffaqiyat ratio token qaytaradi.
+func NewBudget(size, ratio float64) *Budget {
+	return &Budget{tokens: size, max: size, ratio: ratio}
+}
+
+// Withdraw qayta urinishdan oldin chaqiriladi: token bor boʻlsa oladi va true qaytaradi.
+func (b *Budget) Withdraw() bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// Deposit muvaffaqiyatdan keyin chaqiriladi: chelakka ratio token qaytadi.
+func (b *Budget) Deposit() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = min(b.max, b.tokens+b.ratio)
+}
+```
+
+The methods check `*Budget == nil` themselves: `Withdraw` permits the retry, and `Deposit` does nothing.
+At `tokens < 1`, a fractional remainder cannot pay for one retry. `defer Unlock()` releases the lock on every return path.
+
+| Event | Before | After |
+|---|---:|---:|
+| first retry | 10 | 9 |
+| one success | 9 | 9.1 |
+| no tokens, retry requested | 0 | 0, denied |
+| success with a full counter | 10 | 10 |
+
+`ratio = 0.1` does not mean a strict “10 percent of all requests are retries.”
+Including the initial reserve, issued retry permissions cannot exceed `10 + 0.1 × successes`; deposits above capacity are lost.
+The token is taken before waiting: cancellation during the wait does not refund it.
+[Google SRE chapter 21](https://sre.google/sre-book/handling-overload/) describes a retry-ratio policy; our success-refilled counter is not its exact implementation.
+Both `ErrBudget` and the last `StatusError` are wrapped: `errors.Is(err, retry.ErrBudget)` finds the stop reason; `errors.AsType` extracts the HTTP cause.
+
+Here is the complete package file, ready to read or copy without joining excerpts.
+
+<details>
+
+<summary>Complete internal/retry/retry.go</summary>
+
+```go filename="internal/retry/retry.go" showLineNumbers
+// Package retry — vaqtinchalik xatoda qayta urinish (GB-9.02).
+//
+// Uchta savol, uchta javob:
+//   - qaysi xatoni qayta urinish mumkin? — Retryable: muddat tugashi (timeout), ulanish rad etilishi,
+//     HTTP 408, 429, 500, 502, 503, 504. Qolgan 4xx (400, 422 …) — soʻrovning oʻzi notoʻgʻri: qayta urinish xuddi shu
+//     javobni oladi. 500 bug ham boʻlishi mumkin: uni MaxAttempts va Budget cheklaydi.
+//   - qancha kutish? — Backoff: exponential backoff + full jitter (har urinishda oyna ikki barobar,
+//     kutish shu oynadan tasodifiy), server Retry-After yuborsa — undan kam emas.
+//   - qachon toʻxtash? — MaxAttempts, ctx muddati (umumiy vaqt) va Budget (retry'lar ulushi).
+//
+// Qayta urinish soʻrovni yana yuboradi: idempotent boʻlmagan amal (toʻlov, SMS) ikki marta bajarilishi mumkin,
+// ayniqsa timeout'dan keyin — server soʻrovni bajargan, javob kelmagan boʻlishi mumkin. Buning yechimi — GB-9.03.
+package retry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// StatusError — server javob berdi, lekin 2xx emas. RetryAfter — javobdagi Retry-After (yoʻq boʻlsa 0).
+type StatusError struct {
+	Code       int
+	RetryAfter time.Duration
+}
+
+func (e *StatusError) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("HTTP %d %s (Retry-After: %v)", e.Code, http.StatusText(e.Code), e.RetryAfter)
+	}
+	return fmt.Sprintf("HTTP %d %s", e.Code, http.StatusText(e.Code))
+}
+
+// transient — vaqtinchalik HTTP statuslar (408, 429, 500, 502, 503, 504): keyinroq boshqa javob boʻlishi mumkin.
+// 501 (Not Implemented), 505 va qolgan 4xx — doimiy.
+var transient = map[int]bool{408: true, 429: true, 500: true, 502: true, 503: true, 504: true}
+
+// Retryable xato vaqtinchalikmi, yaʼni xuddi shu soʻrovni keyinroq yuborish boshqa natija berishi mumkinmi.
+// Muddat tugashi (net.Error Timeout) — ha: bu urinishning muddati ham, job'ning muddati ham (provayder sekin).
+// Chaqiruvchining ctx'i bekor qilingani yoki tugaganini Do alohida tekshiradi (ctx.Err()).
+func Retryable(err error) bool {
+	if se, ok := errors.AsType[*StatusError](err); ok {
+		return transient[se.Code]
+	}
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// Window — attempt-qayta urinishdan oldingi kutish oynasi (attempt 0 dan): base, keyin har safar ikki barobar,
+// limit'dan oshmaydi. Jitter'siz exponential backoff aynan shuncha kutadi.
+func Window(attempt int, base, limit time.Duration) time.Duration {
+	d := base
+	for range attempt {
+		if d >= limit {
+			break
+		}
+		d *= 2
+	}
+	return min(d, limit)
+}
+
+// Backoff — full jitter: kutish [0, Window) oraligʻidan tasodifiy (AWS Architecture Blog, «Exponential Backoff And
+// Jitter»). Oyna 0 yoki manfiy boʻlsa (base yoki limit qoʻyilmagan), kutish 0: rand.N panic qilmasin.
+func Backoff(attempt int, base, limit time.Duration) time.Duration {
+	if d := Window(attempt, base, limit); d > 0 {
+		return rand.N(d)
+	}
+	return 0
+}
+
+// RetryAfter — xatodagi Retry-After (StatusError boʻlmasa yoki sarlavha yoʻq boʻlsa 0).
+func RetryAfter(err error) time.Duration {
+	if se, ok := errors.AsType[*StatusError](err); ok {
+		return se.RetryAfter
+	}
+	return 0
+}
+
+// maxRetryAfter — soniyalardagi Retry-After shundan katta boʻlsa, shu olinadi (bir kun).
+const maxRetryAfter = 24 * 60 * 60
+
+// ParseRetryAfter Retry-After sarlavhasini oʻqiydi (RFC 9110 §10.2.3): soniyalar soni ("2") yoki HTTP sana.
+// Notoʻgʻri yoki oʻtib ketgan qiymat — 0.
+func ParseRetryAfter(v string, now time.Time) time.Duration {
+	if v == "" {
+		return 0
+	}
+	if s, err := strconv.Atoi(v); err == nil {
+		return time.Duration(min(max(s, 0), maxRetryAfter)) * time.Second // katta son toʻlib ketmasin
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return max(t.Sub(now), 0)
+	}
+	return 0
+}
+
+// ErrBudget — retry budget tugagan: qayta urinish oʻrniga oxirgi xato qaytdi.
+var ErrBudget = errors.New("retry budget tugadi")
+
+// Policy — qayta urinish qoidasi. MaxAttempts, Base va Max qoʻyilishi kerak (Base > 0; aks holda kutish 0).
+type Policy struct {
+	MaxAttempts int           // jami urinishlar, birinchisi ham (masalan, 4)
+	Base, Max   time.Duration // Backoff oynasi: Base'dan boshlab ikki barobar, Max'dan oshmaydi
+	Budget      *Budget       // nil — cheklovsiz (faqat sinov uchun)
+	// Wait — boshqa kutish funksiyasi (nil — Backoff, full jitter). cmd/bosim jitter'siz variantni shu bilan beradi.
+	Wait func(attempt int) time.Duration
+}
+
+// Do fn'ni chaqiradi; vaqtinchalik xatoda kutib, qayta chaqiradi. Toʻxtaydi: muvaffaqiyat, doimiy xato,
+// MaxAttempts, ctx muddati yoki budget tugashi. Qaytadi: nil yoki oxirgi xato.
+func (p Policy) Do(ctx context.Context, fn func(context.Context) error) error {
+	for attempt := 0; ; attempt++ {
+		err := fn(ctx)
+		if err == nil {
+			p.Budget.Deposit() // chelakka +ratio
+			return nil
+		}
+		if !Retryable(err) || attempt+1 >= p.MaxAttempts || ctx.Err() != nil {
+			return err
+		}
+		wait := max(p.backoff(attempt), RetryAfter(err))
+		if d, ok := ctx.Deadline(); ok && time.Until(d) < wait {
+			return err // kutish muddatdan oshadi: uxlab vaqt yoʻqotmaymiz
+		}
+		if !p.Budget.Withdraw() { // token bormi? −1
+			return fmt.Errorf("%w: %w", ErrBudget, err)
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (p Policy) backoff(attempt int) time.Duration {
+	if p.Wait != nil {
+		return p.Wait(attempt)
+	}
+	return Backoff(attempt, p.Base, p.Max)
+}
+
+// Budget — retry budget: qayta urinishlar muvaffaqiyatli soʻrovlarning bir ulushidan oshmasin.
+// Token bucket: har qayta urinish 1 token oladi, har muvaffaqiyat ratio token qaytaradi (max'gacha).
+// ratio 0.1 → uzoq vaqtda retry'lar muvaffaqiyatlarning ~10 % i; servis butunlay yiqilsa (muvaffaqiyat yoʻq),
+// max ta retry'dan keyin qayta urinish toʻxtaydi. Bitta Budget butun jarayonda (hamma goroutine'larga) umumiy.
+type Budget struct {
+	mu     sync.Mutex
+	tokens float64 // boshida max; retry −1, muvaffaqiyat +ratio
+	max    float64
+	ratio  float64
+}
+
+// NewBudget — size tokenli toʻla chelak; har muvaffaqiyat ratio token qaytaradi.
+func NewBudget(size, ratio float64) *Budget {
+	return &Budget{tokens: size, max: size, ratio: ratio}
+}
+
+// Withdraw qayta urinishdan oldin chaqiriladi: token bor boʻlsa oladi va true qaytaradi.
+func (b *Budget) Withdraw() bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// Deposit muvaffaqiyatdan keyin chaqiriladi: chelakka ratio token qaytadi.
+func (b *Budget) Deposit() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = min(b.max, b.tokens+b.ratio)
+}
+```
+
+The remaining helpers: lines 1–24 contain comments, package, and imports. Lines 26–39 define `StatusError` and its `Error()` text: `%d`, `%s`, `%v` print status, text, and duration.
+Lines 80–104 parse the header: `strconv.Atoi` checks a number; `http.ParseTime` checks a date; `t.Sub(now)` computes the difference.
+`min`/`max` cap numeric seconds to `0…86400`; an invalid or past value gives `0`.
+Lines 106–116 define the sentinel error and policy fields; lines 145–150 select `Wait`. The other functions were explained above.
+
+</details>
+
+The provider is completely down: `-yiqilgan` returns 503 for every request.
+Without a budget, expect 1,000 requests. With a 10-token budget? **A)** 1,000 · **B)** 210 · **C)** 200.
+
+<details>
+<summary>Answer</summary>
+
+**B.** 200 initial attempts plus 10 retries. No successes means no deposits.
+A forgets the shared limit; C omits the initial 10 permissions.
+
+</details>
+
+```console
+$ go run ./cmd/bosim -yiqilgan -budget=false
+soʻrovlar: 1000 · yetkazildi: 0 · voz kechdi: 200 · oxirgisi: 6.7 s
+100 ms ichida: boshida 240, keyin eng koʻp 62
+```
+
+```console
+$ go run ./cmd/bosim -yiqilgan
+soʻrovlar: 210 · yetkazildi: 0 · voz kechdi: 200 · oxirgisi: 0.5 s
+100 ms ichida: boshida 200, keyin eng koʻp 4
+```
+
+The quoted video reported `1000 / 0 / 200 / 6.6 s` and `210 / 0 / 200 / 0.5 s`, respectively.
+The fresh run's first duration is `6.7 s`; request and delivery counts match. Random waits also change the second lines.
+The budget does not cap the burst of 200 initial attempts; it caps only added retries.
+
+Now the service is merely busy; enable full jitter and budget. **A)** 200 deliveries again · **B)** about 20 · **C)** 0.
+
+<details>
+<summary>Answer</summary>
+
+**B, approximately.** The first 10 jobs and roughly 10 retries may get through; some retries hit the busy service again.
+A forgets budget denials; C ignores that the provider is working.
+
+</details>
+
+```console
+$ go run ./cmd/bosim
+soʻrovlar: 210 · yetkazildi: 19 · voz kechdi: 181 · oxirgisi: 0.6 s
+100 ms ichida: boshida 201, keyin eng koʻp 5
+```
+
+The quoted video delivered 18, gave up on 182, and took 0.5 s; our run reports 19, 181, and 0.6 s.
+This is the cost of protection: a budget can reduce deliveries even when the service can recover. Tune size and `ratio` for your traffic.
+`cmd/bosim` does not enqueue clients that gave up. In the bozor worker, a transient failure with attempts remaining should return to the queue.
+
+## Worker: short retries inside, long waits in the database
+
+`smsPolicy` is created once per worker, not once per job. The budget is shared within that worker process; other workers have their own budgets.
+`-sms` selects the provider address; an empty value keeps the earlier simulation. The call inside `sendReceipt`:
+
+```go
+		msg := sms.Message{OrderID: r.OrderID, Text: fmt.Sprintf("bozor: buyurtma %d qabul qilindi", r.OrderID)}
+		err := w.policy.Do(ctx, func(ctx context.Context) error { return w.sms.Send(ctx, msg) })
+		if err != nil {
+			return fmt.Errorf("chek SMS: %w", err)
+		}
+```
+
+`r.OrderID` goes into the message; `fmt.Sprintf` builds its text. The function inside `Do` passes that same message to `Send` each time.
+`fmt.Errorf("chek SMS: %w", err)` preserves the cause. `chek` means receipt; the `qayta` log field reports the Retryable result.
+The context and result-writing portion of `process`:
+
+```go
+	ctx, cancel := context.WithTimeout(context.Background(), w.lease/2)
+	err := w.handle(ctx, j) // chek: w.policy.Do(ctx, … w.sms.Send …)
+	cancel()
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err != nil {
+		w.log.Error("job xato", "job", j.ID, "err", err, "qayta", retry.Retryable(err))
+		// GB-9.02: sabab ham: doimiy xato qayta urinilmaydi
+		err = jobs.Fail(ctx, w.pool, j, err)
+	} else {
+		err = jobs.Done(ctx, w.pool, j)
+	}
+```
+
+`lease/2` bounds the work and short retries. After `cancel()`, a fresh 5-second context is created to write the result to the database.
+We do not pass the canceled work context to `Fail`. `smsPolicy` uses 3 total attempts, `Base = 200ms`, `Max = 2s`, `NewBudget(10, 0.1)`.
+Context does not extend the lease; recording the result must also fit the remaining time. The SQL check against stale claims remains necessary.
+
+| Layer | Limit | Where it waits |
+|---|---|---|
+| SMS within one job | `Do`: 3 total attempts, context, budget | timer in worker memory |
+| claiming the job again | `MaxAttempts = 5` | Postgres `run_at` |
+
+**Midpoint question:** provider down, no budget. Maximum requests for one receipt? **A)** 5 · **B)** 8 · **C)** 15.
+
+<details>
+<summary>Answer</summary>
+
+**C: `3 × 5 = 15`.** Layers multiply rather than add. This upper bound is reachable if deadlines do not stop attempts earlier.
+Keep inner retries short and budgeted; persist longer waits in `run_at`. [Google SRE chapter 22](https://sre.google/sre-book/addressing-cascading-failures/).
+
+</details>
+
+## Common mistakes
+
+**Backoff without jitter.** This `cmd/bosim` excerpt deliberately enables the flawed variant:
+
+```go
+	if !*jitter { // xato yondashuv, faqat oʻlchov uchun: oynaning oʻzi kutiladi, hamma mijoz bir xil
+		policy.Wait = func(attempt int) time.Duration { return retry.Window(attempt, policy.Base, policy.Max) }
+	}
+```
+
+This is not a compile error: the measurement section showed its result, 900 requests and 50 deliveries.
+Fix: leave `Wait` as `nil` to use full jitter. The initial request stream may need a separate limit too.
+
+**Reading timeout as “not executed.”** Return to the timeout question: the provider may have completed the work.
+The fix is duplicate control from [GB-9.03 · Idempotency key](/lab/youtube/gb#gb-9-03). This lesson's SMS code does not yet provide it.
+
+**Creating a new budget for every job.** Handing out 10 fresh tokens each time removes the process-wide limit.
+Allocate the budget once when creating the worker; keep `MaxAttempts` as the per-call limit.
+
+**The queue waits one minute for every error.** The starter `Fail` accepts the cause but ignores it. Here is its exact current body:
+
+```go
+func Fail(ctx context.Context, pool *pgxpool.Pool, j Job, cause error) error {
+	tag, err := pool.Exec(ctx, `
+		UPDATE jobs
+		SET status = CASE WHEN attempts >= $3 THEN 'xato' ELSE 'kutmoqda' END,
+		    run_at = now() + $4::interval, locked_at = NULL
+		WHERE id = $1 AND status = 'ishlanmoqda' AND attempts = $2`,
+		j.ID, j.Attempts, MaxAttempts, retryDelay)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+```
+
+`cause` is unused; an unused parameter is not a Go compile error. The result: 422 returns to the queue, all 503s wait equally, and Retry-After is lost.
+Start a separate Postgres as follows. `trust` is only for this temporary loopback lab; no password is written.
+`--name` supplies a unique name, Docker chooses a free host port, and `docker port` supplies it to `DATABASE_URL`.
+`pg_isready` waits for readiness; tests create their own schema, migrations, and test data.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export RETRY_DB="gb902-docs-$$"
+docker run -d --rm --name "$RETRY_DB" \
+  -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=bozor -e POSTGRES_DB=bozor \
+  -p 127.0.0.1::5432 postgres:18-alpine >/dev/null
+until docker exec "$RETRY_DB" pg_isready -U bozor -d bozor >/dev/null 2>&1; do sleep 1; done
+export DATABASE_URL="postgres://bozor@$(docker port "$RETRY_DB" 5432/tcp)/bozor"
+```
+
+Predict the test result. **A)** everything passes · **B)** `TestFailBackoff` fails · **C)** the test is skipped.
+
+<details>
+<summary>Answer</summary>
+
+**B.** This is the exercise checker. It checks the 422 state, first and third windows, and Retry-After in a real database.
+A assumes the cause is already handled; C is wrong: without a database, the test fails explicitly too.
+
+</details>
+
+```console
+$ go test ./internal/jobs
+--- FAIL: TestFailBackoff (0.25s)
+    jobs_test.go:327: HTTP 422 bilan Fail'dan keyin status "kutmoqda"; kutilgan «xato»: doimiy xatoni qayta urinish foydasiz (retry.Retryable(cause) == false → darhol «xato»)
+    jobs_test.go:347: birinchi olishdan keyingi Fail: run_at hozir + 1m0s … 1m0s; kutilgan [0, 10s) oraligʻida (retry.Backoff(j.Attempts-1, RetryBase, RetryMax))
+    jobs_test.go:361: 429, Retry-After 30 daqiqa: run_at hozir + 1m0s; kutilgan kamida 30m0s (server aytgan vaqt)
+    jobs_test.go:389: 3-olishdan keyin 503: status "kutmoqda", run_at hozir + 1m0s; kutilgan «kutmoqda» va [0, 40s) (retry.Backoff(2, RetryBase, RetryMax))
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/jobs	1.882s
+FAIL
+```
+
+This is fresh output. `jobs_test.go:327` points to the test assertion; the bug is in `Fail`'s SQL decision.
+`kutilgan` means “expected”; `kutmoqda` means waiting, and `xato` means failed.
+Line 327 reports requeueing a permanent failure; lines 347 and 389 report a one-minute delay outside the required windows.
+Line 361 catches waiting less than the server's 30 minutes. The exercise fixes this by choosing status and delay from the cause.
+
+## Check yourself
+
+1. Why do we avoid retrying 422 in this lab?
+
+<details>
+<summary>Answer</summary>
+
+The text is empty; repeating the same request cannot fill it. Under this provider's contract it is a permanent failure; fix the request.
+
+</details>
+
+2. Why does exponential backoff without jitter produce waves?
+
+<details>
+<summary>Answer</summary>
+
+Clients that fail together wait equally and return together. Growing the window does not separate their retry times.
+
+</details>
+
+3. What does `Window(2, 500*time.Millisecond, 4*time.Second)` return? **A)** 1 s · **B)** 2 s · **C)** 4 s.
+Does `Backoff` always return that exact value too?
+
+<details>
+<summary>Answer</summary>
+
+**B: 2 s.** `500 ms × 2 × 2`. `Backoff` chooses from zero up to, but excluding, 2 s.
+A counts one doubling; C counts an extra doubling.
+
+</details>
+
+4. Can `Retryable(err)` remain `true` after the budget runs out?
+
+<details>
+<summary>Answer</summary>
+
+Yes. `%w: %w` preserves the cause: `503` remains transient, but this process has no permission for another retry now.
+That is not an instruction to start another `Do` immediately.
+
+</details>
+
+5. GB-8.07: how do you prove a backup works?
+
+<details>
+<summary>Answer</summary>
+
+Restore it to an empty server and verify both data and application behavior. A file or successful dump alone is insufficient.
+This recalls the earlier lesson; the restore was not rerun for this page.
+
+</details>
+
+## Homework
+
+🟡 **Make `jobs.Fail` use the cause.** This is the README's only exercise; the level is assigned for this page.
+[Course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry) and [TASK.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry/TASK.md).
+Change only `Fail` in `internal/jobs/jobs.go`; do not change `Claim`, `Done`, `Enqueue`, `internal/retry`, or tests.
+
+- Permanent failure or `j.Attempts >= MaxAttempts` → immediately set `status = 'xato'`.
+- Transient failure → `kutmoqda`; delay is `max(retry.Backoff(j.Attempts-1, RetryBase, RetryMax), retry.RetryAfter(cause))`.
+- `RetryBase = 10s`, `RetryMax = 10m`; windows are 10 s, 20 s, 40 s…; these are not exact delays.
+- With `MaxAttempts = 5`, ordinary requeue windows are only 10, 20, 40, 80 s; the fifth failure stops queue retries.
+- A larger `Retry-After` may make the delay exceed even the window cap.
+- Do not record a stale claim: `WHERE id = $1 AND status = 'ishlanmoqda' AND attempts = $2`; zero rows → `ErrLeaseLost`.
+
+On the first claim `j.Attempts = 1`, so the backoff index is `0`. Rerun the test with Postgres configured above: `go test ./internal/jobs`.
+Then check all packages with `go test ./...`. The starter's full check failed only on the exercise; the solution passed every check.
+The fresh `go vet` run printed nothing:
+
+```console
+$ go vet ./...
+```
+
+[Solution file](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry/solution/internal/jobs/jobs.go) and explanation:
+
+<details>
+
+<summary>Answer</summary>
+
+```go
+func Fail(ctx context.Context, pool *pgxpool.Pool, j Job, cause error) error {
+	status := "kutmoqda"
+	delay := max(retry.Backoff(max(j.Attempts-1, 0), RetryBase, RetryMax), retry.RetryAfter(cause))
+	if !retry.Retryable(cause) || j.Attempts >= MaxAttempts {
+		status, delay = "xato", 0
+	}
+	tag, err := pool.Exec(ctx, `
+		UPDATE jobs
+		SET status = $3, run_at = now() + $4::interval, locked_at = NULL
+		WHERE id = $1 AND status = 'ishlanmoqda' AND attempts = $2`,
+		j.ID, j.Attempts, status, delay)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+```
+
+This is a function excerpt from `solution/internal/jobs/jobs.go`. Its imports add `internal/retry`.
+First, Go computes `status` and `delay`. `max(j.Attempts-1, 0)` also guards against a negative index.
+For a permanent failure or final attempt, `status, delay = "xato", 0`; otherwise choose the larger of full jitter and Retry-After.
+In SQL, `$3` is status and `$4::interval` is duration; pgx encodes `time.Duration` as interval. `locked_at = NULL` clears the job's lock timestamp.
+`RowsAffected() == 0` reports a stale claim; SQL errors return separately. `locked_by` stays unchanged, recording the last worker's name.
+
+The solution we checked:
+
+```console
+$ (cd solution && go test ./internal/jobs)
+ok  	github.com/abdurahmon27/bozor/internal/jobs	1.847s
+```
+
+`cd solution` changes to the solution folder for this command. This is the exercise answer's result, not the starter's.
+
+</details>
+
+When finished, remove only the container you created:
+
+```bash
+docker rm -f "$RETRY_DB"
+```
+
+At work, write down three decisions for an external call: which errors, how long to wait, and when to stop.
+
+## Sources
+
+Measurements and tests: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-11-30; the exercise uses `postgres:18-alpine`.
+Video numbers are marked as quotations; other console results are fresh runs. `-race` was not run: this environment has no cgo/gcc.
+
+- [AWS · Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)
+- [Google SRE · Handling Overload](https://sre.google/sre-book/handling-overload/)
+- [Google SRE · Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/)
+- [RFC 9110 · HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [RFC 9110 §9.2.2 · Idempotent Methods](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2)
+- [RFC 9110 §10.2.3 · Retry-After](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3)
+- [RFC 9110 §15.6.4 · 503](https://www.rfc-editor.org/rfc/rfc9110#section-15.6.4)
+- [RFC 6585 §4 · 429](https://www.rfc-editor.org/rfc/rfc6585#section-4)
+- [Go · rand.N](https://pkg.go.dev/math/rand/v2#N)
+- [Go · net.Error](https://pkg.go.dev/net#Error)
+- [Go · errors.AsType](https://pkg.go.dev/errors#AsType)
+- [Go · Context](https://pkg.go.dev/context#Context)
+- [Go · Client.Do](https://pkg.go.dev/net/http#Client.Do)
+- [Go · httptest.NewServer](https://pkg.go.dev/net/http/httptest#NewServer)
+- [Go · time.After](https://pkg.go.dev/time#After)
+- [pgx · IntervalCodec](https://pkg.go.dev/github.com/jackc/pgx/v5/pgtype#IntervalCodec)
+- [Go · internal/retry, cmd/bosim, cmd/xatolar](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry)
+- [_video · chiqishlar.txt, gist-*.txt](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry/_video)
+- [GB-9.01 · jobs](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati)
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry)
+
+---
+
+← Previous lesson: [GB-9.01](/lab/youtube/gb/gb-9-01/en) · Next lesson: [GB-9.03](/lab/youtube/gb#gb-9-03) → · [All lessons](/lab/youtube/gb)
+
+</div>

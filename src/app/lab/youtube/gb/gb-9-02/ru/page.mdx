@@ -1,0 +1,1013 @@
+---
+title: "Retry: backoff, jitter и retry budget"
+date: "2026/11/30"
+description: "Классифицируйте ошибки SMS, распределяйте повторы с full jitter и ограничивайте лишнюю нагрузку через retry budget."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 1
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-02/ru"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-02"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-02/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-02/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-02"
+---
+
+<div lang="ru">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-9-02) · **Русский** · [English](/lab/youtube/gb/gb-9-02/en)  
+Урок GB-9.02 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-02) · ▶️ видео скоро · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry)
+
+> Это полная письменная версия видеоурока: по ней можно учиться, не смотря (и не слушая) видео. Само видео на узбекском языке.
+
+## Что вы узнаете
+
+bozor отправил 200 чеков SMS-провайдеру одновременно. Провайдер занят: `503`. Если повторить все запросы одновременно, получит ли он возможность восстановиться?
+
+**Главная идея:** повтор запроса создаёт дополнительную нагрузку на внешний сервис. Классифицируйте ошибку, распределяйте ожидание случайным образом и ограничивайте общее время и повторы.
+
+После урока вы сможете:
+
+- определить, какие из пяти настоящих ошибок допускают повтор;
+- прочитать `Policy.Do` с растущим окном ожидания, случайной задержкой и сроком context;
+- измерить волны от 200 клиентов и ограничить нагрузку общим retry budget;
+- запланировать следующую обработку ошибки воркера через `jobs.Fail`.
+
+| Термин | Простое значение | Английский термин |
+|---|---|---|
+| временная ошибка | тот же запрос позднее может дать другой результат | transient failure |
+| exponential backoff + full jitter | окно ожидания растёт, конкретная задержка выбирается случайно внутри него | exponential backoff, full jitter |
+| retry budget | общий запас разрешений на повторы для всех клиентов | retry budget |
+
+**Повтор запроса** — retry. **Постоянная ошибка** в этой политике означает, что повторять неизменённый запрос бесполезно.
+Вспомогательные понятия: **Retry-After** — ожидание, рекомендованное сервером; `rand.N` — выбор случайного значения из пакета `math/rand/v2`.
+
+## Что нужно знать заранее
+
+- [GB-9.01 · Очередь jobs в Postgres](/lab/youtube/gb/gb-9-01/ru): `Claim`, `Done`, `Fail`, аренда lease и `attempts`.
+- [GB-2.02 · Map](/lab/youtube/gb/gb-2-02/ru), [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/ru), [GB-2.04 · Interface](/lab/youtube/gb/gb-2-04/ru), [GB-2.05 · Методы](/lab/youtube/gb/gb-2-05/ru), [GB-2.08 · Ошибки](/lab/youtube/gb/gb-2-08/ru): `errors.Is`, `errors.AsType`, `%w`.
+- [GB-1.03 · Числа](/lab/youtube/gb/gb-1-03/ru), [GB-1.06 · Циклы](/lab/youtube/gb/gb-1-06/ru), [GB-1.08 · Тесты](/lab/youtube/gb/gb-1-08/ru): целочисленное деление, `for range n`, проверки.
+- [GB-4.02 · HTTP-клиент](/lab/youtube/gb/gb-4-02/ru), [GB-4.05 · HTTP-тесты](/lab/youtube/gb/gb-4-05/ru), [GB-4.06 · Проверка JSON](/lab/youtube/gb/gb-4-06/ru): `Client.Timeout`, `httptest`, `422`.
+- [GB-4.07 · Mutex](/lab/youtube/gb/gb-4-07/ru), [GB-6.07 · Rate limit](/lab/youtube/gb/gb-6-07/ru), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/ru): общее состояние, token bucket, `select`, `ctx.Done()`.
+- [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/ru), [GB-8.02 · slog](/lab/youtube/gb/gb-8-02/ru), [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04/ru), [GB-8.07 · Восстановление](/lab/youtube/gb/gb-8-07/ru): окружение задания и вопрос на повторение.
+
+Работайте в папке курса `go-backend-uz/lessons/gb-9-02-retry`. Это отдельный модуль: нужен локальный Go вместо Playground.
+Измерения обходятся без Postgres; тесты `internal/jobs` используют Postgres в Docker.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+`GOTOOLCHAIN` выбирает точную версию Go. `CGO_ENABLED=0` отключает cgo; на этой машине нет gcc.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+**Вспомните:** воркер B получил задание и умер. Lease `10s`. **A)** задание потеряно · **B)** после истечения аренды другой воркер может его получить · **C)** оно сразу доступно снова.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Аренда отсчитывается от `locked_at`. После её истечения следующий `Claim` может получить задание и увеличить `attempts` до `2`.
+Это не гарантия получения ровно через 10 секунд после смерти воркера. Сегодня выбираем, когда возвращаться после ошибки.
+
+</details>
+
+## Сначала сохраните тип ошибки
+
+Ниже полный файл `internal/sms/sms.go`. `Message` содержит номер заказа и текст; `Client` — адрес провайдера и HTTP-клиент.
+`Send` выполняет одну попытку. `http.Client.Do` возвращает сетевую ошибку; сам HTTP `503` для `Do` не является error.
+Поэтому ответ вне 2xx мы сами превращаем в `StatusError`. [Документация Client.Do](https://pkg.go.dev/net/http#Client.Do).
+
+```go filename="internal/sms/sms.go" showLineNumbers
+// Package sms — SMS provayderiga HTTP mijoz (GB-9.02). bozor chekni SMS bilan yuboradi; provayder bu kursda
+// soxta (internal/smsfake, cmd/sms), lekin soʻrov haqiqiy HTTP.
+//
+// Send xatolari retry.Retryable tushunadigan shaklda: tarmoq xatosi (*url.Error: timeout, connection refused)
+// oʻzgarmay qaytadi, 2xx boʻlmagan javob — *retry.StatusError (kod va Retry-After).
+package sms
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/retry"
+)
+
+// Message — bitta SMS: qaysi buyurtma va matn.
+type Message struct {
+	OrderID int64  `json:"order_id"`
+	Text    string `json:"text"`
+}
+
+// Client — provayder manzili va HTTP mijoz. HTTP'da Timeout boʻlsin: javob bermayotgan provayder bitta urinishni
+// cheksiz ushlab turmasin (GB-4.02).
+type Client struct {
+	URL  string // masalan, http://127.0.0.1:8793
+	HTTP *http.Client
+}
+
+// Send bitta SMS'ni POST /sms bilan yuboradi. Javob 2xx boʻlmasa — *retry.StatusError.
+func (c *Client) Send(ctx context.Context, m Message) error {
+	body, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL+"/sms", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err // tarmoq xatosi: timeout, connection refused
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16)) // tanani oxirigacha oʻqish: ulanish qayta ishlatiladi
+	if resp.StatusCode/100 != 2 {
+		retryAfter := retry.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return &retry.StatusError{Code: resp.StatusCode, RetryAfter: retryAfter}
+	}
+	return nil
+}
+```
+
+| Строка | Код | Что делает |
+|---|---|---|
+| 1–6 | комментарии, `package sms` | назначение и имя пакета |
+| 8–17 | `import` | чтение байтов, context, JSON, потоки, HTTP, время и внутренний пакет retry |
+| 19–23 | `Message` | `OrderID int64`, `Text string`; JSON-теги задают внешние имена |
+| 25–30 | `Client` | `URL string`; `HTTP *http.Client` — указатель на клиент |
+| 32–37 | `Send`, `json.Marshal` | pointer receiver; использует `ctx` и `m`; возвращает ошибку создания JSON |
+| 38–42 | `NewRequestWithContext` | `POST /sms` с context; `bytes.NewReader(body)` читает байты JSON; задаётся Content-Type |
+| 43–46 | `c.HTTP.Do(req)` | отправляет запрос; сохраняет сетевую ошибку |
+| 47–48 | `Close`, `io.Copy` | закрывает тело; читает и отбрасывает максимум `1<<16`, то есть 65 536 байтов; `_` отбрасывает результаты |
+| 49–51 | `/100 != 2` | проверяет 2xx целочисленным делением; `&StatusError` сохраняет код и ожидание |
+| 53–54 | `return nil` | успех по правилам этой политики |
+
+Строка 48 ограничивает чтение тела. Если тело не прочитано до конца или чтение завершилось ошибкой, повторное использование соединения не гарантировано.
+`2xx` — успех, принятый лабораторией; это не подтверждение доставки от настоящего SMS-оператора.
+
+Затем `Retryable` проверяет дерево ошибок: при одном обёрнутом error это цепочка ошибок. Далее фрагменты файла, а не отдельные программы:
+
+```go
+var transient = map[int]bool{408: true, 429: true, 500: true, 502: true, 503: true, 504: true}
+
+// Retryable xato vaqtinchalikmi, yaʼni xuddi shu soʻrovni keyinroq yuborish boshqa natija berishi mumkinmi.
+// Muddat tugashi (net.Error Timeout) — ha: bu urinishning muddati ham, job'ning muddati ham (provayder sekin).
+// Chaqiruvchining ctx'i bekor qilingani yoki tugaganini Do alohida tekshiradi (ctx.Err()).
+func Retryable(err error) bool {
+	if se, ok := errors.AsType[*StatusError](err); ok {
+		return transient[se.Code]
+	}
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+```
+
+Отсутствующий код в `map[int]bool` даёт `false`. `errors.AsType[*StatusError]` проверяет код, а `errors.AsType[net.Error]` — `Timeout()`.
+`&&` требует выполнения обоих условий. `errors.Is` находит обёрнутый `syscall.ECONNREFUSED`: соединение отклонено.
+
+| Ошибка | Эта политика | Причина |
+|---|---|---|
+| 408, 429, 500, 502, 503, 504 | `true` | позднее возможен другой результат |
+| `net.Error`, `Timeout() == true` | `true` | время попытки истекло |
+| `ECONNREFUSED` | `true` | это соединение не установлено |
+| 400, 422, остальные 4xx, 501, 505, обычная ошибка | `false` | автоматический повтор не выбран |
+
+Это не универсальное правило для всех API. Например, `500` может быть постоянной ошибкой программы; поэтому число попыток ограничено.
+`Retryable` не гарантирует безвредность повторного выполнения.
+
+`cmd/xatolar` создаёт закрытый порт, сервер с задержкой ответа, 503, 429 и 422 с пустым текстом.
+Сколько строк `true`? **A)** только 503 и 429: 2 · **B)** 4 · **C)** 5.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Отказ соединения и таймаут тоже выбраны как временные ошибки. Повтор `422` с неизменённым текстом не исправляет запрос.
+A пропускает сетевые ошибки; C повторяет и некорректный запрос.
+
+</details>
+
+```console
+$ go run ./cmd/xatolar
+true   Post "http://127.0.0.1:45025/sms": dial tcp 127.0.0.1:45025: connect: connection refused
+true   Post "http://127.0.0.1:43859/sms": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+true   HTTP 503 Service Unavailable
+true   HTTP 429 Too Many Requests (Retry-After: 2s)
+false  HTTP 422 Unprocessable Entity
+```
+
+Это новый запуск. Порты выбираются из свободных; в видео они сокращены.
+`dial tcp` — установка соединения; `connection refused` — соединение отклонено.
+`Client.Timeout exceeded while awaiting headers` — истёк таймаут ожидания заголовков ответа.
+`Service Unavailable` — сервис недоступен; `Too Many Requests` — слишком много запросов; `Unprocessable Entity` — содержимое невозможно обработать.
+Последняя фраза сохранена из вывода Go; RFC 9110 называет этот статус “Unprocessable Content”.
+
+**Вопрос о таймауте:** SMS отправлено? **A)** нет · **B)** неизвестно · **C)** да.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Провайдер мог выполнить работу, а ответ задержаться. Повтор может создать второе SMS или второе списание.
+Connection refused в примере с закрытым портом означает, что запрос этой попытки не дошёл.
+[Идемпотентность](/lab/youtube/gb#gb-9-03) — сохранение результата при повторном выполнении; `idempotency key` разбирается в следующем уроке.
+[RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2) требует основания считать автоматический повтор безвредным либо знать, что предыдущая попытка не выполнена.
+
+</details>
+
+## Окно ожидания растёт, задержка выбирается случайно
+
+Немедленный повтор может не оставить занятому провайдеру времени на восстановление. **Exponential backoff** удваивает окно ожидания.
+`Window` — `min(base × 2^attempt, limit)`; `attempt` начинается с нуля. Фрагмент `internal/retry/retry.go`:
+
+```go
+func Window(attempt int, base, limit time.Duration) time.Duration {
+	d := base
+	for range attempt {
+		if d >= limit {
+			break
+		}
+		d *= 2
+	}
+	return min(d, limit)
+}
+```
+
+`d := base` задаёт начальное окно. `for range attempt` увеличивает его нужное число раз; `d *= 2` означает `d = d * 2`.
+При `d >= limit` выполняется `break`; `min` возвращает меньшее значение. Расчёт рассчитан на небольшие положительные длительности этого урока.
+
+| `attempt` | `Window`, base 500 ms, limit 4 s | Задержка full jitter |
+|---|---|---|
+| 0 | 500 ms | 0 ≤ задержка &lt; 500 ms |
+| 1 | 1 s | 0 ≤ задержка &lt; 1 s |
+| 2 | 2 s | 0 ≤ задержка &lt; 2 s |
+| 3 и далее | 4 s | 0 ≤ задержка &lt; 4 s |
+
+Если 200 клиентов ждут одинаковые 500 ms, они вернутся вместе. **Full jitter** выбирает задержку каждого клиента случайно из всего окна:
+
+```go
+func Backoff(attempt int, base, limit time.Duration) time.Duration {
+	if d := Window(attempt, base, limit); d > 0 {
+		return rand.N(d)
+	}
+	return 0
+}
+```
+
+`rand.N(d)` возвращает значение из `[0, d)`: `d` не включается. При `d <= 0` функция `N` вызывает panic; проверка предотвращает его.
+Это алгоритм [AWS full jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/); контракт [Go rand.N](https://pkg.go.dev/math/rand/v2#N) задаёт тот же интервал.
+
+**Retry-After** может увеличить ожидание. Заголовок содержит секунды или HTTP-дату; `ParseRetryAfter` превращает его в `time.Duration`.
+`RetryAfter(err)` извлекает это значение из `StatusError`, а для другой ошибки возвращает `0`.
+Код ограничивает числовое значение 24 часами; для даты такого ограничения нет.
+Поэтому этот parser не сохраняет исходную рекомендацию для всех больших значений. [RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3).
+
+## Policy.Do: предел времени и попыток
+
+`MaxAttempts` в `Policy` включает первую попытку. `Base` и `Max` задают окно; при `Wait == nil` используется full jitter.
+`Wait` позволяет лаборатории подставить вариант без jitter. `Budget` разберём в следующем разделе.
+`fn func(context.Context) error` — одна попытка; она должна соблюдать срок переданного context.
+
+```go
+// Do fn'ni chaqiradi; vaqtinchalik xatoda kutib, qayta chaqiradi. Toʻxtaydi: muvaffaqiyat, doimiy xato,
+// MaxAttempts, ctx muddati yoki budget tugashi. Qaytadi: nil yoki oxirgi xato.
+func (p Policy) Do(ctx context.Context, fn func(context.Context) error) error {
+	for attempt := 0; ; attempt++ {
+		err := fn(ctx)
+		if err == nil {
+			p.Budget.Deposit() // chelakka +ratio
+			return nil
+		}
+		if !Retryable(err) || attempt+1 >= p.MaxAttempts || ctx.Err() != nil {
+			return err
+		}
+		wait := max(p.backoff(attempt), RetryAfter(err))
+		if d, ok := ctx.Deadline(); ok && time.Until(d) < wait {
+			return err // kutish muddatdan oshadi: uxlab vaqt yoʻqotmaymiz
+		}
+		if !p.Budget.Withdraw() { // token bormi? −1
+			return fmt.Errorf("%w: %w", ErrBudget, err)
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}
+```
+
+| Шаг | Состояние → действие |
+|---|---|
+| `for attempt := 0; ; attempt++` | цикл без условия; завершается через `return`; `attempt++` задаёт следующий индекс |
+| `err := fn(ctx)` | один вызов; при `nil` выполняется `Deposit`, затем возврат успеха |
+| `!Retryable`, `attempt+1 >= MaxAttempts` или `ctx.Err() != nil` | для `||` достаточно одного условия: возвращается последняя ошибка |
+| `max(backoff, RetryAfter)` | большее из двух ожиданий |
+| срок раньше окончания задержки | `ok` у `ctx.Deadline()` означает наличие срока; `time.Until(d)` — оставшееся время; ошибка возвращается сразу |
+| `Withdraw` отказал | исчерпание budget и последняя причина оборачиваются через `%w: %w` |
+| `select` | `<-ctx.Done()` завершает работу; `<-time.After(wait)` переводит к следующей попытке |
+
+Context прерывает ожидание, но не может принудительно остановить игнорирующую его `fn`. HTTP-запрос получает context и отдельный `Client.Timeout`.
+При отмене `Do` возвращает ошибку последней попытки; это не обязательно `ctx.Err()`.
+Даже с уже завершённым context код сначала вызывает `fn(ctx)`. [Контракт Context](https://pkg.go.dev/context#Context).
+
+## Измерение: пять волн или распределённые попытки
+
+Когда повторы усиливают перегрузку, это **retry storm**.
+`cmd/bosim` создаёт `httptest.NewServer` и 200 goroutine-клиентов в одном процессе. Каждый работает над одним SMS.
+Провайдер выполняет 10 запросов одновременно; каждая работа занимает 50 ms. Очереди для лишних запросов нет: сразу `503`.
+Расчётная устойчивая пропускная способность — `10 / 0.05 = 200` работ/секунду. Это не означает ровно 20 приёмов в каждом окне 100 ms.
+Даже эти 503 требуют настоящего HTTP, вычислений и соединений; они лишь не выполняют работу длительностью 50 ms.
+
+Политика: 5 попыток всего, окно от 500 ms до 4 s; срок context каждого клиента — 10 s.
+`-jitter=false` подставляет точный `Window` в `Wait`; `-budget=false` отключает общий лимит.
+
+**Предскажите:** jitter выключен, 200 клиентов стартуют вместе. Сколько доставок? **A)** 200 · **B)** примерно 100 · **C)** 50.
+
+<details>
+<summary>Ответ</summary>
+
+**C для синхронных волн этой модели.** В каждой проходят 10 запросов; `5 × 10 = 50`.
+A забывает о числе попыток; B предполагает более равномерные поступления. Особенности планирования на другой машине могут изменить точное число.
+
+</details>
+
+```console
+$ go run ./cmd/bosim -jitter=false -budget=false
+soʻrovlar: 900 · yetkazildi: 50 · voz kechdi: 150 · oxirgisi: 7.6 s
+100 ms ichida: boshida 200, keyin eng koʻp 190
+```
+
+`soʻrovlar` — все HTTP-запросы, увиденные провайдером; `yetkazildi` — клиенты, завершившиеся успешно.
+`voz kechdi` — клиенты, завершившиеся с ошибкой; `oxirgisi` — время до завершения последнего клиента.
+Вторая строка показывает запросы в первых 100 ms и максимальное последующее окно.
+
+Этот новый запуск совпал с видео. Первые попытки идут при `t ≈ 0`; повторы — примерно через 0.5, 1.5, 3.5, 7.5 s.
+Из каждой волны выходят 10: `200 → 190 → 180 → 170 → 160`. Всего `900`; в конце 150 клиентов исчерпали попытки.
+
+Теперь full jitter, budget ещё выключен. **A)** снова 50 · **B)** примерно 100 · **C)** около 200.
+
+<details>
+<summary>Ответ</summary>
+
+**C — ожидаемый результат, не гарантия.** Повторы распределяются, и провайдер успевает принять других клиентов между ними.
+A игнорирует jitter; B не является строгим пределом. Число попыток и срок всё равно ограничены.
+
+</details>
+
+```console
+$ go run ./cmd/bosim -budget=false
+soʻrovlar: 516 · yetkazildi: 200 · voz kechdi: 0 · oxirgisi: 5.0 s
+100 ms ichida: boshida 220, keyin eng koʻp 47
+```
+
+| Измерение | Видео: цитата | Страница: новый запуск |
+|---|---:|---:|
+| всего запросов | 520 | 516 |
+| доставлено / отказались | 200 / 0 | 200 / 0 |
+| последний клиент | 2.7 s | 5.0 s |
+| первые 100 ms | 231 | 220 |
+| максимальные последующие 100 ms | 53 | 47 |
+
+Столбец видео — не повторный запуск: это цитата из `_video/chiqishlar.txt`. Случайные задержки и планирование меняют числа.
+Главное: синхронные волны распределились, нагрузка после начального пика снизилась. Full jitter завершил больше работы меньшим числом запросов.
+Здесь `516 − 200 = 316` запросов неуспешны: jitter не отменяет ограничение пропускной способности и ёмкости провайдера.
+
+График построен по отдельным новым запускам с `-gist`. Каждая точка — запросы за 100 ms; показано начало первой секунды.
+`-gist` печатает все строки `ms число`; в этом новом запуске jitter дал 533 запроса, 200 доставок и последующий пик 56.
+
+```mermaid
+xychart-beta
+    title "Новый запуск: первые окна 100 ms"
+    x-axis "ms" [0, 100, 200, 300, 400, 500, 600, 700, 800, 900]
+    y-axis "запросы" 0 --> 240
+    line [200, 0, 0, 0, 0, 190, 0, 0, 0, 0]
+    line [219, 45, 41, 45, 56, 30, 11, 13, 8, 9]
+```
+
+Первая линия — без jitter, вторая — full jitter. Начальный пик не исчез; в первое окно попадают и короткие повторы.
+Команды для получения данных графика:
+
+```bash
+go run ./cmd/bosim -jitter=false -budget=false -gist
+go run ./cmd/bosim -budget=false -gist
+```
+
+## Retry budget: остановить лишнюю нагрузку на неработающий сервис
+
+Jitter распределяет время, но не создаёт успехов у полностью неработающего провайдера. 200 клиентов по 5 попыток дадут 1000 бесполезных запросов.
+**Retry budget** — общий счётчик разрешений для всех goroutine. `NewBudget(10, 0.1)` выдаёт 10 начальных токенов.
+Перед повтором `Withdraw` забирает один токен. Каждый успех через `Deposit` возвращает `0.1`, максимум до 10.
+Первые попытки токенов не требуют. `sync.Mutex` защищает параллельные чтения и записи; token bucket из GB-6.07 пополнялся временем, этот счётчик — успехами.
+
+```go
+type Budget struct {
+	mu     sync.Mutex
+	tokens float64 // boshida max; retry −1, muvaffaqiyat +ratio
+	max    float64
+	ratio  float64
+}
+
+// NewBudget — size tokenli toʻla chelak; har muvaffaqiyat ratio token qaytaradi.
+func NewBudget(size, ratio float64) *Budget {
+	return &Budget{tokens: size, max: size, ratio: ratio}
+}
+
+// Withdraw qayta urinishdan oldin chaqiriladi: token bor boʻlsa oladi va true qaytaradi.
+func (b *Budget) Withdraw() bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// Deposit muvaffaqiyatdan keyin chaqiriladi: chelakka ratio token qaytadi.
+func (b *Budget) Deposit() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = min(b.max, b.tokens+b.ratio)
+}
+```
+
+Методы сами проверяют `*Budget == nil`: `Withdraw` разрешает повтор, `Deposit` ничего не делает.
+При `tokens < 1` дробного остатка не хватает на один повтор. `defer Unlock()` снимает блокировку при любом возврате.
+
+| Событие | До | После |
+|---|---:|---:|
+| первый повтор | 10 | 9 |
+| один успех | 9 | 9.1 |
+| токенов нет, запрошен повтор | 0 | 0, отказ |
+| успех при полном счётчике | 10 | 10 |
+
+`ratio = 0.1` не означает строгие “10 процентов всех запросов — повторы”.
+С начальным запасом выданные разрешения не превышают `10 + 0.1 × успехи`; пополнения сверх вместимости теряются.
+Токен берётся до ожидания: при отмене context во время ожидания он не возвращается.
+[Google SRE, глава 21](https://sre.google/sre-book/handling-overload/) описывает политику доли повторов; наш счётчик с пополнением от успехов — не её точная реализация.
+Оборачиваются и `ErrBudget`, и последний `StatusError`: `errors.Is(err, retry.ErrBudget)` находит причину остановки, `errors.AsType` извлекает HTTP-причину.
+
+Ниже полный файл пакета: его можно читать или копировать без сборки из фрагментов.
+
+<details>
+
+<summary>Полный internal/retry/retry.go</summary>
+
+```go filename="internal/retry/retry.go" showLineNumbers
+// Package retry — vaqtinchalik xatoda qayta urinish (GB-9.02).
+//
+// Uchta savol, uchta javob:
+//   - qaysi xatoni qayta urinish mumkin? — Retryable: muddat tugashi (timeout), ulanish rad etilishi,
+//     HTTP 408, 429, 500, 502, 503, 504. Qolgan 4xx (400, 422 …) — soʻrovning oʻzi notoʻgʻri: qayta urinish xuddi shu
+//     javobni oladi. 500 bug ham boʻlishi mumkin: uni MaxAttempts va Budget cheklaydi.
+//   - qancha kutish? — Backoff: exponential backoff + full jitter (har urinishda oyna ikki barobar,
+//     kutish shu oynadan tasodifiy), server Retry-After yuborsa — undan kam emas.
+//   - qachon toʻxtash? — MaxAttempts, ctx muddati (umumiy vaqt) va Budget (retry'lar ulushi).
+//
+// Qayta urinish soʻrovni yana yuboradi: idempotent boʻlmagan amal (toʻlov, SMS) ikki marta bajarilishi mumkin,
+// ayniqsa timeout'dan keyin — server soʻrovni bajargan, javob kelmagan boʻlishi mumkin. Buning yechimi — GB-9.03.
+package retry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// StatusError — server javob berdi, lekin 2xx emas. RetryAfter — javobdagi Retry-After (yoʻq boʻlsa 0).
+type StatusError struct {
+	Code       int
+	RetryAfter time.Duration
+}
+
+func (e *StatusError) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("HTTP %d %s (Retry-After: %v)", e.Code, http.StatusText(e.Code), e.RetryAfter)
+	}
+	return fmt.Sprintf("HTTP %d %s", e.Code, http.StatusText(e.Code))
+}
+
+// transient — vaqtinchalik HTTP statuslar (408, 429, 500, 502, 503, 504): keyinroq boshqa javob boʻlishi mumkin.
+// 501 (Not Implemented), 505 va qolgan 4xx — doimiy.
+var transient = map[int]bool{408: true, 429: true, 500: true, 502: true, 503: true, 504: true}
+
+// Retryable xato vaqtinchalikmi, yaʼni xuddi shu soʻrovni keyinroq yuborish boshqa natija berishi mumkinmi.
+// Muddat tugashi (net.Error Timeout) — ha: bu urinishning muddati ham, job'ning muddati ham (provayder sekin).
+// Chaqiruvchining ctx'i bekor qilingani yoki tugaganini Do alohida tekshiradi (ctx.Err()).
+func Retryable(err error) bool {
+	if se, ok := errors.AsType[*StatusError](err); ok {
+		return transient[se.Code]
+	}
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// Window — attempt-qayta urinishdan oldingi kutish oynasi (attempt 0 dan): base, keyin har safar ikki barobar,
+// limit'dan oshmaydi. Jitter'siz exponential backoff aynan shuncha kutadi.
+func Window(attempt int, base, limit time.Duration) time.Duration {
+	d := base
+	for range attempt {
+		if d >= limit {
+			break
+		}
+		d *= 2
+	}
+	return min(d, limit)
+}
+
+// Backoff — full jitter: kutish [0, Window) oraligʻidan tasodifiy (AWS Architecture Blog, «Exponential Backoff And
+// Jitter»). Oyna 0 yoki manfiy boʻlsa (base yoki limit qoʻyilmagan), kutish 0: rand.N panic qilmasin.
+func Backoff(attempt int, base, limit time.Duration) time.Duration {
+	if d := Window(attempt, base, limit); d > 0 {
+		return rand.N(d)
+	}
+	return 0
+}
+
+// RetryAfter — xatodagi Retry-After (StatusError boʻlmasa yoki sarlavha yoʻq boʻlsa 0).
+func RetryAfter(err error) time.Duration {
+	if se, ok := errors.AsType[*StatusError](err); ok {
+		return se.RetryAfter
+	}
+	return 0
+}
+
+// maxRetryAfter — soniyalardagi Retry-After shundan katta boʻlsa, shu olinadi (bir kun).
+const maxRetryAfter = 24 * 60 * 60
+
+// ParseRetryAfter Retry-After sarlavhasini oʻqiydi (RFC 9110 §10.2.3): soniyalar soni ("2") yoki HTTP sana.
+// Notoʻgʻri yoki oʻtib ketgan qiymat — 0.
+func ParseRetryAfter(v string, now time.Time) time.Duration {
+	if v == "" {
+		return 0
+	}
+	if s, err := strconv.Atoi(v); err == nil {
+		return time.Duration(min(max(s, 0), maxRetryAfter)) * time.Second // katta son toʻlib ketmasin
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return max(t.Sub(now), 0)
+	}
+	return 0
+}
+
+// ErrBudget — retry budget tugagan: qayta urinish oʻrniga oxirgi xato qaytdi.
+var ErrBudget = errors.New("retry budget tugadi")
+
+// Policy — qayta urinish qoidasi. MaxAttempts, Base va Max qoʻyilishi kerak (Base > 0; aks holda kutish 0).
+type Policy struct {
+	MaxAttempts int           // jami urinishlar, birinchisi ham (masalan, 4)
+	Base, Max   time.Duration // Backoff oynasi: Base'dan boshlab ikki barobar, Max'dan oshmaydi
+	Budget      *Budget       // nil — cheklovsiz (faqat sinov uchun)
+	// Wait — boshqa kutish funksiyasi (nil — Backoff, full jitter). cmd/bosim jitter'siz variantni shu bilan beradi.
+	Wait func(attempt int) time.Duration
+}
+
+// Do fn'ni chaqiradi; vaqtinchalik xatoda kutib, qayta chaqiradi. Toʻxtaydi: muvaffaqiyat, doimiy xato,
+// MaxAttempts, ctx muddati yoki budget tugashi. Qaytadi: nil yoki oxirgi xato.
+func (p Policy) Do(ctx context.Context, fn func(context.Context) error) error {
+	for attempt := 0; ; attempt++ {
+		err := fn(ctx)
+		if err == nil {
+			p.Budget.Deposit() // chelakka +ratio
+			return nil
+		}
+		if !Retryable(err) || attempt+1 >= p.MaxAttempts || ctx.Err() != nil {
+			return err
+		}
+		wait := max(p.backoff(attempt), RetryAfter(err))
+		if d, ok := ctx.Deadline(); ok && time.Until(d) < wait {
+			return err // kutish muddatdan oshadi: uxlab vaqt yoʻqotmaymiz
+		}
+		if !p.Budget.Withdraw() { // token bormi? −1
+			return fmt.Errorf("%w: %w", ErrBudget, err)
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (p Policy) backoff(attempt int) time.Duration {
+	if p.Wait != nil {
+		return p.Wait(attempt)
+	}
+	return Backoff(attempt, p.Base, p.Max)
+}
+
+// Budget — retry budget: qayta urinishlar muvaffaqiyatli soʻrovlarning bir ulushidan oshmasin.
+// Token bucket: har qayta urinish 1 token oladi, har muvaffaqiyat ratio token qaytaradi (max'gacha).
+// ratio 0.1 → uzoq vaqtda retry'lar muvaffaqiyatlarning ~10 % i; servis butunlay yiqilsa (muvaffaqiyat yoʻq),
+// max ta retry'dan keyin qayta urinish toʻxtaydi. Bitta Budget butun jarayonda (hamma goroutine'larga) umumiy.
+type Budget struct {
+	mu     sync.Mutex
+	tokens float64 // boshida max; retry −1, muvaffaqiyat +ratio
+	max    float64
+	ratio  float64
+}
+
+// NewBudget — size tokenli toʻla chelak; har muvaffaqiyat ratio token qaytaradi.
+func NewBudget(size, ratio float64) *Budget {
+	return &Budget{tokens: size, max: size, ratio: ratio}
+}
+
+// Withdraw qayta urinishdan oldin chaqiriladi: token bor boʻlsa oladi va true qaytaradi.
+func (b *Budget) Withdraw() bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// Deposit muvaffaqiyatdan keyin chaqiriladi: chelakka ratio token qaytadi.
+func (b *Budget) Deposit() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = min(b.max, b.tokens+b.ratio)
+}
+```
+
+Оставшиеся помощники: строки 1–24 — комментарии, пакет и импорты. Строки 26–39 формируют `StatusError` и текст `Error()`: `%d`, `%s`, `%v` выводят код, текст и длительность.
+Строки 80–104 читают заголовок: `strconv.Atoi` проверяет число, `http.ParseTime` — дату; `t.Sub(now)` вычисляет разницу.
+`min`/`max` ограничивают секунды интервалом `0…86400`; некорректное или прошедшее значение даёт `0`.
+Строки 106–116 содержат sentinel-ошибку и поля policy; 145–150 — помощник выбора `Wait`. Остальные функции объяснены выше.
+
+</details>
+
+Провайдер полностью не работает: `-yiqilgan` возвращает 503 на каждый запрос.
+Без budget ожидается 1000 запросов. А с budget в 10 токенов? **A)** 1000 · **B)** 210 · **C)** 200.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** 200 первых попыток и 10 повторов. Успехов нет, значит пополнений нет.
+A забывает общий лимит; C не учитывает начальные 10 разрешений.
+
+</details>
+
+```console
+$ go run ./cmd/bosim -yiqilgan -budget=false
+soʻrovlar: 1000 · yetkazildi: 0 · voz kechdi: 200 · oxirgisi: 6.7 s
+100 ms ichida: boshida 240, keyin eng koʻp 62
+```
+
+```console
+$ go run ./cmd/bosim -yiqilgan
+soʻrovlar: 210 · yetkazildi: 0 · voz kechdi: 200 · oxirgisi: 0.5 s
+100 ms ichida: boshida 200, keyin eng koʻp 4
+```
+
+В цитируемом видео соответственно `1000 / 0 / 200 / 6.6 s` и `210 / 0 / 200 / 0.5 s`.
+В новом запуске первое время — `6.7 s`; число запросов и доставок совпало. Случайное ожидание меняет и вторые строки.
+Budget не ограничивает поток из 200 первых попыток; он ограничивает только добавленные повторы.
+
+Теперь сервис лишь занят, full jitter и budget включены. **A)** снова 200 доставок · **B)** около 20 · **C)** 0.
+
+<details>
+<summary>Ответ</summary>
+
+**B, приблизительно.** Могут пройти первые 10 работ и примерно 10 повторов; часть повторов снова застанет сервис занятым.
+A забывает отказы из-за budget; C не учитывает, что провайдер работает.
+
+</details>
+
+```console
+$ go run ./cmd/bosim
+soʻrovlar: 210 · yetkazildi: 19 · voz kechdi: 181 · oxirgisi: 0.6 s
+100 ms ichida: boshida 201, keyin eng koʻp 5
+```
+
+В цитируемом видео доставлены 18, отказались 182, время 0.5 s; у нас — 19, 181 и 0.6 s.
+Это цена защиты: budget может уменьшать доставки даже у способного восстановиться сервиса. Выбирайте размер и `ratio` по своему трафику.
+`cmd/bosim` не записывает отказавшихся клиентов в очередь. В воркере bozor временная ошибка при оставшихся попытках должна возвращаться в очередь.
+
+## Воркер: короткие повторы внутри, долгое ожидание в базе
+
+`smsPolicy` создаётся один раз для воркера, а не для каждого задания. Budget общий: этот процесс воркера использует один budget; у других воркеров свои budget.
+`-sms` выбирает адрес провайдера; пустое значение сохраняет прежнюю симуляцию. Вызов внутри `sendReceipt`:
+
+```go
+		msg := sms.Message{OrderID: r.OrderID, Text: fmt.Sprintf("bozor: buyurtma %d qabul qilindi", r.OrderID)}
+		err := w.policy.Do(ctx, func(ctx context.Context) error { return w.sms.Send(ctx, msg) })
+		if err != nil {
+			return fmt.Errorf("chek SMS: %w", err)
+		}
+```
+
+`r.OrderID` попадает в сообщение; `fmt.Sprintf` создаёт текст. Функция внутри `Do` каждый раз передаёт то же сообщение в `Send`.
+`fmt.Errorf("chek SMS: %w", err)` сохраняет причину. `chek` означает чек заказа; поле лога `qayta` показывает результат Retryable.
+Фрагмент `process` с context и записью результата:
+
+```go
+	ctx, cancel := context.WithTimeout(context.Background(), w.lease/2)
+	err := w.handle(ctx, j) // chek: w.policy.Do(ctx, … w.sms.Send …)
+	cancel()
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err != nil {
+		w.log.Error("job xato", "job", j.ID, "err", err, "qayta", retry.Retryable(err))
+		// GB-9.02: sabab ham: doimiy xato qayta urinilmaydi
+		err = jobs.Fail(ctx, w.pool, j, err)
+	} else {
+		err = jobs.Done(ctx, w.pool, j)
+	}
+```
+
+`lease/2` — срок для работы и коротких повторов. После `cancel()` создаётся новый context на 5 секунд для записи результата в базу.
+Отменённый рабочий context не передаётся в `Fail`. `smsPolicy` задаёт 3 попытки всего, `Base = 200ms`, `Max = 2s`, `NewBudget(10, 0.1)`.
+Context не продлевает аренду; запись результата тоже должна уложиться в остаток срока. SQL-проверка старого получения всё равно нужна.
+
+| Уровень | Лимит | Где ожидание |
+|---|---|---|
+| SMS внутри одного задания | `Do`: 3 попытки всего, context, budget | таймер в памяти воркера |
+| повторное получение задания | `MaxAttempts = 5` | Postgres `run_at` |
+
+**Промежуточный вопрос:** провайдер не работает, budget нет. Максимум запросов на один чек? **A)** 5 · **B)** 8 · **C)** 15.
+
+<details>
+<summary>Ответ</summary>
+
+**C: `3 × 5 = 15`.** Слои (уровни) перемножаются, а не складываются. Этот верхний предел достижим, если срок не остановит работу раньше.
+Внутренние повторы должны быть короткими и с budget; долгое ожидание хранится в `run_at`. [Google SRE, глава 22](https://sre.google/sre-book/addressing-cascading-failures/).
+
+</details>
+
+## Частые ошибки
+
+**Backoff есть, jitter нет.** Этот фрагмент `cmd/bosim` намеренно включает ошибочный вариант:
+
+```go
+	if !*jitter { // xato yondashuv, faqat oʻlchov uchun: oynaning oʻzi kutiladi, hamma mijoz bir xil
+		policy.Wait = func(attempt int) time.Duration { return retry.Window(attempt, policy.Base, policy.Max) }
+	}
+```
+
+Это не ошибка компиляции: в разделе измерений результатом стали 900 запросов и 50 доставок.
+Исправление: оставьте `Wait` равным `nil`, чтобы работал full jitter. Для начального потока при необходимости нужен отдельный лимит.
+
+**Читать timeout как «не выполнено».** Вернитесь к вопросу о таймауте: провайдер мог выполнить работу.
+Исправление — контроль повторов из [GB-9.03 · Idempotency key](/lab/youtube/gb#gb-9-03). SMS-код этого урока пока его не обеспечивает.
+
+**Создавать новый budget для каждого задания.** Если каждый раз выдавать 10 токенов, общий лимит процесса исчезает.
+Создавайте budget один раз при создании воркера; `MaxAttempts` остаётся пределом отдельного вызова.
+
+**Очередь ждёт минуту при любой ошибке.** Начальный `Fail` получает причину, но не использует её. Его точное текущее тело:
+
+```go
+func Fail(ctx context.Context, pool *pgxpool.Pool, j Job, cause error) error {
+	tag, err := pool.Exec(ctx, `
+		UPDATE jobs
+		SET status = CASE WHEN attempts >= $3 THEN 'xato' ELSE 'kutmoqda' END,
+		    run_at = now() + $4::interval, locked_at = NULL
+		WHERE id = $1 AND status = 'ishlanmoqda' AND attempts = $2`,
+		j.ID, j.Attempts, MaxAttempts, retryDelay)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+```
+
+`cause` не используется; для параметра это не ошибка компиляции Go. Результат: 422 тоже возвращается в очередь, все 503 ждут одинаково, Retry-After теряется.
+Запустите отдельный Postgres следующим образом. `trust` предназначен только для временной лаборатории на loopback; пароль не записывается.
+`--name` задаёт уникальное имя, свободный порт хоста выбирает Docker; `docker port` передаёт его в `DATABASE_URL`.
+`pg_isready` ждёт готовности; тесты сами создают свою схему, миграции и тестовые данные.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export RETRY_DB="gb902-docs-$$"
+docker run -d --rm --name "$RETRY_DB" \
+  -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=bozor -e POSTGRES_DB=bozor \
+  -p 127.0.0.1::5432 postgres:18-alpine >/dev/null
+until docker exec "$RETRY_DB" pg_isready -U bozor -d bozor >/dev/null 2>&1; do sleep 1; done
+export DATABASE_URL="postgres://bozor@$(docker port "$RETRY_DB" 5432/tcp)/bozor"
+```
+
+Предскажите результат теста. **A)** всё пройдёт · **B)** упадёт `TestFailBackoff` · **C)** тест будет пропущен.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Это проверка задания. В настоящей базе она проверяет статус для 422, первое и третье окна, а также Retry-After.
+A предполагает, что причина уже учитывается; C неверно: даже без базы тест завершится явной ошибкой.
+
+</details>
+
+```console
+$ go test ./internal/jobs
+--- FAIL: TestFailBackoff (0.25s)
+    jobs_test.go:327: HTTP 422 bilan Fail'dan keyin status "kutmoqda"; kutilgan «xato»: doimiy xatoni qayta urinish foydasiz (retry.Retryable(cause) == false → darhol «xato»)
+    jobs_test.go:347: birinchi olishdan keyingi Fail: run_at hozir + 1m0s … 1m0s; kutilgan [0, 10s) oraligʻida (retry.Backoff(j.Attempts-1, RetryBase, RetryMax))
+    jobs_test.go:361: 429, Retry-After 30 daqiqa: run_at hozir + 1m0s; kutilgan kamida 30m0s (server aytgan vaqt)
+    jobs_test.go:389: 3-olishdan keyin 503: status "kutmoqda", run_at hozir + 1m0s; kutilgan «kutmoqda» va [0, 40s) (retry.Backoff(2, RetryBase, RetryMax))
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/jobs	1.882s
+FAIL
+```
+
+Это свежий вывод. `jobs_test.go:327` — место проверки в тесте; ошибка находится в SQL-решении `Fail`.
+`kutilgan` означает «ожидалось»; `kutmoqda` — ожидание, `xato` — ошибка.
+Строка 327 показывает возврат постоянной ошибки в очередь, строки 347 и 389 — минутную задержку за пределами окна.
+Строка 361 ловит ожидание меньше 30 минут, указанных сервером. Исправление в следующем задании: выбирать статус и задержку по причине.
+
+## Проверьте себя
+
+1. Почему в этой лаборатории не повторяем 422?
+
+<details>
+<summary>Ответ</summary>
+
+Текст пуст; повтор того же запроса его не заполнит. По правилам провайдера это постоянная ошибка; запрос нужно исправить.
+
+</details>
+
+2. Почему exponential backoff без jitter создаёт волны?
+
+<details>
+<summary>Ответ</summary>
+
+Получившие ошибку одновременно клиенты ждут одинаковое время и возвращаются вместе. Рост окна не разделяет их моменты повторов.
+
+</details>
+
+3. Что вернёт `Window(2, 500*time.Millisecond, 4*time.Second)`? **A)** 1 s · **B)** 2 s · **C)** 4 s.
+Всегда ли `Backoff` вернёт то же значение?
+
+<details>
+<summary>Ответ</summary>
+
+**B: 2 s.** `500 ms × 2 × 2`. `Backoff` выбирает от 0 до 2 s, не включая 2 s.
+A учитывает только одно удвоение; C добавляет лишнее.
+
+</details>
+
+4. Может ли `Retryable(err)` оставаться `true` после исчерпания budget?
+
+<details>
+<summary>Ответ</summary>
+
+Да. `%w: %w` сохраняет причину: `503` всё ещё временная ошибка, но в этом процессе сейчас нет разрешения на дополнительный повтор.
+Это не указание немедленно запустить ещё один `Do`.
+
+</details>
+
+5. GB-8.07: как доказать, что резервная копия работает?
+
+<details>
+<summary>Ответ</summary>
+
+Восстановите её на пустом сервере и проверьте данные и работу приложения. Самого наличия файла или успешного dump недостаточно.
+Это повторение прошлого урока; восстановление на этой странице заново не выполнялось.
+
+</details>
+
+## Домашнее задание
+
+🟡 **Пусть `jobs.Fail` учитывает причину.** Единственное задание README; уровень указан для этой страницы.
+[Папка курса](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry) и [TASK.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry/TASK.md).
+Меняйте только `Fail` в `internal/jobs/jobs.go`; не меняйте `Claim`, `Done`, `Enqueue`, `internal/retry` и тесты.
+
+- Постоянная ошибка или `j.Attempts >= MaxAttempts` → сразу `status = 'xato'`.
+- Временная ошибка → `kutmoqda`; задержка `max(retry.Backoff(j.Attempts-1, RetryBase, RetryMax), retry.RetryAfter(cause))`.
+- `RetryBase = 10s`, `RetryMax = 10m`; окна 10 s, 20 s, 40 s…; это не точные задержки.
+- При `MaxAttempts = 5` обычные окна возврата — только 10, 20, 40, 80 s; после пятой ошибки очередь останавливает повторы.
+- Если `Retry-After` больше, задержка может превысить даже верхний предел окна.
+- Старое получение не должно записывать результат: `WHERE id = $1 AND status = 'ishlanmoqda' AND attempts = $2`; ноль строк → `ErrLeaseLost`.
+
+При первом получении `j.Attempts = 1`, поэтому индекс backoff равен `0`. Повторите тест с настроенным выше Postgres: `go test ./internal/jobs`.
+Затем проверьте все пакеты через `go test ./...`. Начальный код упал только из-за задания; в решении прошли все проверки.
+Анализатор кода `go vet` при новом запуске ничего не напечатал:
+
+```console
+$ go vet ./...
+```
+
+[Файл решения](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry/solution/internal/jobs/jobs.go) и объяснение:
+
+<details>
+
+<summary>Ответ</summary>
+
+```go
+func Fail(ctx context.Context, pool *pgxpool.Pool, j Job, cause error) error {
+	status := "kutmoqda"
+	delay := max(retry.Backoff(max(j.Attempts-1, 0), RetryBase, RetryMax), retry.RetryAfter(cause))
+	if !retry.Retryable(cause) || j.Attempts >= MaxAttempts {
+		status, delay = "xato", 0
+	}
+	tag, err := pool.Exec(ctx, `
+		UPDATE jobs
+		SET status = $3, run_at = now() + $4::interval, locked_at = NULL
+		WHERE id = $1 AND status = 'ishlanmoqda' AND attempts = $2`,
+		j.ID, j.Attempts, status, delay)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+```
+
+Это фрагмент функции из `solution/internal/jobs/jobs.go`. В импорты добавлен `internal/retry`.
+Сначала `status` и `delay` вычисляются в Go. `max(j.Attempts-1, 0)` также защищает индекс от отрицательного значения.
+При постоянной ошибке или последней попытке `status, delay = "xato", 0`; иначе выбирается большее из full jitter и Retry-After.
+В SQL `$3` — статус, `$4::interval` — длительность; pgx кодирует `time.Duration` в interval. `locked_at = NULL` очищает отметку блокировки задания.
+`RowsAffected() == 0` указывает старое получение; SQL-ошибка возвращается отдельно. `locked_by` не меняется: остаётся именем последнего воркера.
+
+Проверенное нами решение:
+
+```console
+$ (cd solution && go test ./internal/jobs)
+ok  	github.com/abdurahmon27/bozor/internal/jobs	1.847s
+```
+
+`cd solution` переходит в папку решения для этой команды. Это результат ответа к заданию, а не начальной папки.
+
+</details>
+
+Закончив, удалите только созданный вами контейнер:
+
+```bash
+docker rm -f "$RETRY_DB"
+```
+
+Рабочее правило: для внешнего вызова запишите три решения — какие ошибки, сколько ждать, когда остановиться.
+
+## Источники
+
+Измерения и тесты: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-11-30; задание использует `postgres:18-alpine`.
+Числа видео отмечены как цитата; остальные console-результаты получены заново. `-race` не запускался: здесь нет cgo/gcc.
+
+- [AWS · Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)
+- [Google SRE · Handling Overload](https://sre.google/sre-book/handling-overload/)
+- [Google SRE · Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/)
+- [RFC 9110 · HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [RFC 9110 §9.2.2 · Idempotent Methods](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2)
+- [RFC 9110 §10.2.3 · Retry-After](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3)
+- [RFC 9110 §15.6.4 · 503](https://www.rfc-editor.org/rfc/rfc9110#section-15.6.4)
+- [RFC 6585 §4 · 429](https://www.rfc-editor.org/rfc/rfc6585#section-4)
+- [Go · rand.N](https://pkg.go.dev/math/rand/v2#N)
+- [Go · net.Error](https://pkg.go.dev/net#Error)
+- [Go · errors.AsType](https://pkg.go.dev/errors#AsType)
+- [Go · Context](https://pkg.go.dev/context#Context)
+- [Go · Client.Do](https://pkg.go.dev/net/http#Client.Do)
+- [Go · httptest.NewServer](https://pkg.go.dev/net/http/httptest#NewServer)
+- [Go · time.After](https://pkg.go.dev/time#After)
+- [pgx · IntervalCodec](https://pkg.go.dev/github.com/jackc/pgx/v5/pgtype#IntervalCodec)
+- [Go · internal/retry, cmd/bosim, cmd/xatolar](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry)
+- [_video · chiqishlar.txt, gist-*.txt](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry/_video)
+- [GB-9.01 · jobs](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati)
+
+## Видео и код
+
+▶️ Видео скоро выйдет. Эта страница объясняет урок полностью, ждать видео не обязательно.
+
+💻 [Код и ответы к домашнему заданию на GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry)
+
+---
+
+← Предыдущий урок: [GB-9.01](/lab/youtube/gb/gb-9-01/ru) · Следующий урок: [GB-9.03](/lab/youtube/gb#gb-9-03) → · [Все уроки](/lab/youtube/gb)
+
+</div>
