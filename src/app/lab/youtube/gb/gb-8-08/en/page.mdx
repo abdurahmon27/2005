@@ -1,0 +1,998 @@
+---
+title: "Milestone: bozor v1 is running, the whole system from end to end"
+date: "2026/11/30"
+description: "Follow one request through Caddy, Go and Postgres, fix the client IP behind a proxy, and verify a local v1.0.0 release."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-8-08/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-8-08"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-8-08/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-8-08/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-8-08"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-8-08) · [Русский](/lab/youtube/gb/gb-8-08/ru) · **English**  
+Lesson GB-8.08 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-8-08) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-08-bozor-v1)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Bozor is not responding, or an order fails. How do you find the failing hop with evidence?
+
+**The one idea:** each hop leaves evidence. A server-generated request ID connects Caddy and Go records; time and connection identify the Postgres records.
+
+This is the Part II milestone of “Go backend: noldan guru'gacha.” By the end you will:
+
+- follow one `POST /orders` from TLS to its transaction;
+- find why clients share a login limit behind a proxy and recover the client IP within a defined trust boundary;
+- check how a local release tag becomes the `/health` version;
+- write an external smoke test.
+
+| Word | Plain meaning | English term |
+|---|---|---|
+| request path | the hops one request passes through and the evidence they leave | request path |
+| trusted proxy | a proxy whose client-address header is accepted only from a verified connection | trusted proxy |
+| release | marking a verified state with a version | release |
+
+Two helper concepts: a **SQL statement log** records executed SQL; a **smoke test** quickly checks essential external conditions after deployment.
+
+**This is a local lab only.** The “server” is GB-8.06's Debian 13 container on this computer, a local stand-in for a VPS.
+`bozor.test` is a test domain; `203.0.113.10` is an address reserved for documentation. Caddy uses its internal certificate authority (CA).
+There is no public server, real DNS setup or cloud account. Tags exist only in a temporary local repository; they are never pushed, and no GitHub release is created.
+
+## Before you start
+
+- [GB-8.07 · Backup and restore](/lab/youtube/gb/gb-8-07/en), [GB-8.06 · Local VPS, Caddy and deployment](/lab/youtube/gb/gb-8-06/en): server preparation, migrations, readiness and rollback.
+- [GB-8.01 · Configuration](/lab/youtube/gb/gb-8-01/en), [GB-8.02 · Logging](/lab/youtube/gb/gb-8-02/en), [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03/en): environment, request ID, slog and waiting for background work.
+- [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04/en), [GB-8.05 · CI](/lab/youtube/gb/gb-8-05/en): images, Compose, health checks and govulncheck.
+- [GB-4.01 · HTTP](/lab/youtube/gb/gb-4-01/en), [GB-4.02 · HTTP client](/lab/youtube/gb/gb-4-02/en), [GB-4.03 · Handler](/lab/youtube/gb/gb-4-03/en), [GB-4.04 · Server](/lab/youtube/gb/gb-4-04/en), [GB-4.05 · Routes](/lab/youtube/gb/gb-4-05/en): HTTP exchanges, headers, `ServeMux` and `httptest`.
+- [GB-5.02 · Postgres](/lab/youtube/gb/gb-5-02/en), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03/en), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.06 · Migrations](/lab/youtube/gb/gb-5-06/en), [GB-5.07 · Transactions](/lab/youtube/gb/gb-5-07/en), [GB-5.08 · Concurrent orders](/lab/youtube/gb/gb-5-08/en), [GB-5.10 · Store](/lab/youtube/gb/gb-5-10/en).
+- [GB-6.01 · Middleware](/lab/youtube/gb/gb-6-01/en), [GB-6.02 · Problem responses](/lab/youtube/gb/gb-6-02/en), [GB-6.03 · Password hashing](/lab/youtube/gb/gb-6-03/en), [GB-6.04 · Sessions](/lab/youtube/gb/gb-6-04/en), [GB-6.06 · Order ownership](/lab/youtube/gb/gb-6-06/en), [GB-6.07 · Browser protection and limits](/lab/youtube/gb/gb-6-07/en), [GB-6.08 · Protected bozor](/lab/youtube/gb/gb-6-08/en).
+- [GB-1.01 · Build](/lab/youtube/gb/gb-1-01/en), [GB-1.03 · Money](/lab/youtube/gb/gb-1-03/en), [GB-1.07 · Errors](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en), [GB-2.01 · Slices](/lab/youtube/gb/gb-2-01/en), [GB-2.07 · Interfaces](/lab/youtube/gb/gb-2-07/en), [GB-3.01 · Streams](/lab/youtube/gb/gb-3-01/en), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/en).
+
+The code is in `lessons/gb-8-08-bozor-v1`, with its own `go.mod`. The lab requires Linux, Docker, Compose, SSH/SCP, git, curl and jq.
+The VPS container runs systemd and an inner Docker daemon, which requires `--privileged`. This setup cannot run in Go Playground.
+The `cmd/smoke` task needs only Go; neither Docker nor Postgres is required.
+
+```bash
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4
+```
+
+`CGO_ENABLED=0` disables building through C; `GOTOOLCHAIN` selects the verified Go version.
+
+**Recall, GB-8.07:** does a `pg_dump` file also contain Postgres roles?
+**A)** all roles · **B)** roles are separate · **C)** only password hashes.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `pg_dump` saves one database. Roles are saved with `pg_dumpall --roles-only`. A restore drill proves that a backup works.
+A confuses cluster-wide roles with database objects. C is also wrong: this dump does not save roles.
+
+</details>
+
+## Prepare a local candidate
+
+Keep the course folder intact. Use a separate copy to create the video's A → B → C states.
+A is the candidate without the connected IP fix; B adds the fix; C adds the changelog and `v1.0.0`.
+The folder currently contains C. To obtain A in the copy, save `main.go` and the server Compose file, then temporarily change two lines.
+`cd` makes the following commands run in the new copy. Only that copy's `solution/` is removed.
+
+```bash
+course_dir=$PWD
+lab_dir=$(mktemp -d)
+cp -R . "$lab_dir/bozor"
+cd "$lab_dir/bozor"
+sed -i 's/gb808-vps/gb808-docs-z9rn6dv0/g' lab/vps.sh
+rm -rf solution
+printf '\nlab/login.json\nlab/order.trace\n' >> .gitignore
+cp cmd/api/main.go "$lab_dir/main.go"
+cp deploy/compose.yaml "$lab_dir/compose.yaml"
+mv CHANGELOG.md "$lab_dir/CHANGELOG.md"
+sed -i 's|^\tsrv.Handler = realIP(cfg.trustedProxy, stat.count(srv.Handler)).*|\tsrv.Handler = stat.count(srv.Handler)|' cmd/api/main.go
+sed -i '/TRUSTED_PROXY: /d' deploy/compose.yaml
+git init -q
+git add -A
+git commit -qm 'bozor: v1 nomzodi' 
+```
+
+**Shared Docker:** for the rerun, all `gb808-vps` names in `lab/vps.sh` were replaced with `gb808-docs-z9rn6dv0`.
+This separates the container, image, network and two volume names. Choose another unique name for your run.
+Check Docker networks first: the outer `203.0.113.0/24` subnet must be free. The inner `172.30.80.0/24` exists only inside this VPS.
+The outer container publishes no host ports; Caddy listens on 80/443 inside it.
+If you also use the test Compose project, choose a separate project name and free host ports.
+Our test ports were `15588`, `16588`, `18588`; the course defaults are `5588`, `5688`, `8788`.
+
+```bash
+ssh-keygen -q -t ed25519 -f lab/deploy_key -N ''
+./lab/vps.sh
+ssh -F lab/ssh_config root@vps hostname
+ssh -F lab/ssh_config root@vps sh < deploy/server-tayyor.sh
+scp -F lab/ssh_config deploy/compose.yaml deploy/Caddyfile deploy/app-rol.sql deploy/yangilash.sh vps:/opt/bozor/
+./deploy.sh
+ssh -F lab/ssh_config vps 'cd /opt/bozor && docker compose exec -T db psql -q -v ON_ERROR_STOP=1' < seed.sql
+ssh -F lab/ssh_config vps docker exec bozor-caddy-1 cat /data/caddy/pki/authorities/local/root.crt > lab/caddy-root.crt
+```
+
+This follows GB-8.06: lab SSH key → local VPS → deploy user → server files → image → sample database.
+`-F` selects the separate SSH configuration. `root@vps` is used only for initial preparation; root login is disabled afterwards.
+`scp` sends files into the local container. `exec -T` avoids a pseudo-terminal when feeding SQL through stdin; `ON_ERROR_STOP=1` stops on SQL errors.
+The last command retrieves Caddy's public root certificate, not a private key. Neither key nor certificate contents are displayed on this page.
+
+`lab/curlrc` avoids repeating the options:
+
+```text filename="lab/curlrc" showLineNumbers
+# lab/curlrc (GB-8.08): curl -K lab/curlrc — laboratoriya domeni va Caddy CA (GB-8.06). Haqiqiy domenda kerak emas.
+--resolve bozor.test:443:203.0.113.10
+--cacert lab/caddy-root.crt
+```
+
+`curl -K` reads options from this file. `--resolve` maps the name to an IP locally; this experiment makes no DNS-server query.
+`--cacert` supplies Caddy's internal CA for verification; TLS verification remains enabled.
+`s` hides progress; `S` shows errors.
+
+```console
+$ curl -sS -K lab/curlrc https://bozor.test/health
+ok 9e1cfb5
+```
+
+This is rerun output. The video SHA was `fc9d1a7`; this run produced a different one. Your SHA, request IDs, timestamps and dynamic IPs can differ too.
+We verified the `Loaded image`, migration version and `deploy: … ishlayapti` (“running”) confirmations from `./deploy.sh`.
+The remaining build and Compose output is not reproduced here.
+
+## One request: curl → Caddy
+
+| Hop | What happens | Evidence |
+|---|---|---|
+| name → IP | `--resolve` supplies a local mapping, then a TCP connection opens | curl diagnostics |
+| Caddy `:443` | TLS terminates; ALPN selects the protocol | TLS 1.3, `h2` |
+| `reverse_proxy` | plain HTTP is forwarded to `api:8765` | Caddy access log |
+| Go | outer middleware → mux → route middleware → handler | Go request ID and log |
+| Postgres | session lookup, then the order transaction | SQL time and PID |
+| return | Go → Caddy → curl | 201, JSON, `X-Request-Id` |
+
+**ALPN** negotiates the application protocol within TLS; `h2` means HTTP/2. Here HTTP/2 connects curl and Caddy.
+The internal connection from Caddy to Go uses plain HTTP. In the Caddyfile, `tls internal` selects the local CA; `reverse_proxy api:8765` selects the upstream.
+Caddy acts as the reverse proxy here. The new `log` directive enables access logging. Authentication headers are hidden by default; keep `log_credentials` disabled.
+
+Log in first. Enter the lab-only account credentials listed at the top of `seed.sql` privately.
+The first `read` takes the login address; the second takes a password without echoing it. `jq` creates the JSON file; `umask 077` restricts its permissions.
+The file is excluded from git and the Docker build context. Do not print its contents or the cookie.
+
+```bash
+umask 077
+read -r LOGIN_EMAIL
+read -rs LOGIN_PASSWORD
+jq -n --arg email "$LOGIN_EMAIL" --arg password "$LOGIN_PASSWORD" '{email: $email, password: $password}' > lab/login.json
+unset LOGIN_EMAIL LOGIN_PASSWORD
+```
+
+`--json @lab/login.json` reads the body from the file, sends POST, and sets `Content-Type`/`Accept` to `application/json`.
+`-c` saves the received cookie; `-o /dev/null` hides the login response.
+
+```console
+$ curl -sS -K lab/curlrc -c lab/cookie.txt --json @lab/login.json -o /dev/null https://bozor.test/login
+```
+
+The command printed nothing. Login passed through `limitByIP`. On the next request, `-b` sends the saved cookie.
+
+To inspect Postgres, enter the local VPS with `ssh -F lab/ssh_config vps`, then `cd /opt/bozor`.
+Run the following `docker compose …` commands there; run curl, git and Go commands in the copy's root.
+`ALTER SYSTEM` writes a setting for the whole Postgres cluster. Two `-c` options mean separate SQL commands; `pg_reload_conf()` requests a reload.
+
+```console
+$ docker compose exec db psql -c "ALTER SYSTEM SET log_statement = 'all'" -c 'SELECT pg_reload_conf()'
+ALTER SYSTEM
+ pg_reload_conf 
+----------------
+ t
+(1 row)
+```
+
+`t` means true. This is only for the experiment: parameters can also enter the log. Login has already completed.
+
+**Predict:** what does a successful order for two `olma` (“apples”) return?
+**A)** 201 and `2400000` tiyin · **B)** 200 and `24000` tiyin · **C)** 409.
+
+<details>
+<summary>Answer</summary>
+
+**A.** One `olma` costs 1,200,000 tiyin; two cost 2,400,000 tiyin, or 24,000 soʻm.
+B confuses the status and currency unit. C expects insufficient stock, but the sample catalog has 40 apples.
+
+</details>
+
+```console
+$ curl -sS -v -K lab/curlrc -b lab/cookie.txt --json '{"items":[{"product_id":1,"quantity":2}]}' https://bozor.test/orders 2> lab/order.trace
+{"id":43,"user_id":1,"status":"yangi","items":[{"product_id":1,"quantity":2,"unit_price":1200000}],"total":2400000}
+```
+
+`-v` writes detailed diagnostics to stderr. `2>` saves them privately: the full diagnostics include the session cookie.
+Inspect only the selected safe lines:
+
+```console
+$ sed -n '/DNS.*added/p; /SSL connection using/p; /issuer:/p; /ALPN: server accepted/p; /^< HTTP/p; /^< x-request-id:/p' lab/order.trace
+* [DNS] added bozor.test:443:203.0.113.10 to cache
+* SSL connection using TLS1.3 / ECDHE_RSA_AES_128_GCM_SHA256
+*   issuer: CN=Caddy Local Authority - ECC Intermediate
+* ALPN: server accepted h2
+< HTTP/2 201 
+< x-request-id: YM23JHLUG5FKHDUTJDCD53XOK4
+```
+
+`*` marks curl commentary; `<` marks a received header. `issuer` identifies Caddy's local CA; its signature authenticates the certificate.
+`X-Request-Id` is a server-generated request ID, not a session token. The order ID is 43; `status: yangi` means “new.”
+`unit_price` and `total` are in tiyin. The client supplies no price; the transaction obtains it from the database.
+
+## Connect Caddy and Go records
+
+**Predict:** which request ID and status appear in Caddy's log?
+**A)** the response's ID, 201 · **B)** another ID, 200 · **C)** no ID, 409.
+
+<details>
+<summary>Answer</summary>
+
+**A.** Caddy logs the header from Go's response; it does not generate a new ID. B/C contradict the expected response.
+
+</details>
+
+```console
+$ docker compose logs --no-log-prefix caddy | grep /orders | jq '{ip: .request.client_ip, uri: .request.uri, status, duration, id: .resp_headers."X-Request-Id"[0]}'
+{
+  "ip": "203.0.113.1",
+  "uri": "/orders",
+  "status": 201,
+  "duration": 0.008918829,
+  "id": "YM23JHLUG5FKHDUTJDCD53XOK4"
+}
+```
+
+`--no-log-prefix` removes Compose's service prefix. `grep /orders` selects the order path.
+`jq` constructs an object: `ip` is `request.client_ip`; `id` is the first `X-Request-Id` response-header value.
+`[0]` selects the first list element. `duration` is seconds. Caddy saw the client as `203.0.113.1`.
+
+Go receives its TCP connection directly from Caddy; the `net/http` server sets `RemoteAddr` to that connection's `IP:port`.
+**Predict:** what is the Go log's `ip` in state A, before connecting the fix?
+**A)** `203.0.113.1` · **B)** Caddy's container IP · **C)** `127.0.0.1`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** There is a separate TCP connection between Caddy and Go. A assumes the original client address transfers automatically.
+C substitutes localhost for the networked Caddy container.
+
+</details>
+
+```console
+$ docker compose logs --no-log-prefix api | grep YM23JHLUG5FKHDUTJDCD53XOK4
+{"time":"2026-11-30T10:32:30.669803502Z","level":"INFO","msg":"soʻrov","request_id":"YM23JHLUG5FKHDUTJDCD53XOK4","method":"POST","path":"/orders","status":201,"dur":8272795,"ip":"172.30.80.3"}
+{"time":"2026-11-30T10:32:32.670487711Z","level":"INFO","msg":"chek yuborildi","request_id":"YM23JHLUG5FKHDUTJDCD53XOK4","order_id":43}
+```
+
+Both records have the same request ID. `soʻrov` (“request”) records the method, path, status, duration and IP.
+`dur` is nanoseconds: divide by 1,000,000 for milliseconds. The IP is `172.30.80.3`, the Caddy container.
+`chek yuborildi` (“receipt sent”) arrives about two seconds later. This is GB-8.03's simulation, not actual delivery.
+
+Read the Go chain against this evidence. `st` is the store; `logger` is the base logger; `bg` is the background-work `WaitGroup`.
+These are fragments from the existing files:
+
+```go
+return requestID(logger,
+	logRequests(
+		recoverPanic(
+			cors(
+				protectCSRF(
+					muxErrors(newMux(st, bg)))))))
+```
+
+| Layer | As the request enters | After the inner handler returns |
+|---|---|---|
+| `requestID` | random ID, response header and logger in context | the same ID |
+| `logRequests` | start time and status recorder | one request record |
+| `recoverPanic` | panic recovery boundary | 500 if appropriate |
+| `cors` | headers for an allowed Origin | headers remain in the response |
+| `protectCSRF` | Origin and fetch-metadata checks | this curl request passes |
+| `muxErrors` → mux | route or 404/405 | may turn the error into problem JSON |
+
+This curl request has neither `Origin` nor `Sec-Fetch-Site`. Browser-related protection therefore does not reject it.
+`muxErrors` also wraps a wrong method's 405 response, not just a missing route.
+Outer middleware runs **before** the mux; route middleware runs after its selection:
+
+```go
+mux.Handle("POST /orders", a.requireUser(requireJSON(http.HandlerFunc(a.createOrder))))
+mux.Handle("POST /login", a.loginIP.limitByIP(requireJSON(http.HandlerFunc(a.login))))
+```
+
+`requireUser` looks up the session using the cookie token's hash and puts the user in context.
+`requireJSON` checks the media type. `http.HandlerFunc` adapts the function to the handler interface; `createOrder` validates the body and values.
+`limitByIP` applies to `POST /login`, not this order route. The `stats` counter wraps this chain in `run`.
+
+## Postgres: transaction and nested durations
+
+**Predict:** which sequence belongs to a successful order?
+**A)** `begin → INSERT → UPDATE → INSERT → commit` · **B)** only `SELECT` · **C)** `begin → rollback`.
+
+<details>
+<summary>Answer</summary>
+
+**A.** The order, stock change and order item commit in one transaction. B creates nothing; C does not commit.
+
+</details>
+
+```console
+$ docker compose logs --no-log-prefix db | grep -E 'begin|INSERT|UPDATE|commit'
+2026-11-30 10:32:30.663 UTC [88] LOG:  statement: begin
+2026-11-30 10:32:30.665 UTC [88] LOG:  execute stmtcache_e04c793a4a80493a214e5391f1672c4a5967a1fc36e487d2: INSERT INTO orders (user_id, note) VALUES ($1, NULLIF($2, '')) RETURNING id, status
+2026-11-30 10:32:30.666 UTC [88] LOG:  execute stmtcache_bbd9d242428aeed800f318b394d3477daac0584459d054ae: UPDATE products SET stock = stock - $1 WHERE id = $2 AND stock >= $1 RETURNING price
+2026-11-30 10:32:30.667 UTC [88] LOG:  execute stmtcache_cb6f3176fa019c032322c35fbfa7c276b984976e76f0afa1: INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES ($1, $2, $3, $4)
+2026-11-30 10:32:30.668 UTC [88] LOG:  statement: commit
+```
+
+`grep -E` selects alternatives separated by `|`. `[88]` is a Postgres backend process PID; this transaction used one connection.
+The `stmtcache_…` names come from pgx's prepared-statement cache. `$1`…`$4` are parameters; `NULLIF($2, '')` converts an empty note to SQL `NULL`.
+`UPDATE … stock >= $1` checks and decrements stock in one SQL statement. `RETURNING price` returns the price at sale time.
+`order_items` stores that price. `commit` confirms all changes.
+
+`grep` hid the parameter `DETAIL` lines, but they still entered the log. Immediately after the experiment:
+
+```console
+$ docker compose exec db psql -c 'ALTER SYSTEM RESET log_statement' -c 'SELECT pg_reload_conf()'
+ALTER SYSTEM
+ pg_reload_conf 
+----------------
+ t
+(1 row)
+```
+
+`RESET` removes this experiment's override, restoring the default `none`. Previously logged data remains.
+Do not enable this on a server shared with other databases. The Postgres log has no request ID.
+Time and PID are enough in this single-request experiment; they cannot guarantee correlation under concurrent load. Distributed tracing comes in GB-10.02.
+
+| Measurement | Quoted video recording | First rerun | With this page's safe commands |
+|---|---|---|---|
+| Caddy, ms | 11.245720 | 10.331450 | 8.918829 |
+| Go, ms | 10.562346 | 9.377286 | 8.272795 |
+| Postgres `begin → commit`, ms | ≈ 5 | ≈ 5 | ≈ 5 |
+| Caddy − Go, ms | 0.683374 | 0.954164 | 0.646034 |
+
+Caddy `duration` measures HTTP-handler execution; preceding DNS, TCP and TLS setup are outside that interval.
+These are nested intervals, not separate costs to add: Caddy contains Go; Go contains the transaction.
+The Caddy–Go difference is not just proxy CPU cost: network transfer, measurement boundaries and response delivery also contribute.
+Postgres timestamps have millisecond resolution. Measurements used local nested Docker with SQL logging enabled; this is not a benchmark.
+
+## Trust boundary: recover the client IP
+
+`limitByIP` derives its key from `RemoteAddr`. In state A, every client shares a limit keyed by Caddy's address.
+The initial burst allows five attempts; if consumed quickly, the next attempt gets 429 until a token replenishes.
+This does not mean “the fifth attempt always gets 429.” One token returns every 12 seconds; spacing affects the result.
+GB-6.07 deferred this fix to the Caddy lesson, but GB-8.06 did not connect it. We close that gap here.
+
+An `X-Forwarded-For` header alone is insufficient: clients can supply it too. Our single-proxy setup requires two conditions:
+
+1. The TCP peer belongs to `TRUSTED_PROXY`.
+2. The last header value is a valid IP set by this Caddy instance.
+
+```go filename="cmd/api/realip.go" showLineNumbers
+package main
+
+// Mijozning IP manzili Caddy ortida (GB-8.08). bozor serverda Caddy ortida ishlaydi (GB-8.06): TCP ulanishni Caddy ochadi,
+// shuning uchun r.RemoteAddr — Caddy konteynerining manzili. Shu manzil boʻyicha limitByIP (GB-6.07) hamma mijozni
+// bitta chelakka soladi: begona odamning beshta notoʻgʻri paroli hammaning login'ini 429 qiladi.
+//
+// Caddy mijozning haqiqiy IP'sini X-Forwarded-For sarlavhasiga yozadi. Bu sarlavhani har kim yuborishi mumkin, shuning
+// uchun unga faqat ulanish ishonchli proksidan (TRUSTED_PROXY tarmogʻidan) kelganda ishonamiz va faqat OXIRGI qiymatiga:
+// uni oxirgi boʻgʻin, bizning Caddy yozgan. Caddy mijozdan kelgan X-Forwarded-* qiymatlarini standart holda eʼtiborsiz
+// qoldiradi (Caddy Docs, reverse_proxy: «Defaults»); MDN (X-Forwarded-For, «Security and privacy concerns»): chapdagi
+// qiymatlarga ishonib boʻlmaydi. Faraz: Caddy oldida boshqa proksi yoʻq (bitta boʻgʻin). Oldida CDN boʻlsa, oxirgi
+// qiymat CDN'niki boʻladi: unda CDN tarmoqlari ham ishonchli roʻyxatga kiradi va roʻyxat oʻngdan chapga, ishonchli
+// manzillarni tashlab oʻqiladi (Caddy: trusted_proxies, client_ip_headers).
+//
+// Nega RemoteAddr almashtiriladi: ichkaridagi kod (limitByIP, logRequests) mijozni bitta joydan oʻqisin. Asl ulanish
+// manzili kerak boʻlsa (masalan, tarmoq diagnostikasi), uni realIP'dan oldin oling.
+
+import (
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+)
+
+// realIP — middleware (GB-6.01 shakli), zanjirning eng tashqarisida (run): ulanish trusted tarmogʻidan kelsa,
+// r.RemoteAddr'ni X-Forwarded-For'ning oxirgi qiymati bilan almashtiradi. Ichkaridagi hamma (logRequests, limitByIP)
+// mijozning manzilini koʻradi. trusted boʻsh (TRUSTED_PROXY qoʻyilmagan) boʻlsa — hech narsa oʻzgarmaydi.
+func realIP(trusted netip.Prefix, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, port, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil { // net/http serveri doim «IP:port» yozadi; boshqacha boʻlsa — tegmaymiz
+			next.ServeHTTP(w, r)
+			return
+		}
+		if peer, err := netip.ParseAddr(host); err == nil && trusted.Contains(peer.Unmap()) { // boʻsh trusted — hech kimni oʻz ichiga olmaydi
+			if ip, ok := lastForwarded(r.Header.Values("X-Forwarded-For")); ok {
+				r = r.WithContext(r.Context()) // soʻrovning nusxasi: asl *http.Request'ni oʻzgartirmaymiz
+				r.RemoteAddr = net.JoinHostPort(ip.String(), port)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// lastForwarded — X-Forwarded-For'ning eng oxirgi qiymati («mijoz, proksi1, proksi2» roʻyxatida — oxirgisi).
+// Sarlavha bir necha qatorda kelsa ham, oxirgi qatorning oxirgi elementi. IP boʻlmasa — false.
+func lastForwarded(values []string) (netip.Addr, bool) {
+	if len(values) == 0 {
+		return netip.Addr{}, false
+	}
+	parts := strings.Split(values[len(values)-1], ",")
+	ip, err := netip.ParseAddr(strings.TrimSpace(parts[len(parts)-1]))
+	if err != nil || ip.Zone() != "" { // «fe80::1%eth0» kabi zonali manzil mijozniki boʻlolmaydi
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
+}
+
+// clientIP — log uchun: RemoteAddr'ning IP qismi (realIP'dan keyin — mijozniki).
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–16 | `package` and comments | earlier middleware shape, single-proxy assumption and reason for replacing `RemoteAddr` |
+| 18–23 | `import` | `net` handles address/port, `http` handlers, `netip` IP/network values, `strings` lists |
+| 25–29 | `realIP(trusted, next)` | takes a prefix and next handler; returns a wrapped `http.Handler` |
+| 30–34 | `SplitHostPort`, `err != nil` | splits peer and port; forwards malformed addresses unchanged |
+| 35 | `ParseAddr`, `Contains`, `Unmap` | parses the IP, converts IPv4-mapped IPv6 to IPv4 and checks the trusted network |
+| 36 | `Header.Values`, `lastForwarded` | obtains the final IP across all header lines; leaves the request unchanged if `ok` is false |
+| 37–38 | `WithContext`, `JoinHostPort` | sets the client IP and old peer port in `RemoteAddr` on a shallow request copy |
+| 39–43 | `next.ServeHTTP` | executes the inner chain once on each path |
+| 45–52 | `lastForwarded` | rejects an empty list; splits the last line by commas, trims and parses its last element |
+| 53–57 | `Zone`, `Unmap` | rejects zoned/invalid addresses; returns the valid IP and `true` |
+| 59–66 | `clientIP` | extracts the IP for logs; returns the original text if splitting fails |
+
+`values[len(values)-1]` selects the last header line; `parts[len(parts)-1]` selects the last comma-separated element.
+The zero value `netip.Addr{}` with `false` means no valid IP was found. `WithContext` preserves context values; it is not a deep copy.
+The rewritten `RemoteAddr` port is not the original client's port. Capture the actual peer before `realIP` for network diagnostics.
+
+Relevant server Compose fragment:
+
+```yaml
+services:
+  api:
+    environment:
+      TRUSTED_PROXY: 172.30.80.0/24
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.80.0/24
+```
+
+`ipam` configures IP allocation. In **CIDR** notation, `/24` means the first 24 bits identify the network.
+That covers `172.30.80.0`…`172.30.80.255`. `loadConfig` parses and validates the prefix.
+In `run`, `realIP(cfg.trustedProxy, stat.count(srv.Handler))` wraps everything; both logs and login limits see the corrected address.
+
+| State | TCP peer | `X-Forwarded-For` | IP inside the chain |
+|---|---|---|---|
+| before | Caddy | client | Caddy |
+| trusted peer, valid IP | Caddy | client | client |
+| untrusted peer | another address | any value | that peer |
+| missing or invalid header | Caddy | invalid | Caddy |
+
+`/24` trusts all containers on this network, including db/migrate, not just Caddy.
+A stricter option pins Caddy's IP and trusts only its `/32`.
+This code assumes **one proxy**. With a CDN before Caddy, the last IP is the CDN's address.
+That architecture needs a trusted-proxy list and right-to-left traversal; do not copy this fragment unchanged into it.
+
+## Local release: tag → binary → health
+
+`CHANGELOG.md` is a human-readable change history: `Unreleased` for changes not yet released, then a dated version with sections such as `Qoʻshildi` (“Added”).
+The file lists catalog/transactions, passwords/sessions, logging/shutdown, Docker/CI/deployment/backups, proxy IP and access logs.
+Its GitHub compare/release links are placeholders; this lab neither creates nor publishes those resources.
+
+**Semantic Versioning** uses `MAJOR.MINOR.PATCH`: incompatible API changes, compatible features, compatible fixes.
+`1.0.0` promises a stable HTTP API. The next incompatible release is `2.0.0`; subsequent incompatible changes must also increase MAJOR.
+
+Restore the IP fix as commit B and the changelog as C; create the tag only in this local repository:
+
+```bash
+cp "$lab_dir/main.go" cmd/api/main.go
+cp "$lab_dir/compose.yaml" deploy/compose.yaml
+git add cmd/api/main.go deploy/compose.yaml
+git commit -qm "Caddy ortida mijoz IP'si (TRUSTED_PROXY)"
+mv "$lab_dir/CHANGELOG.md" CHANGELOG.md
+git add CHANGELOG.md
+git commit -qm 'release: v1.0.0'
+git tag -a v1.0.0 -m 'bozor v1' 
+```
+
+`git tag -a` creates an **annotated tag** with a message, tagger and date; `-m` supplies the message. Success prints nothing.
+`git log --oneline --decorate -3` shows the last three commits and the tag:
+
+```console
+$ git log --oneline --decorate -3
+7cb834c (HEAD -> main, tag: v1.0.0) release: v1.0.0
+c9054b4 Caddy ortida mijoz IP'si (TRUSTED_PROXY)
+9e1cfb5 bozor: v1 nomzodi
+```
+
+The complete deployment script, verbatim:
+
+```bash filename="deploy.sh" showLineNumbers
+#!/bin/bash
+# deploy.sh — noutbukda (GB-8.06): image qurish → serverga yuborish → serverda yangilash.sh.
+# Versiya — hozirgi git commit'i. Serverga SSH: lab/ssh_config (haqiqiy serverda bu blok ~/.ssh/config'da turadi).
+set -euo pipefail
+# Commit qilinmagan oʻzgarish boʻlsa, image teg (commit) bilan mos kelmaydi: deploy qilinmaydi.
+status=$(git status --porcelain --untracked-files=all)
+[ -z "$status" ] || { echo "commit qilinmagan oʻzgarish bor" >&2; exit 1; }
+tag=$(git rev-parse --short HEAD)
+# GB-8.08: versiya — git describe: commit'da teg boʻlsa uning nomi (v1.0.0), boʻlmasa «v1.0.0-2-g<sha>» yoki SHA.
+# Image tegi esa doim SHA: yangilash.sh faqat shuni qabul qiladi.
+version=$(git describe --tags --always)
+docker build -q --build-arg VERSION="$version" -t "bozor:$tag" .
+docker save "bozor:$tag" | ssh -F lab/ssh_config vps docker load
+ssh -F lab/ssh_config vps /opt/bozor/yangilash.sh "$tag"
+```
+
+| Line | New or important part | What it does |
+|---|---|---|
+| 1–4 | Bash, `set -euo pipefail` | stops on errors; exposes unset variables and pipeline failures |
+| 5–7 | `git status --porcelain` | rejects a versioned image build from uncommitted code |
+| 8 | `rev-parse --short HEAD` | short SHA for the image tag |
+| 9–10 | comments | distinguish image tag from binary version |
+| 11 | `git describe --tags --always` | derives a name from a reachable tag; falls back to SHA |
+| 12 | `--build-arg VERSION` | stamps the binary through the Dockerfile's `-X main.version` |
+| 13–14 | `docker save`, SSH | sends the image; `yangilash.sh` performs migrations and health checks |
+
+`--tags` includes lightweight tags too. `--always` returns a short SHA when no tag is found.
+Commits after a tag add a count and `g` + SHA to the name; the version number does not increase automatically.
+The image still uses a SHA tag: the server's `yangilash.sh` accepts only hexadecimal tags.
+Tags exist only in this local copy; the same commit can produce a different version string in another copy.
+
+Send the server Compose file separately: `deploy.sh` sends only the image. `scp -F … vps:/opt/bozor/` selects the folder in the local VPS.
+
+```bash
+scp -F lab/ssh_config deploy/compose.yaml vps:/opt/bozor/
+./deploy.sh
+```
+
+The migration version remained 7. The API became healthy with the new image; then check external health:
+
+```console
+$ curl -sS -K lab/curlrc https://bozor.test/health
+ok v1.0.0
+```
+
+**Mid-lesson question:** deploy one more commit after the tag. Which version should you expect?
+**A)** `ok v1.0.0` · **B)** `ok v1.0.0-1-g…` · **C)** `ok v1.0.1`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The distance from the tag and SHA are appended. A applies at the tagged commit; C requires a new tag you create.
+An empty commit is enough for the experiment:
+
+```bash
+git commit -q --allow-empty -m 'README: laboratoriya'
+git describe --tags --always
+```
+
+In the rerun, the last command returned `v1.0.0-1-g0ab6da5`. This commit was not deployed; the server still runs `v1.0.0`.
+
+</details>
+
+Now forge an IP header. `-H` adds the header; `-s -o /dev/null` hides progress and body.
+
+```console
+$ curl -K lab/curlrc -s -o /dev/null -H 'X-Forwarded-For: 6.6.6.6' https://bozor.test/health
+```
+
+**Predict:** after the fix, what IP appears in this request's Go log?
+**A)** `6.6.6.6` · **B)** `203.0.113.1` · **C)** `172.30.80.3`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Default Caddy does not trust the incoming forwarded value; it forwards the peer it observes.
+Go accepts only the last IP written by trusted Caddy. A blindly accepts the header; C describes the state before connecting the fix.
+
+</details>
+
+```console
+$ docker compose logs --no-log-prefix api | tail -1
+{"time":"2026-11-30T10:32:59.521613607Z","level":"INFO","msg":"soʻrov","request_id":"4JJYD2NCJKXUZFGSS7KZJ2LTWG","method":"GET","path":"/health","status":200,"dur":257377,"ip":"203.0.113.1"}
+```
+
+`tail -1` selects the last line. In this quiet lab it was the right request; with concurrent traffic, search using the response's request ID.
+
+## Retrospective and the Part III boundary
+
+These six mistakes are problems addressed by this course, not a prevalence statistic.
+
+| Mistake | Lesson | Evidence |
+|---|---|---|
+| selling unavailable stock | GB-5.07/5.08 | 3 apricots, stock 2 → 409 |
+| plaintext or fast password hashes | GB-6.03 | argon2id parameter prefix |
+| secrets entering git/logs | GB-8.01/8.02 | only allowed config fields |
+| interrupted requests during deployment | GB-8.03 | graceful shutdown; this failure was not reproduced in this rerun |
+| replacement without health checks | GB-8.06 | rollback; the broken-image experiment was not repeated here |
+| an unrestored backup | GB-8.07 | restore drill; not repeated separately in this rerun |
+
+Predict the first result: request three `oʻrik` (“apricots”) when only two remain.
+**A)** stock −1 · **B)** 409 and rollback · **C)** automatically sell two.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The conditional `UPDATE` finds no row. `PlaceOrder` returns an error and its deferred `Rollback` runs.
+A allows negative stock; C creates an unrequested partial order. This API does neither.
+
+</details>
+
+```console
+$ curl -sS -K lab/curlrc -b lab/cookie.txt --json '{"items":[{"product_id":4,"quantity":3}]}' https://bozor.test/orders
+{"type":"/problems/insufficient-stock","title":"Omborda yetarli emas","status":409,"detail":"oʻrik: omborda 2 dona, soʻralgan 3","request_id":"MVCJMMG4GCZGEWUCRKMSYMBS2N"}
+```
+
+The problem response's `type`, `title`, `status`, `detail` explain the cause; `request_id` helps find its log.
+The error response returns through the rollback path.
+
+Two more pieces of server evidence:
+
+```console
+$ docker compose exec db psql -At -c 'SELECT left(password_hash, 31) FROM users LIMIT 1'
+$argon2id$v=19$m=47104,t=1,p=1$
+```
+
+`-A` disables alignment; `-t` removes headings and row counts. `left(…, 31)` selects only the algorithm/parameter prefix.
+This is neither a full hash nor a password; no salt or hash bytes are displayed.
+
+```console
+$ docker compose logs --no-log-prefix api | grep '"config"'
+{"time":"2026-11-30T10:32:57.98033789Z","level":"INFO","msg":"config","config":{"addr":":8765","db":"db:5432/bozor","trusted_proxy":"172.30.80.0/24"}}
+```
+
+`config` exposes only `addr`, database host/name and `trusted_proxy`. This is a `LogValue` selection; slog does not automatically hide secrets converted to arbitrary text.
+
+The receipt still runs in an in-memory goroutine. `WaitGroup` waits during planned shutdown, but cannot persist work across a process crash.
+Part III starts here:
+
+- GB-9.01: durable job — the work record remains in Postgres;
+- GB-9.02: retry — another attempt after failure;
+- GB-9.03: idempotency key — a marker preventing a repeated request from creating a second order;
+- GB-9.04: outbox — the order and outgoing message are written in one transaction.
+
+The next folder starts from the GB-8.07 snapshot; it does not yet contain this lesson's `realip.go` and `deploy/`.
+Today's work technique: narrow the boundary with request IDs in Caddy/Go and time/PID in Postgres; later add tracing for concurrent load.
+
+## Common mistakes
+
+**Trusting a proxy header without checking the peer.** Using `r.Header.Get("X-Forwarded-For")` directly as the limiter key is a silent logic bug.
+The client controls it. Our real evidence showed Go seeing Caddy before the fix; afterwards a forged header could not replace the client IP.
+The fix requires a verified TCP peer, the single-proxy assumption, and an outer `realIP` layer.
+
+**Checking only 200.** An old binary can also return 200. This real error comes from running the reference solution with the wrong expected version:
+
+```console
+$ go run ./cmd/smoke -resolve 203.0.113.10 -cacert lab/caddy-root.crt -version v1.0.1
+smoke: xato: /health: "ok v1.0.0", kutilgan "ok v1.0.1"
+exit status 1
+```
+
+`kutilgan` means “expected”; the first quoted string is the server response. `exit status 1` means the program started by `go run` failed.
+Fix the deployed build or expected version; keep the body check.
+
+**Assuming disabling SQL logging removes its data.** `RESET` does not erase earlier logs. Full curl diagnostics also retain the cookie.
+Share only selected safe lines; clean up experiment files and created resources.
+
+## Check yourself
+
+1. What connects Caddy and Go records? Is the same ID present in Postgres?
+
+<details>
+<summary>Answer</summary>
+
+Server-generated `X-Request-Id`; `request_id` in Go. This snapshot does not put it in Postgres logs; use time and PID there.
+
+</details>
+
+2. Which `X-Forwarded-For` value do we trust, and when?
+
+<details>
+<summary>Answer</summary>
+
+Only the last valid IP from a verified proxy connection, under our single-proxy assumption.
+An empty `TRUSTED_PROXY` or a peer outside its range leaves `RemoteAddr` unchanged.
+
+</details>
+
+3. Predict: with two commits after the tag, does `git describe --tags --always` create `v1.0.1`?
+
+<details>
+<summary>Answer</summary>
+
+No. It returns `v1.0.0-2-g` followed by the SHA. A new release number and tag are a separate decision.
+
+</details>
+
+4. GB-8.05: which CI tool finds known vulnerabilities in dependencies?
+
+<details>
+<summary>Answer</summary>
+
+`govulncheck`. `go vet` performs other static checks; a smoke test checks the currently running external service.
+
+</details>
+
+## Homework
+
+[Code and TASK.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-08-bozor-v1),
+[reference answer](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-08-bozor-v1/solution/cmd/smoke/smoke.go).
+
+Complete the task in the original course folder, which contains `solution/`. The server in the lab copy continues running separately.
+
+🟢 **Main task:** complete `health` and `check` in `cmd/smoke/smoke.go`. The complete starter file:
+
+```go filename="cmd/smoke/smoke.go" showLineNumbers
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+)
+
+// spoofID — tekshiruv oʻzi yuboradigan soxta X-Request-Id. Server uni qaytarsa, ID'ni mijoz belgilay oladi:
+// log'da kimdir boshqa soʻrovning ID'si bilan yozuv qoldirishi mumkin. bozor ID'ni doim oʻzi yasaydi (GB-6.01, GB-8.02).
+const spoofID = "smoke-soxta-id"
+
+// check — ishlab turgan bozor'ni tashqaridan tekshiradi. VAZIFA (TASK.md): hozir faqat status 200'ni tekshiradi.
+// Kerak:
+//
+//  1. javob 200 va matni aynan «ok <want>» (yangi versiya ishlayapti);
+//  2. javobda X-Request-Id bor;
+//  3. ikkinchi soʻrov soxta X-Request-Id (spoofID) bilan: javobdagi ID undan ham, birinchisidan ham farq qiladi.
+//
+// Birinchi topilgan muammo — xato (matni oʻzbekcha, nima kutilgani bilan).
+func check(ctx context.Context, c *http.Client, base, want string) error {
+	_, err := health(ctx, c, base, want, "")
+	return err
+}
+
+// health — bitta GET /health. reqID boʻsh boʻlmasa, soʻrovga X-Request-Id sifatida qoʻshiladi.
+// Javob 200 boʻlsa — javobning X-Request-Id'si. VAZIFA, 1-qadam: javob matni ham «ok <want>» boʻlsin.
+func health(ctx context.Context, c *http.Client, base, want, reqID string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+	if err != nil {
+		return "", err
+	}
+	if reqID != "" {
+		req.Header.Set("X-Request-Id", reqID)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 1024)); err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("/health: status %d, kutilgan 200", resp.StatusCode)
+	}
+	return resp.Header.Get("X-Request-Id"), nil
+}
+```
+
+`ctx` supplies a cancellation signal and deadlines, `c` the HTTP client, `base` the address, and `want` the expected version.
+`health` sends one `GET /health`; a nonempty `reqID` adds the forged request ID.
+`NewRequestWithContext` attaches the context, `Do` sends, and `defer Body.Close` closes the response.
+Currently the body is discarded after at most 1024 bytes and only status is checked. `spoofID` is a test request ID, not a secret token.
+
+1. In `health`, read with `io.ReadAll(io.LimitReader(resp.Body, 1024))`; after `strings.TrimSpace`, require exactly `"ok "+want`.
+   Include the expected value in errors; retain the status-200 check.
+2. In `check`, return an error if the first response has an empty `X-Request-Id`.
+3. Send `spoofID` in a second `health` call. Reject an empty ID, `spoofID` itself, or the same ID as the first response.
+   These three errors must mention `X-Request-Id`. Return `nil` only when all checks pass.
+
+**Predict:** do all starter tests pass? **A)** yes · **B)** four main cases fail · **C)** they fail because Docker is absent.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `httptest` opens a local HTTP server for each case. The starter accepts a healthy server but misses wrong-version and ID rules.
+`TestSmoke` checks five scenarios; the separate `TestSmokeStatus` checks a 503 response.
+
+</details>
+
+```console
+$ go test ./cmd/smoke
+--- FAIL: TestSmoke (0.00s)
+    --- FAIL: TestSmoke/eski_versiya_ishlayapti (0.00s)
+        smoke_test.go:66: eski versiya ishlayapti: check xato qaytarmadi — 1-qadam: javob matni aynan «ok <want>» boʻlsin (TASK.md)
+    --- FAIL: TestSmoke/X-Request-Id_yoʻq (0.00s)
+        smoke_test.go:66: X-Request-Id yoʻq: check xato qaytarmadi — 2-qadam: javobda X-Request-Id boʻlsin (TASK.md)
+    --- FAIL: TestSmoke/mijozning_ID'si_qaytdi (0.00s)
+        smoke_test.go:66: mijozning ID'si qaytdi: check xato qaytarmadi — 3-qadam: soxta ID bilan ikkinchi soʻrov, javobdagi ID undan farq qilsin (TASK.md)
+    --- FAIL: TestSmoke/ID_oʻzgarmaydi (0.00s)
+        smoke_test.go:66: ID oʻzgarmaydi: check xato qaytarmadi — 3-qadam: ikki javobdagi ID har xil boʻlsin (TASK.md)
+FAIL
+FAIL	github.com/abdurahmon27/bozor/cmd/smoke	0.010s
+FAIL
+```
+
+`smoke_test.go:66` identifies the test file and line; `check xato qaytarmadi` means “check did not return an error.”
+Keep the test file intact. Run this command after each step.
+
+<details>
+<summary>Answer and explanation</summary>
+
+```go filename="solution/cmd/smoke/smoke.go" showLineNumbers
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+// spoofID — tekshiruv oʻzi yuboradigan soxta X-Request-Id. Server uni qaytarsa, ID'ni mijoz belgilay oladi:
+// log'da kimdir boshqa soʻrovning ID'si bilan yozuv qoldirishi mumkin. bozor ID'ni doim oʻzi yasaydi (GB-6.01, GB-8.02).
+const spoofID = "smoke-soxta-id"
+
+// check — ishlab turgan bozor'ni tashqaridan tekshiradi: ikki GET /health.
+//
+//  1. javob 200 va matni aynan «ok <want>» (yangi versiya ishlayapti);
+//  2. javobda X-Request-Id bor;
+//  3. ikkinchi soʻrov soxta X-Request-Id bilan: javobdagi ID undan ham, birinchisidan ham farq qiladi.
+//
+// Birinchi topilgan muammo — xato (matni oʻzbekcha, nima kutilgani bilan).
+func check(ctx context.Context, c *http.Client, base, want string) error {
+	id1, err := health(ctx, c, base, want, "")
+	if err != nil {
+		return err
+	}
+	if id1 == "" {
+		return fmt.Errorf("javobda X-Request-Id yoʻq")
+	}
+	id2, err := health(ctx, c, base, want, spoofID)
+	if err != nil {
+		return err
+	}
+	switch id2 {
+	case "":
+		return fmt.Errorf("ikkinchi javobda X-Request-Id yoʻq")
+	case spoofID:
+		return fmt.Errorf("server mijoz yuborgan X-Request-Id'ni qaytardi (%q): ID'ni server oʻzi yasashi kerak", spoofID)
+	case id1:
+		return fmt.Errorf("ikki soʻrovda bir xil X-Request-Id (%q): har soʻrovniki alohida boʻlishi kerak", id1)
+	}
+	return nil
+}
+
+// health — bitta GET /health. reqID boʻsh boʻlmasa, soʻrovga X-Request-Id sifatida qoʻshiladi.
+// Javob 200 va «ok <want>» boʻlsa — javobning X-Request-Id'si.
+func health(ctx context.Context, c *http.Client, base, want, reqID string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+	if err != nil {
+		return "", err
+	}
+	if reqID != "" {
+		req.Header.Set("X-Request-Id", reqID)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("/health: status %d, kutilgan 200", resp.StatusCode)
+	}
+	if got := strings.TrimSpace(string(body)); got != "ok "+want {
+		return "", fmt.Errorf("/health: %q, kutilgan %q", got, "ok "+want)
+	}
+	return resp.Header.Get("X-Request-Id"), nil
+}
+```
+
+Replacing `io.Copy` with `ReadAll` makes the body available for validation. `LimitReader` bounds reading; `TrimSpace` removes the trailing newline.
+`%q` quotes actual and expected values. `id1/id2` belong to the two responses; the `switch` distinguishes three invalid cases.
+Errors return immediately; `nil` is reached only after every condition passes.
+
+```console
+$ go test ./cmd/smoke
+ok  	github.com/abdurahmon27/bozor/cmd/smoke	(cached)
+```
+
+</details>
+
+For the running local stack, stay in the lab copy. Copy the answer into its `cmd/smoke/smoke.go`, or complete the task there.
+For example: `cp "$course_dir/solution/cmd/smoke/smoke.go" cmd/smoke/smoke.go`. The CA certificate remains in that copy's `lab/` folder.
+Both the video and the following live-stack check use the **reference solution**; the starter does not yet provide these guarantees.
+
+```console
+$ go run ./cmd/smoke -resolve 203.0.113.10 -cacert lab/caddy-root.crt -version v1.0.0
+smoke: ok v1.0.0
+```
+
+🟡 **Optional, no test:** add an external smoke check at the end of `deploy.sh`; make the script exit 1 on failure.
+
+```bash
+go run ./cmd/smoke -resolve 203.0.113.10 -cacert lab/caddy-root.crt -version "$version"
+```
+
+Use this command only after completing the 🟢 task. `-resolve` selects the connection IP, `-cacert` the local CA, and `-version` the expected version.
+`-url` defaults to `https://bozor.test`. This check traverses Caddy/TLS too; internal container readiness covers a narrower path.
+
+For full-folder tests, start Postgres in a unique Compose project and point `DATABASE_URL` at its free host port:
+
+```bash
+gofmt -l . && go vet ./...
+go test ./...
+(cd solution && go test ./...)
+go test ./cmd/api -run RealIP
+```
+
+In the rerun, gofmt/vet printed nothing; only the smoke task failed in the starter; all solution packages passed.
+`realip_test.go` also covers trusted/untrusted peers, forged headers, IPv6, zones and portless addresses.
+
+Remove only resources you created. The following image name belongs to this rerun; use your own unique name:
+
+```bash
+./lab/vps.sh down
+docker rmi gb808-docs-z9rn6dv0:lab
+rm -f lab/deploy_key lab/deploy_key.pub lab/known_hosts lab/cookie.txt lab/login.json lab/order.trace lab/caddy-root.crt
+```
+
+`lab/vps.sh down` removes that script's container, two volumes, network and known-hosts file.
+Remove built `bozor:<sha>` images only by the exact tags you recorded; do not mass-delete `docker images -q bozor` results.
+Use your separate test Compose file/project name for its `down -v` too. Leave other containers and volumes intact.
+
+## Sources
+
+- [Course README and recordings](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-08-bozor-v1): `_video/chiqishlar.txt` stores the video output; updated results on this page come from the author's reruns.
+- [Caddy reverse_proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults), [access log](https://caddyserver.com/docs/caddyfile/directives/log), [trusted_proxies](https://caddyserver.com/docs/caddyfile/options).
+- [Go net/netip](https://pkg.go.dev/net/netip), [Request.RemoteAddr](https://pkg.go.dev/net/http#Request), [WithContext](https://pkg.go.dev/net/http#Request.WithContext), [ServeMux](https://pkg.go.dev/net/http#hdr-Patterns-ServeMux), [httptest](https://pkg.go.dev/net/http/httptest).
+- [Caddy HTTP ServeHTTP](https://github.com/caddyserver/caddy/blob/master/modules/caddyhttp/server.go).
+- [MDN X-Forwarded-For](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For).
+- [pgx statement cache](https://pkg.go.dev/github.com/jackc/pgx/v5#QueryExecMode).
+- [PostgreSQL 18 log_statement](https://www.postgresql.org/docs/18/runtime-config-logging.html#GUC-LOG-STATEMENT), [ALTER SYSTEM](https://www.postgresql.org/docs/18/sql-altersystem.html), [SQL dump](https://www.postgresql.org/docs/18/backup-dump.html).
+- [curl options](https://curl.se/docs/manpage.html), [ALPN — RFC 7301](https://www.rfc-editor.org/rfc/rfc7301), [HTTP/2 — RFC 9113](https://www.rfc-editor.org/rfc/rfc9113).
+- [Test domains — RFC 6761 §6.2](https://www.rfc-editor.org/rfc/rfc6761#section-6.2), [documentation IPs — RFC 5737](https://www.rfc-editor.org/rfc/rfc5737).
+- [OWASP login rate limiting](https://owasp.org/www-community/controls/Blocking_Brute_Force_Attacks).
+- [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), [git-tag](https://git-scm.com/docs/git-tag), [git-describe](https://git-scm.com/docs/git-describe).
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-11-30; Docker 29.8.1, curl 8.22.0, jq 1.8.2.
+The video and reruns used separate local labs on the same computer. The video's numbers are explicitly quoted in the table.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-08-bozor-v1)
+
+---
+
+← Previous lesson: [GB-8.07](/lab/youtube/gb/gb-8-07/en) · Next lesson: [GB-9.01](/lab/youtube/gb/gb-9-01/en) → · [All lessons](/lab/youtube/gb)
+
+</div>
