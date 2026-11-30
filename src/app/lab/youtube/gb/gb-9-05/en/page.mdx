@@ -1,0 +1,1235 @@
+---
+title: "Webhook: HMAC signatures, replay window and duplicate events"
+date: "2026/11/30"
+description: "Verify raw bytes, enforce a replay window, deduplicate and queue work; sign outgoing webhooks, retry, rotate keys and read Stripe signatures."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-05/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-05"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-05/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-05/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-05"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-9-05) · [Русский](/lab/youtube/gb/gb-9-05/ru) · **English**  
+Lesson GB-9.05 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-05) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-05-webhook)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+bozor received “order 42 has been paid” at a public URL. How do you verify that the provider sent it?
+
+**The one idea:** authenticate the original bytes, ID and time with a shared key. Then save the ID and work in one transaction.
+
+By the end you will:
+
+- verify an HMAC signature over the raw body;
+- distinguish altered, stale and duplicate requests in a running lab;
+- return 2xx quickly and queue payment work in `jobs`;
+- read outgoing webhooks, backoff, key rotation and Stripe’s format.
+
+| Word | Plain meaning | English term |
+|---|---|---|
+| webhook signature | authenticate message bytes with a shared key | webhook signature |
+| replay window | limit the age of a captured request | replay window |
+| deduplication and queue | do not enqueue new work for an accepted ID | deduplication and queue |
+
+Two helpers: an **outgoing webhook** is bozor’s message to another service; **secret rotation** replaces a shared secret key. HMAC was taught in GB-6.05.
+
+## Before you start
+
+- [GB-9.04 · Outbox](/lab/youtube/gb/gb-9-04/en), [GB-9.03 · Idempotency key](/lab/youtube/gb/gb-9-03/en), [GB-9.02 · Retry](/lab/youtube/gb/gb-9-02/en), [GB-9.01 · Jobs](/lab/youtube/gb/gb-9-01/en): track prerequisites; relay, deduplication, full jitter and worker.
+- [GB-6.05 · HMAC](/lab/youtube/gb/gb-6-05/en), [GB-6.03 · Passwords](/lab/youtube/gb/gb-6-03/en), [GB-6.04 · Session](/lab/youtube/gb/gb-6-04/en): keys, SHA-256, constant-time comparison and base64.
+- [GB-4.01 · HTTP](/lab/youtube/gb/gb-4-01/en), [GB-4.02 · Client](/lab/youtube/gb/gb-4-02/en), [GB-4.03 · Handler](/lab/youtube/gb/gb-4-03/en), [GB-4.06 · JSON API](/lab/youtube/gb/gb-4-06/en), [GB-6.02 · Problem JSON](/lab/youtube/gb/gb-6-02/en), [GB-6.07 · Middleware](/lab/youtube/gb/gb-6-07/en): headers, status, body limits and error responses.
+- [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.06 · Migrations](/lab/youtube/gb/gb-5-06/en), [GB-5.07 · Transactions](/lab/youtube/gb/gb-5-07/en), [GB-5.10 · Orders](/lab/youtube/gb/gb-5-10/en): SQL, pool, `tx`, `RowsAffected` and order totals.
+- [GB-1.07 · Functions and error](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en), [GB-2.01 · Slices](/lab/youtube/gb/gb-2-01/en), [GB-2.03 · Structs](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en), [GB-2.07 · io.Writer](/lab/youtube/gb/gb-2-07/en), [GB-2.08 · Errors](/lab/youtube/gb/gb-2-08/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en), [GB-2.10 · Hex](/lab/youtube/gb/gb-2-10/en), [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/en), [GB-3.06 · Fields](/lab/youtube/gb/gb-3-06/en): the Go foundations used below.
+- [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/en), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/en), [GB-8.02 · slog](/lab/youtube/gb/gb-8-02/en), [GB-8.03 · Shutdown](/lab/youtube/gb/gb-8-03/en), [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04/en): context, environment, logs and processes.
+
+**Recall:** what breaks if GB-9.04 saves the event ID and `deliveries` row in separate transactions? **A)** PRIMARY KEY is enough · **B)** a crash between them can repeat the effect · **C)** it only gets slower.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The process can save the effect and die before saving the ID. A does not constrain duplicate effects; C misses atomicity.
+
+</details>
+
+Start in `go-backend-uz/lessons/gb-9-05-webhook`. You need Go, Bash, curl and Docker Compose; Playground cannot run this Postgres lab. `cd` changes folders.
+
+Below we use a separate copy: project `gb905docs-sol-1130`, database `15595`, API `18796`, delivery service `18797`. The video uses `gb905`, `5595`, `8796`, `8797`. These ports must be free. In each terminal, enter the copy and run `set -a; . ./.env; set +a`.
+
+We use only the obviously fake lab keys from `.env.example`. Replace `PAROL` with the lab password in the copy; the original repository stays unchanged.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export GB905_SOURCE="$PWD" GB905_LAB=/tmp/gb905-written
+mkdir -p "$GB905_LAB"
+cp -a "$GB905_SOURCE/." "$GB905_LAB/lesson"
+cd "$GB905_LAB/lesson"
+sed 's/127.0.0.1:5595:/127.0.0.1:15595:/' compose.yaml > compose.docs.yaml
+sed -e 's/PAROL/bozor-lab/g' -e 's/5595/15595/g' -e 's/PORT=8796/PORT=18796/' .env.example > .env
+cat >> .env <<'ENV'
+COMPOSE_PROJECT_NAME=gb905docs-sol-1130
+COMPOSE_FILE=compose.docs.yaml
+GOTOOLCHAIN=go1.27.4
+CGO_ENABLED=0
+ENV
+set -a; . ./.env; set +a
+docker compose up -d --wait db
+```
+
+`mkdir` and `cp -a` prepare the copy; `sed` changes ports and the lab password only in that copy. `cat >>` appends the project name to the environment file. `set -a` exports loaded variables. `COMPOSE_FILE` selects the separate Compose file. `-d --wait db` starts the database in the background and waits for readiness. `CGO_ENABLED=0` removes the gcc requirement; `GOTOOLCHAIN` selects Go’s version.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+$ go run ./_video/tayyorla
+```
+
+`tayyorla` applies goose migrations and `seed.sql`; it printed nothing in this run. It resets only this copy’s database.
+
+## Webhook: exactly which bytes are signed?
+
+A **webhook** is an HTTP request another system sends when an event occurs; this lesson uses POST. `cmd/tolov` is a fake provider using real HTTP. `/webhooks/payments` requires no session or cookie.
+
+HMAC authenticates a message from a holder of the shared key. The receiver also knows that key; it does not prove the sender’s identity to a third party. A leaked key permits message forgery.
+
+| Header | Value | Purpose |
+|---|---|---|
+| `webhook-id` | `tolov_1` | the same ID across all attempts for an event |
+| `webhook-timestamp` | Unix seconds | attempt time, seconds since 1970 |
+| `webhook-signature` | `v1,` + base64 | 32 HMAC bytes, 44 characters with padding |
+
+We use the symmetric format from [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md). Decode the base64 after `whsec_` into key bytes. The signed sequence is:
+
+```text
+id + "." + timestamp + "." + body
+             HMAC-SHA256
+                   ↓
+        v1,base64(32 bytes)
+```
+
+The spaces and newlines in `body` are included. HMAC does not hide the body. This is the complete, unchanged course file; start with `mac`, `Sign` and `SetHeaders`. We return to `Verify`’s time check later.
+
+```go filename="internal/webhook/webhook.go" showLineNumbers
+// Package webhook — webhook imzosi (GB-9.05): yuborishda imzolash (Sign, SetHeaders) va qabul qilishda tekshirish
+// (Verify). Format — Standard Webhooks (https://www.standardwebhooks.com/, spec 1.0.0):
+//
+//	webhook-id:        xabarning ID'si; qayta urinishlarda oʻzgarmaydi (qabul qiluvchi takrorni shu bilan taniydi)
+//	webhook-timestamp: shu urinish yuborilgan vaqt, Unix soniyalar; har qayta urinishda yangilanadi
+//	webhook-signature: "v1,<base64(HMAC-SHA256(secret, id.timestamp.body))>"; bir nechtasi boʻshliq bilan (rotatsiya)
+//
+// Imzo body'ning AYNAN kelgan baytlari ustida hisoblanadi: JSON'ni oʻqib, qayta kodlab tekshirish ishlamaydi
+// (kalitlar tartibi va boʻshliqlar oʻzgaradi). id va timestamp ham imzo ichida: ularni almashtirib, takror
+// tekshiruvini (id) yoki vaqt oynasini (timestamp) chetlab oʻtib boʻlmaydi.
+package webhook
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Sarlavhalar nomi (Standard Webhooks). http.Header.Get/Set nomni oʻzi kanonik qiladi: Webhook-Id.
+const (
+	HeaderID        = "webhook-id"
+	HeaderTimestamp = "webhook-timestamp"
+	HeaderSignature = "webhook-signature"
+)
+
+// Tolerance — vaqt oynasi: timestamp hozirgi vaqtdan shundan koʻp farq qilsa (oʻtmishga ham, kelajakka ham),
+// soʻrov rad etiladi. Ushlab olingan soʻrovni keyinroq qayta yuborish (replay) shu bilan cheklanadi.
+// Kelajak tomoni — yuboruvchining soati biroz oldinda boʻlishi mumkin.
+const Tolerance = 5 * time.Minute
+
+// Verify xatolari. Hammasi — «bu soʻrovga ishonmaymiz»: API ularni 400 bilan qaytaradi.
+var (
+	ErrMissing   = errors.New("webhook: id yoki timestamp yoʻq")
+	ErrTooOld    = errors.New("webhook: vaqt oynadan tashqarida")
+	ErrSignature = errors.New("webhook: imzo mos emas")
+)
+
+// Prefix — secret'ning matn koʻrinishidagi boshi (Standard Webhooks): whsec_ + base64(baytlar).
+const Prefix = "whsec_"
+
+// ParseSecrets bitta yoki bir nechta (boʻshliq bilan ajratilgan) secret'ni oʻqiydi: "whsec_…" → baytlar.
+// Rotatsiyada ikkita boʻladi: yangisi va eskisi. Secret 24–64 bayt (Standard Webhooks: 192–512 bit).
+func ParseSecrets(s string) ([][]byte, error) {
+	var out [][]byte
+	for _, f := range strings.Fields(s) {
+		b64, ok := strings.CutPrefix(f, Prefix)
+		if !ok {
+			return nil, fmt.Errorf("webhook secret %q bilan boshlanishi kerak", Prefix)
+		}
+		key, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, fmt.Errorf("webhook secret: base64 emas: %w", err)
+		}
+		if len(key) < 24 || len(key) > 64 {
+			return nil, fmt.Errorf("webhook secret %d bayt: 24–64 boʻlsin", len(key))
+		}
+		out = append(out, key)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("webhook secret yoʻq")
+	}
+	return out, nil
+}
+
+// mac — HMAC-SHA256(secret, "id.timestamp.body"). Natija 32 bayt.
+func mac(secret []byte, id string, ts int64, body []byte) []byte {
+	m := hmac.New(sha256.New, secret)
+	fmt.Fprintf(m, "%s.%d.", id, ts) // m — io.Writer: matn imzochiga yoziladi
+	m.Write(body)                    // body — kelgan baytlar, oʻzgartirilmagan
+	return m.Sum(nil)
+}
+
+// Sign — webhook-signature qiymati: har secret uchun "v1,<base64>", boʻshliq bilan. Rotatsiya paytida ikki secret
+// beriladi: qabul qiluvchi qaysi birini bilsa ham, bittasi mos keladi.
+func Sign(secrets [][]byte, id string, ts int64, body []byte) string {
+	sigs := make([]string, len(secrets))
+	for i, s := range secrets {
+		sigs[i] = "v1," + base64.StdEncoding.EncodeToString(mac(s, id, ts, body))
+	}
+	return strings.Join(sigs, " ")
+}
+
+// SetHeaders soʻrovga uch sarlavhani qoʻyadi. now — SHU urinishning vaqti: qayta urinishda yangi imzo kerak,
+// aks holda qabul qiluvchi eski timestamp'ni oynadan tashqari deb rad etadi.
+func SetHeaders(h http.Header, secrets [][]byte, id string, now time.Time, body []byte) {
+	ts := now.Unix()
+	h.Set(HeaderID, id)
+	h.Set(HeaderTimestamp, strconv.FormatInt(ts, 10))
+	h.Set(HeaderSignature, Sign(secrets, id, ts, body))
+}
+
+// Verify — kelgan webhook'ni tekshiradi: body — xom baytlar (io.ReadAll), hech qanday decode'siz.
+// Tartib: sarlavhalar bormi (id 1–255 bayt) → vaqt oynasi → imzo. Sarlavhadagi imzolardan bittasi secret'lardan bittasi bilan
+// mos kelsa — nil. Taqqoslash hmac.Equal bilan: vaqti nechta bayt mos kelganiga bogʻliq emas.
+// v1'dan boshqa versiyadagi yoki buzuq imzolar tashlab ketiladi (spec: nomaʼlum versiyaga ishonilmaydi).
+func Verify(secrets [][]byte, h http.Header, body []byte, now time.Time) error {
+	id := h.Get(HeaderID)
+	ts, err := strconv.ParseInt(h.Get(HeaderTimestamp), 10, 64)
+	if id == "" || len(id) > 255 || err != nil {
+		return ErrMissing
+	}
+	if now.Sub(time.Unix(ts, 0)).Abs() > Tolerance {
+		return ErrTooOld
+	}
+	for _, sig := range strings.Fields(h.Get(HeaderSignature)) {
+		b64, ok := strings.CutPrefix(sig, "v1,")
+		got, err := base64.StdEncoding.DecodeString(b64)
+		if !ok || err != nil {
+			continue
+		}
+		for _, s := range secrets {
+			if hmac.Equal(mac(s, id, ts, body), got) {
+				return nil
+			}
+		}
+	}
+	return ErrSignature
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 11 | `package webhook` | 1–10: package comments; 11: package name. `import` connects the libraries used below. |
+| 27 | `HeaderID` | Three constants name the three headers. |
+| 35 | `const Tolerance` | A fixed five-minute tolerance. |
+| 39 | `ErrMissing   =` | `errors.New` creates three distinct error values. |
+| 45 | `const Prefix` | Expected prefix of the key string. |
+| 49 | `func ParseSecrets` | `s` is a string; returns a slice of keys and an error. |
+| 50 | `var out [][]byte` | The result is a slice of byte slices. |
+| 51 | `for _, f :=` | `Fields` splits on whitespace; `_` discards the index. |
+| 52 | `strings.CutPrefix(f` | Removes the prefix; a false `ok` produces an error. |
+| 56 | `key, err :=` | Decodes standard base64 into bytes; invalid encoding is rejected. |
+| 60 | `if len(key) < 24` | Requires 24–64 bytes; `append` collects the key. An empty list also fails. |
+| 72 | `func mac` | `secret`, `id`, `ts`, `body`: key, ID, Unix seconds and raw bytes. |
+| 73 | `m := hmac.New` | Creates the keyed computation with `sha256.New`. |
+| 74 | `fmt.Fprintf(m` | `m` is an `io.Writer`; `%s.%d.` writes ID, dot, number and dot. |
+| 75 | `m.Write(body)` | Adds body bytes; the following `Sum(nil)` returns 32 bytes. |
+| 81 | `func Sign` | `make` allocates a slot per key; the loop base64-encodes each HMAC and adds `v1,`; `Join` separates them with spaces. |
+| 91 | `func SetHeaders` | `now.Unix()` obtains seconds; three `Set` calls write ID, time through `FormatInt`, and signatures. |
+| 102 | `func Verify` | `secrets` holds verification keys, `h` holds headers, `now` is the verifier clock; returns an error. |
+| 103 | `id := h.Get` | Reads ID; `ParseInt(..., 10, 64)` parses time as a decimal `int64`. |
+| 105 | `if id ==` | ID must be 1–255 bytes and time must parse; `\|\|` needs only one failure condition. |
+| 108 | `if now.Sub` | `Unix` constructs time, `Sub` computes the difference, `Abs` removes its sign; an excessive difference is rejected. |
+| 111 | `for _, sig :=` | Iterates signature entries; `CutPrefix` removes `v1,`, `DecodeString` decodes base64. |
+| 114 | `if !ok` | With a wrong version or invalid encoding, `continue` moves to the next signature. |
+| 117 | `for _, s :=` | Recomputes with each key; a match through `hmac.Equal` returns `nil`, otherwise all attempts end in `ErrSignature`. |
+
+The other `if err != nil` lines return errors; `return out, nil` means success. Braces close blocks, and comments do not change computation.
+
+`hmac.Equal` is [Go’s recommended function](https://pkg.go.dev/crypto/hmac#Equal) for constant-time comparison. For equal lengths, time does not depend on matching bytes. Different lengths can return early. Ordinary equality provides no such guarantee; this lab did not measure remote timing leakage.
+
+## Receive: raw body, then JSON
+
+Start the API in the first terminal. `go run` builds and runs the package. It reads the payment key from the environment; logs contain only the key count.
+
+```bash
+go run ./cmd/api
+```
+
+Excerpt from the rerun log; `time` and `level` are explicitly replaced by `…`. This is not complete console output:
+
+```text
+{…,"msg":"config","config":{"addr":":18796","db":"localhost:15595/bozor","tolov_secrets":1}}
+{…,"msg":"bozor API ishga tushdi","addr":":18796"}
+```
+
+In the second terminal, predict: new ID, correct key, order 42. **A)** immediately `tolandi` · **B)** accepted into the queue, `202` · **C)** no session, `401`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The handler saves work; the worker runs it later. A confuses acceptance with completion; C assumes a session on this server-to-server endpoint.
+
+</details>
+
+```console
+$ go run ./cmd/tolov -url http://127.0.0.1:18796/webhooks/payments -buyurtma 42 -summa 6000000 -id tolov_1 -saqla ushlangan.http
+POST /webhooks/payments · webhook-id tolov_1 → 202 Accepted
+```
+
+`-url` selects the local API, `-buyurtma` the order, `-summa` the amount in tiyin, and `-id` the message ID. `-saqla` saves headers and body to `ushlangan.http`. 6,000,000 tiyin equals 60,000 soʻm. `type=payment.succeeded` means payment succeeded; `data.order_id` and `data.amount` hold the order and amount.
+
+The video’s example has timestamp `1796040652` and signature `v1,TNd67/Z5…=`. This is an abbreviated **quotation**, not our rerun signature. Our timestamp is `1796041766`; the signature depends on time. The captured file also contains `Host`, `User-Agent`, `Content-Length: 81`, and `Content-Type: application/json`.
+
+```go filename="cmd/api/webhooks.go" showLineNumbers
+package main
+
+// Kiruvchi webhook (GB-9.05): toʻlov provayderi (laboratoriyada soxtasi — cmd/tolov) buyurtma toʻlanganini
+// POST /webhooks/payments bilan aytadi. Endpoint internetda ochiq: xuddi shu JSON'ni har kim yubora oladi.
+// Soʻrovni provayder yuborganini faqat imzo isbotlaydi (internal/webhook, Standard Webhooks formati).
+//
+// Tartib:
+//  1. body'ni XOM baytlar sifatida bir marta oʻqish (limit bilan) — imzo aynan shu baytlar ustida;
+//  2. imzo va vaqt oynasi (webhook.Verify) — mos boʻlmasa 400, hech narsa yozilmaydi;
+//  3. shundan keyingina JSON;
+//  4. takror (webhook-id) va ish — bitta transaction'da (store.AcceptWebhook): ish jobs'ga, javob darhol.
+//     Yangi — 202 Accepted (qabul qilindi, bajarilishi keyin), takror — 200 OK (allaqachon bor).
+//
+// Provayder javobni kutadi va muddat ichida 2xx olmasa, qayta yuboradi: uzoq ish (buyurtmani belgilash, chek,
+// email) handler'da emas, worker'da (cmd/worker, «tolov» job'i).
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/jobs"
+	"github.com/abdurahmon27/bozor/internal/webhook"
+)
+
+// maxWebhookBody — webhook body'sining eng katta hajmi. Imzo tekshirilguncha soʻrov begona: xotirani cheklaymiz.
+const maxWebhookBody = 64 << 10
+
+// paymentEvent — provayder xabari. Faqat imzo tekshirilgandan keyin oʻqiladi.
+type paymentEvent struct {
+	Type string `json:"type"` // "payment.succeeded"
+	Data struct {
+		OrderID int64 `json:"order_id"`
+		Amount  int64 `json:"amount"` // tiyin
+	} `json:"data"`
+}
+
+func (a *api) paymentWebhook(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
+	if err != nil {
+		writeError(w, r, fmt.Errorf("%w: %w", errBadJSON, err))
+		return
+	}
+	if err := webhook.Verify(a.tolov, r.Header, body, time.Now()); err != nil {
+		writeError(w, r, err) // 400: imzo yoki vaqt
+		return
+	}
+	var ev paymentEvent
+	if err := json.Unmarshal(body, &ev); err != nil {
+		writeError(w, r, fmt.Errorf("%w: %w", errBadJSON, err))
+		return
+	}
+	if ev.Type != "payment.succeeded" {
+		w.WriteHeader(http.StatusOK) // boshqa event turi bizga kerak emas: 2xx, provayder qayta yubormasin
+		return
+	}
+	id := r.Header.Get(webhook.HeaderID)
+	dup, err := a.st.AcceptWebhook(r.Context(), id, "tolov",
+		jobs.Payment{OrderID: ev.Data.OrderID, Amount: ev.Data.Amount, WebhookID: id})
+	if err != nil {
+		writeError(w, r, err) // 500: provayder keyinroq qayta yuboradi
+		return
+	}
+	if dup {
+		w.WriteHeader(http.StatusOK) // takror: ish allaqachon navbatda yoki bajarilgan
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 29 | `const maxWebhookBody` | `64 << 10` = 64 × 1024 = 65,536 bytes; a left bit shift. |
+| 32 | `type paymentEvent` | 32–38: `Type`, `Data`, `OrderID`, `Amount`; JSON tags map fields. |
+| 40 | `func (a *api)` | `a` is the API receiver; `w` is the response writer, `r` the request. |
+| 41 | `body, err :=` | 41–45: reads once with a limit; `%w` preserves the original error. An oversized body returns 413. |
+| 46 | `if err := webhook.Verify` | 46–49: `a.tolov` keys and the real clock; error → 400 and return. |
+| 50 | `var ev paymentEvent` | 50–54: only after verification does JSON decode into the address `&ev`. |
+| 55 | `if ev.Type !=` | 55–58: returns 200 for an unneeded type so the provider stops retrying it. |
+| 59 | `id := r.Header` | 59–65: calls `AcceptWebhook` with ID and `jobs.Payment`; storage failure → 500. |
+| 66 | `if dup` | 66–71: duplicate → 200; new committed work → 202. |
+
+1–26: package, comments and imports use familiar forms. Each later `return` ends this request’s handling. Verify first, then `json.Unmarshal`: the order matters.
+
+## Even one space is signed
+
+`sed` moves the space before 42 to before the comma. `>` writes a copy; `grep` prints the changed line. The `sed` command itself printed nothing.
+
+```console
+$ sed 's/"order_id": 42,/"order_id":42 ,/' ushlangan.http > soxta.http
+$ grep order_id soxta.http
+  "data": {"order_id":42 , "amount": 6000000}
+```
+
+The JSON meaning and length are unchanged. The headers are untouched. **A)** `202`, same meaning · **B)** `400`, signature mismatch · **C)** `200`, duplicate.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The bytes changed. A substitutes semantic equality for signature equality; C forgets that deduplication follows signature verification.
+
+</details>
+
+```console
+$ go run ./cmd/tolov -url http://127.0.0.1:18796/webhooks/payments -qayta soxta.http
+qayta: soxta.http (0s oldin ushlangan) → 400 Bad Request · webhook imzosi mos emas
+```
+
+`-qayta` sends the saved headers and body without refreshing the signature. Our rounded age was `0s`; the video shows `1s`. Both are inside the window.
+
+## The JSON re-encoding mistake
+
+This is the deliberately wrong path: `Unmarshal` → map → `Marshal` → verification. The actual API handler does not do this. The separate diagnostic below shows both paths.
+
+```go filename="cmd/qaytakod/main.go" showLineNumbers
+// qaytakod — webhook'dagi eng koʻp uchraydigan xato (GB-9.05): body'ni JSON sifatida oʻqib, keyin qayta kodlab
+// imzoni tekshirish. Ushlangan soʻrov (cmd/tolov -saqla) ikki yoʻl bilan tekshiriladi:
+//
+//  1. xom baytlar — toʻgʻri yoʻl (cmd/api/webhooks.go shunday qiladi);
+//
+//  2. json.Unmarshal → map → json.Marshal — baytlar boshqa: kalitlar alifbo tartibida, boʻshliq va yangi
+//     qatorlarsiz. Maʼno oʻsha, baytlar boshqa — imzo mos kelmaydi.
+//
+//     go run ./cmd/qaytakod ushlangan.http      (TOLOV_WEBHOOK_SECRET muhitdan; ushlanganiga 5 daqiqa boʻlmasin)
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/webhook"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "xato:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) != 1 {
+		return errors.New("foydalanish: qaytakod ushlangan.http")
+	}
+	secrets, err := webhook.ParseSecrets(os.Getenv("TOLOV_WEBHOOK_SECRET"))
+	if err != nil {
+		return fmt.Errorf("TOLOV_WEBHOOK_SECRET: %w", err)
+	}
+	f, err := os.Open(args[0])
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	req, err := http.ReadRequest(bufio.NewReader(f))
+	if err != nil {
+		return err
+	}
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	fmt.Printf("xom body, %d bayt: %s\n", len(body), result(webhook.Verify(secrets, req.Header, body, now)))
+
+	// XATO yoʻl: avval JSON, keyin «oʻsha» body'ni qayta yasash.
+	var ev map[string]any
+	if err := json.Unmarshal(body, &ev); err != nil {
+		return err
+	}
+	again, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("json → map → json, %d bayt: %s\n", len(again), result(webhook.Verify(secrets, req.Header, again, now)))
+	fmt.Printf("%s\n", again)
+	return nil
+}
+
+func result(err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return "imzo mos"
+}
+```
+
+`main` passes arguments to `run`, writes errors to stderr and exits with code 1. `run` requires one file. `ParseSecrets` reads keys from the environment. `Open`/`defer Close` manage the file. `bufio.NewReader` and `http.ReadRequest` read captured HTTP; `ReadAll` obtains the body.
+
+The first `Printf` shows `Verify` for raw bytes. `Unmarshal` and `Marshal` create new bytes named `again`. The second `Printf` verifies them; the third prints them. `result` converts an error to text and `nil` to `imzo mos`. `%d` is length, `%s` is text, and `
+` starts a new line.
+
+```console
+$ go run ./cmd/qaytakod ushlangan.http
+xom body, 81 bayt: imzo mos
+json → map → json, 68 bayt: webhook: imzo mos emas
+{"data":{"amount":6000000,"order_id":42},"type":"payment.succeeded"}
+```
+
+Both runs show 81 → 68 bytes. `encoding/json.Marshal` sorts map keys; this path removes spaces and newlines. Fix it by retaining the original `body` from one read and verifying that. A library reading the body is not itself the problem; losing or replacing raw bytes is.
+
+## Duplicates: ID and work in one COMMIT
+
+Replay the unchanged request immediately. **A)** another `202` · **B)** `200`, no new job · **C)** expired signature, `400`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Signature and time are valid, and the ID is already saved. A assumes another enqueue; C shrinks the five-minute window too far.
+
+</details>
+
+```console
+$ go run ./cmd/tolov -url http://127.0.0.1:18796/webhooks/payments -qayta ushlangan.http
+qayta: ushlangan.http (0s oldin ushlangan) → 200 OK
+```
+
+The video’s age is `1s`, ours `0s`; the status matches. Migration `00011_webhooks.sql` creates `processed_webhooks(id text PRIMARY KEY, received_at)`. An index on `received_at` supports cleanup.
+
+```go filename="internal/store/webhooks.go" showLineNumbers
+package store
+
+// Kiruvchi webhook'lar (GB-9.05). API imzoni tekshiradi (internal/webhook), keyin AcceptWebhook: takror boʻlmasa,
+// ishni jobs navbatiga yozadi va darhol javob qaytaradi. Ishning oʻzini (MarkPaid) worker qiladi.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/jobs"
+	"github.com/jackc/pgx/v5"
+)
+
+// AcceptWebhook webhook-id'ni processed_webhooks'ga va ishni jobs'ga BITTA transaction'da yozadi.
+// ID oldin kelgan boʻlsa (provayder qayta yubordi yoki kimdir takrorladi) — hech narsa yozilmaydi, dup = true.
+// Ikkalasi bitta COMMIT'da: «ID yozildi-yu, ish yozilmadi» (yoki aksincha) holat boʻlmaydi (GB-9.04, quiz).
+func (s *Store) AcceptWebhook(ctx context.Context, id, kind string, payload any) (dup bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx,
+		"INSERT INTO processed_webhooks (id) VALUES ($1) ON CONFLICT DO NOTHING", id)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return true, nil // bu xabar allaqachon qabul qilingan
+	}
+	if err := jobs.Enqueue(ctx, tx, kind, payload); err != nil {
+		return false, err
+	}
+	return false, tx.Commit(ctx)
+}
+
+// ErrNotPayable — buyurtma toʻlov qabul qiladigan holatda emas (masalan, bekor qilingan).
+var ErrNotPayable = errors.New("buyurtma bu holatda toʻlov qabul qilmaydi")
+
+// ErrAmountMismatch — provayder aytgan summa buyurtmaning jamisiga teng emas: buyurtma toʻlangan deb belgilanmaydi.
+var ErrAmountMismatch = errors.New("toʻlov summasi buyurtma jamisiga teng emas")
+
+// MarkPaid buyurtmani «tolandi» qiladi — faqat u «yangi» boʻlsa va summa order_items boʻyicha jamiga teng boʻlsa.
+// Allaqachon «tolandi» boʻlsa — xato emas (job qayta bajarilsa ham natija oʻsha: idempotent).
+// Yoʻq buyurtma — ErrOrderNotFound; summa mos emas — ErrAmountMismatch; boshqa holat — ErrNotPayable (uchalasi doimiy:
+// qayta urinish yordam bermaydi). Baza xatosi oʻzgarmay qaytadi (vaqtinchalik boʻlishi mumkin).
+func (s *Store) MarkPaid(ctx context.Context, orderID, amount int64) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE orders o SET status = 'tolandi'
+		WHERE o.id = $1 AND o.status = 'yangi'
+		  AND $2 = (SELECT sum(i.quantity * i.unit_price) FROM order_items i WHERE i.order_id = o.id)`,
+		orderID, amount)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 1 {
+		return nil
+	}
+	var status string
+	var total int64
+	err = s.pool.QueryRow(ctx, `
+		SELECT o.status, coalesce(sum(i.quantity * i.unit_price), 0)::bigint
+		FROM orders o LEFT JOIN order_items i ON i.order_id = o.id
+		WHERE o.id = $1 GROUP BY o.status`, orderID).Scan(&status, &total)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("buyurtma %d: %w", orderID, ErrOrderNotFound)
+	}
+	if err != nil {
+		return err // baza xatosi: vaqtinchalik boʻlishi mumkin (worker uni qayta urinadi)
+	}
+	if status == "tolandi" {
+		return nil
+	}
+	if total != amount {
+		return fmt.Errorf("buyurtma %d: jami %d, toʻlov %d: %w", orderID, total, amount, ErrAmountMismatch)
+	}
+	return fmt.Errorf("buyurtma %d holati %q: %w", orderID, status, ErrNotPayable)
+}
+
+// CleanupWebhooks keep'dan eski webhook ID'larini oʻchiradi. keep provayder bitta xabarni qayta yuborishi mumkin
+// boʻlgan eng uzun muddatdan uzun boʻlsin (masalan, provayder 3 kun urinsa — 7 kun): aks holda kech kelgan qayta
+// urinish yangi xabar deb qabul qilinadi. Eski soʻrovni qayta yuborish (replay) esa vaqt oynasida toʻxtaydi.
+func (s *Store) CleanupWebhooks(ctx context.Context, keep time.Duration) (int64, error) {
+	tag, err := s.pool.Exec(ctx,
+		"DELETE FROM processed_webhooks WHERE received_at < now() - $1::interval", keep)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+```
+
+`AcceptWebhook`: 19–24 opens a transaction, returns failures and defers rollback. 25–29 inserts the ID with `ON CONFLICT DO NOTHING`. `$1` binds the `id` parameter. 30–32 returns `true, nil` when `RowsAffected()==0`: duplicate. 33–36 calls `jobs.Enqueue` in that same `tx`, then commits. `false` means a new message.
+
+39–48 name errors. `MarkPaid` at 49–58 updates a new order only when its total matches. 59–61 treats one updated row as success. The remaining query reads status and total: missing order, database failure, already paid, wrong amount and another status have separate results. `coalesce` replaces an empty sum with 0; `::bigint` fits `int64`. `CleanupWebhooks` deletes IDs older than the cutoff and returns their count.
+
+| State | ID | Job | Response |
+|---|---|---|---|
+| new, committed | saved | saved | 202 |
+| duplicate | already saved | no new job | 200 |
+| failure before commit | rollback | rollback | 500 |
+
+`202 Accepted` does not mean work is complete. Without a timely 2xx, a provider may retry. [Stripe](https://docs.stripe.com/webhooks) retries automatically for up to three days in live mode; sandbox uses three attempts over a few hours. The handler therefore commits queued work quickly instead of doing heavy work.
+
+## Worker: acceptance and execution are separate
+
+Keep the API running. Start `go run ./cmd/worker` in another terminal; stop with Ctrl+C after `toʻlov qabul qilindi`. This rerun excerpt omits `time`, `level`, `worker` and startup/shutdown lines.
+
+```bash
+go run ./cmd/worker
+```
+
+```text
+{…,"msg":"job olindi",…,"job":1,"kind":"tolov","attempts":1}
+{…,"msg":"toʻlov qabul qilindi",…,"job":1,"order_id":42,"webhook_id":"tolov_1"}
+```
+
+`job olindi` means “job claimed”; `attempts:1` is the first claim. `webhook_id` connects work to its source. Read the result using `docker compose exec` and the database container’s `psql`; `-c` supplies one SQL statement.
+
+```console
+$ docker compose exec db psql -c 'SELECT id, status FROM orders ORDER BY id'
+ id | status  
+----+---------
+ 41 | yangi
+ 42 | tolandi
+(2 rows)
+```
+
+`yangi` means new; `tolandi` means paid. The result matches the video. `MarkPaid` returns `nil` for an already paid order. Wrong amount, missing order or another status are permanent errors; database failures retry through `TransientError`. Otherwise the saved ID could outlive lost payment work.
+
+## Replay window: valid signature, stale time
+
+**Replay** means resending a captured request unchanged. `Verify` checks headers and time before HMAC; the handler deduplicates afterward. `.Abs()` covers past and future. Exactly five minutes is accepted; a larger difference is rejected.
+
+For that request after six minutes: **A)** ID in database, `200` · **B)** time window, `400` · **C)** new job, `202`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The request never reaches deduplication. A reverses the checks; C ignores both the old ID and stale time.
+
+</details>
+
+**Quoted** output from the video’s `oyna-run` scene; this written rerun did not repeat the six-minute wait:
+
+```text
+qayta: ushlangan.http (6m3s oldin ushlangan) → 400 Bad Request · webhook-timestamp vaqt oynasidan tashqarida
+```
+
+Instead, we passed the same captured request to `Verify` with two supplied clock values. Key, headers and body stay the same. This extra program is not in the course: save it as `_docs/window/main.go` in the copied module.
+
+```go
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/webhook"
+)
+
+func main() {
+	if err := run(); err != nil {
+		panic(err)
+	}
+}
+
+func run() error {
+	keys, err := webhook.ParseSecrets(os.Getenv("TOLOV_WEBHOOK_SECRET"))
+	if err != nil {
+		return err
+	}
+	f, err := os.Open("ushlangan.http")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	req, err := http.ReadRequest(bufio.NewReader(f))
+	if err != nil {
+		return err
+	}
+	defer req.Body.Close()
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return err
+	}
+	ts, err := strconv.ParseInt(req.Header.Get(webhook.HeaderTimestamp), 10, 64)
+	if err != nil {
+		return err
+	}
+	for _, age := range []time.Duration{time.Second, 6 * time.Minute} {
+		err := webhook.Verify(keys, req.Header, body, time.Unix(ts, 0).Add(age))
+		fmt.Printf("%s: %v\n", age, err)
+	}
+	return nil
+}
+```
+
+`run` returns loading failures; `main` panics on diagnostic failure. `keys` comes from the environment; `Open` and `defer` manage the file. `ReadRequest` and `ReadAll` obtain saved bytes. `ParseInt` reads the signed timestamp. The loop supplies `time.Unix(ts,0).Add(age)` as the verifier clock; `%v` prints an error or `nil`. This does not change the HTTP server’s clock.
+
+```console
+$ go run ./_docs/window
+1s: <nil>
+6m0s: webhook: vaqt oynadan tashqarida
+```
+
+```console
+$ docker compose exec db psql -c 'SELECT id FROM processed_webhooks'
+   id    
+---------
+ tolov_1
+(1 row)
+```
+
+The ID remains in the database. The worker periodically removes IDs older than seven days; it does not delete them exactly on day seven. Retain IDs long enough for provider retries with fresh timestamps. Stripe allows manual resends for 15 days in Dashboard and 30 days through CLI; seven days is insufficient for that policy.
+
+Why is signing only the body insufficient? **A)** ID and time need no signature · **B)** they must also resist replacement · **C)** only to make every signature different.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Signing only the body would let an old body pass with a fresh ID and time. A permits that substitution; C misses the protection. Identical attempts within one second can have identical signatures.
+
+</details>
+
+## Outgoing webhooks: sign each attempt
+
+Now bozor sends: outbox → relay → `POST /events` → delivery. Each endpoint has its own key. Leaking one key does not let someone forge messages for an independently keyed endpoint. `TOLOV_WEBHOOK_SECRET` and `YETKAZISH_WEBHOOK_SECRET` separate the two directions.
+
+The complete `Publisher` code follows. The change refuses unsigned delivery and sets three headers before HTTP.
+
+```go filename="internal/events/events.go" showLineNumbers
+// Package events — bozor boshqa servislarga yuboradigan xabarlar (event) va ularni HTTP bilan yuboruvchi (GB-9.04).
+//
+// Event — «nima boʻldi» degan fakt: buyurtma yaratildi, manzili oʻzgardi. Uni qabul qiluvchi (bu kursda yetkazish
+// servisi, cmd/yetkazish) bozorning bazasini koʻrmaydi: faqat shu xabarni oladi.
+//
+// Yetkazish kafolati at-least-once (relay, internal/outbox): bitta event ikki marta kelishi mumkin. Shuning uchun har
+// event'ning ID'si bor (outbox.id) — qabul qiluvchi takrorni shu ID bilan taniydi (processed_events, cmd/yetkazish).
+//
+// GB-9.05: event — chiquvchi webhook. Publisher har soʻrovni shu endpoint'ning secret'i bilan imzolaydi
+// (internal/webhook, Standard Webhooks): qabul qiluvchi xabar bozor'dan kelganini va oʻzgarmaganini tekshiradi.
+package events
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/retry"
+	"github.com/abdurahmon27/bozor/internal/webhook"
+)
+
+// Event turlari.
+const (
+	OrderCreated     = "order.created"      // buyurtma yaratildi (store.PlaceOrder)
+	OrderNoteChanged = "order.note_changed" // yetkazish manzili oʻzgardi (store.UpdateNote)
+)
+
+// Event — bitta xabar. ID — outbox jadvalidagi id: bozor ichida takrorlanmaydi, qabul qiluvchi uni takrorni
+// tanish uchun ishlatadi. 0 — ID yoʻq (faqat cmd/dualwrite'dagi outbox'siz sodda yoʻl).
+type Event struct {
+	ID      int64           `json:"id"`
+	Type    string          `json:"type"`
+	OrderID int64           `json:"order_id"`
+	Payload json.RawMessage `json:"payload"` // turga qarab: Created yoki NoteChanged
+}
+
+// Created — order.created payload'i.
+type Created struct {
+	UserID int64  `json:"user_id"`
+	Total  int64  `json:"total"` // tiyin
+	Note   string `json:"note"`  // yetkazish manzili
+}
+
+// NoteChanged — order.note_changed payload'i.
+type NoteChanged struct {
+	Note string `json:"note"`
+}
+
+// ErrNoSecret — Publisher'da secret yoʻq: event imzosiz yuborilmaydi (GB-9.05).
+var ErrNoSecret = errors.New("events: webhook secret yoʻq")
+
+// Publisher — event'ni yetkazish servisiga POST bilan yuboradi. HTTP'da Timeout boʻlsin (GB-4.02, GB-9.02):
+// javob bermayotgan qabul qiluvchi relay'ni cheksiz ushlab turmasin.
+//
+// GB-9.05: har endpoint'ning oʻz secret'i (Secrets): bitta qabul qiluvchidan secret sizsa, boshqalariga bozor nomidan
+// xabar soxtalashtirib boʻlmaydi. Rotatsiya paytida ikkitasi — yangisi va eskisi: soʻrovda ikkala imzo boradi.
+type Publisher struct {
+	URL     string // masalan, http://127.0.0.1:8797/events
+	HTTP    *http.Client
+	Secrets [][]byte         // webhook.ParseSecrets; boʻsh — Publish ErrNoSecret qaytaradi
+	Now     func() time.Time // nil — time.Now; testlar uchun
+}
+
+// Publish bitta event'ni yuboradi. 2xx — qabul qilindi; boshqa javob — *retry.StatusError (GB-9.02), tarmoq xatosi
+// oʻzgarmay qaytadi. Xato qaytgani «yetib bormadi» degani emas: timeout'da qabul qiluvchi uni yozib ulgurgan
+// boʻlishi mumkin (GB-9.02). Shuning uchun qayta yuborish — takror.
+func (p *Publisher) Publish(ctx context.Context, e Event) error {
+	if len(p.Secrets) == 0 {
+		return ErrNoSecret // imzosiz event yuborilmaydi: qabul qiluvchi uni rad etadi (fail closed)
+	}
+	body, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.URL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	now := time.Now
+	if p.Now != nil {
+		now = p.Now
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// Imzo HAR urinishda yangidan: webhook-timestamp — shu urinishning vaqti (Standard Webhooks). webhook-id —
+	// event ID: qayta urinishda oʻzgarmaydi, qabul qiluvchi takrorni shu bilan taniydi.
+	webhook.SetHeaders(req.Header, p.Secrets,
+		"evt_"+strconv.FormatInt(e.ID, 10), // webhook-id
+		now(), body)                        // shu urinish vaqti
+	resp, err := p.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16)) // tanani oxirigacha oʻqish: ulanish qayta ishlatiladi
+	if resp.StatusCode/100 != 2 {
+		return &retry.StatusError{Code: resp.StatusCode, RetryAfter: retry.ParseRetryAfter(resp.Header.Get("Retry-After"), now())}
+	}
+	return nil
+}
+```
+
+`Event`, `Created`, `NoteChanged`, `URL` and `HTTP` come from GB-9.04. `Secrets` holds keys; `Now` supplies a test clock, falling back to `time.Now` when nil. `Publish` returns `ErrNoSecret` without keys. One `json.Marshal` creates `body`. `bytes.NewReader` passes those exact bytes to HTTP.
+
+`SetHeaders` makes the ID `"evt_"+strconv.FormatInt(e.ID,10)`: event 3 → `evt_3`. `now()` supplies this attempt’s time. Precision is Unix seconds; identical IDs and bodies within one second can produce identical signatures. The requirement is to avoid stale signatures on late retries.
+
+After `HTTP.Do`, the body is closed. `io.Copy` discards a bounded response; `1<<16` is 65,536. `StatusCode/100 != 2` returns `StatusError`, and `Retry-After` feeds the wait. The remaining package, import, error and return forms follow earlier lessons.
+
+Start delivery in a separate terminal. `-addr` selects the local port. Deduplication is enabled by default. The next curl is unsigned: **A)** event accepted · **B)** missing headers, rejected · **C)** only duplicates rejected.
+
+```bash
+go run ./cmd/yetkazish -addr 127.0.0.1:18797
+```
+
+<details>
+<summary>Answer</summary>
+
+**B.** `Verify` runs before JSON and writes. A and C assume a public URL skips authentication. Delivery allows 1 MiB; the payment endpoint allows 64 KiB.
+
+</details>
+
+```console
+$ curl -s --json '{"id":99,"type":"order.created","order_id":41,"payload":{"note":"soxta manzil"}}' localhost:18797/events
+webhook: id yoki timestamp yoʻq
+$ go run ./cmd/dualwrite -yol outbox
+buyurtma 43: COMMIT (event outbox'da)
+```
+
+`curl -s` hides progress; `--json` sends JSON. The error means “missing ID or timestamp”; HTTP status is 400. `dualwrite -yol outbox` commits a new order and event together. Start the relay and stop with Ctrl+C after `event yuborildi`:
+
+```bash
+go run ./cmd/relay -url http://127.0.0.1:18797/events
+```
+
+Rerun excerpt; time and latency are omitted:
+
+```text
+{…,"msg":"relay ishga tushdi","url":"http://127.0.0.1:18797/events","listen":true,"secrets":1}
+{…,"msg":"event yuborildi","event":1,"type":"order.created","order_id":43,…}
+```
+
+## Delivery is down: backoff and full jitter
+
+Stop delivery with Ctrl+C. Run `go run ./cmd/dualwrite -yol outbox` again: order 44, event 2. What does the relay do? **A)** discard it · **B)** retry continuously · **C)** wait randomly within a growing window.
+
+<details>
+<summary>Answer</summary>
+
+**C.** Full jitter from GB-9.02. Windows are 0.5, 1, 2, 4… seconds, capped at one minute. Individual waits need not increase. A defeats the outbox; B overloads a failed service.
+
+</details>
+
+```bash
+go run ./cmd/relay -url http://127.0.0.1:18797/events
+```
+
+After several failures, restart `go run ./cmd/yetkazish -addr 127.0.0.1:18797` in another terminal. Stop both after event 2 is delivered. The numbers below come from logs: the video column is quoted; ours is remeasured.
+
+| Attempt | Window | Video (quoted) | Our rerun |
+|---|---|---|---|
+| 1 | 0.5s | 187ms | 340ms |
+| 2 | 1s | 823ms | 702ms |
+| 3 | 2s | 1.857s | 933ms |
+| 4 | 4s | 1.108s | 455ms |
+| 5 | 8s | 2.959s | 517ms |
+| 6 | 16s | 12.53s | 1.485s |
+| 7 | 32s | already delivered | 19.685s |
+
+`connection refused` means nothing is listening on that port. `urinish` counts consecutive failures; `kutish` is the next wait. A longer `Retry-After` wins and can exceed the backoff window cap. Success resets the counter.
+
+This relay retries every delivery error, including 4xx. A permanently rejected event can hold up later events in that relay. This lesson does not implement a separate failed-event queue or the requirement to disable an endpoint after `410 Gone`.
+
+## Secret rotation: old and new signatures
+
+You cannot update both processes simultaneously. Planned rotation: create a new key → relay signs with both → receiver switches to the new key → remove the old key. While the old key is accepted, its holders can still sign. Do not treat that overlap as safe after a leak.
+
+The lab reads the new key from `.env.example`’s `YETKAZISH_SECRET_YANGI`. For the test, start delivery with only the new key first. It must accept a message carrying both signatures.
+
+```bash
+YETKAZISH_WEBHOOK_SECRET=$YETKAZISH_SECRET_YANGI go run ./cmd/yetkazish -addr 127.0.0.1:18797
+```
+
+```console
+$ go run ./cmd/dualwrite -yol outbox
+buyurtma 45: COMMIT (event outbox'da)
+```
+
+```bash
+YETKAZISH_WEBHOOK_SECRET="$YETKAZISH_SECRET_YANGI $YETKAZISH_WEBHOOK_SECRET" go run ./cmd/relay -url http://127.0.0.1:18797/events
+```
+
+The variable before the command applies only to that process. Quotes preserve the space between keys. The header carries `v1,… v1,…`; `Verify` tries each signature against each key. Rerun excerpt:
+
+```text
+{…,"msg":"relay ishga tushdi","url":"http://127.0.0.1:18797/events","listen":true,"secrets":2}
+{…,"msg":"event yuborildi","event":3,"type":"order.created","order_id":45,…}
+qabul: event 3 · order.created · buyurtma 45
+```
+
+Stop the relay. The parent terminal still holds the old key. Create another order and start the ordinary relay:
+
+```console
+$ go run ./cmd/dualwrite -yol outbox
+buyurtma 46: COMMIT (event outbox'da)
+```
+
+```bash
+go run ./cmd/relay -url http://127.0.0.1:18797/events
+```
+
+The rerun receiver printed `rad: webhook: imzo mos emas`; the relay waited after `HTTP 400 Bad Request`. In both runs the new receiver accepted event 3 and rejected event 4 signed only with the old key. Stop both processes after the experiment.
+
+## Common mistakes
+
+**JSON before signature.** The complete `cmd/qaytakod` in the re-encoding section already showed the broken path and real error. `webhook: imzo mos emas` means the supplied MAC differs from the recomputed MAC. There is no file/line location: this is runtime verification, not the compiler. Fix it with the original raw `body` instead of new JSON.
+
+**Comparing MACs with `==`.** Two `[]byte` values cannot be compared that way. Save this extra file, absent from the course, as `_docs/compare/main.go` in the copy:
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	var a, b []byte
+	fmt.Println(a == b)
+}
+```
+
+```console
+$ go run ./_docs/compare
+# github.com/abdurahmon27/bozor/_docs/compare
+_docs/compare/main.go:7:14: invalid operation: a == b (slice can only be compared to nil)
+```
+
+`7:14` identifies line seven, column fourteen. `slice can only be compared to nil` explains the invalid slice comparison. Fix it with `hmac.Equal(a,b)` and import `crypto/hmac`. `bytes.Equal` can compare contents, but MAC comparison needs a constant-time guarantee.
+
+**A time window instead of deduplication.** The provider retries the same ID with a fresh timestamp; both checks are needed. **202 means completion.** Monitor worker failures too; once the provider receives 2xx, the queue owns recovery of internal work.
+
+## Check yourself
+
+1. Why not verify re-encoded JSON?
+
+<details>
+<summary>Answer</summary>
+
+The signature authenticates raw bytes. Our meaning stayed the same while 81 bytes became 68; the MAC failed.
+
+</details>
+
+2. What happens to the same request after one second and six minutes?
+
+<details>
+<summary>Answer</summary>
+
+After one second: duplicate ID, 200, no new work. After six minutes: the time window rejects first, returning 400.
+
+</details>
+
+3. GB-9.02: what does full jitter solve?
+
+<details>
+<summary>Answer</summary>
+
+It spreads retries from clients that failed together. Each wait is random within its window; a later wait can be shorter.
+
+</details>
+
+4. What does `Verify` return at `now = timestamp + 5*time.Minute`? **A)** `ErrTooOld` · **B)** `nil` with a correct signature · **C)** always `ErrSignature`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The condition uses `>`; the boundary is included. A reads it as `>=`; C confuses time and signature errors.
+
+</details>
+
+## Homework
+
+🟢 Follow [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-9-05-webhook/TASK.md) in the [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-05-webhook): implement `VerifyStripe` in `internal/webhook/stripe.go`. Do not change `Verify`, `mac`, `Sign` or tests. There are no separate 🟡/🟠/🔴 tasks.
+
+| Part | Requirement |
+|---|---|
+| `Stripe-Signature` | one comma-separated header: `t=…,v1=…,v1=…` |
+| `t` | Unix seconds; missing or invalid → `ErrMissing` |
+| `v1` | HMAC-SHA256, hex, 64 characters; multiple entries allowed |
+| raw bytes | `t + "." + body`; this format does not include the ID |
+| key | the entire `[]byte(secret)` string, including `whsec_`; do not base64-decode it |
+| time | `Abs() > Tolerance` → `ErrTooOld`, past and future |
+| other entries | ignore `v0`, `secret`, `destination`, `payload` and entries without `=`; they are not trusted inputs |
+| result | one valid `v1` → `nil`; otherwise `ErrSignature` |
+
+Hints: `strings.Split(header,",")` separates entries. `strings.Cut(part,"=")` splits at the first equals sign, returning key, value and `ok`. `hex.DecodeString` converts a signature to bytes; skip malformed signatures and try the next. Only `v1` verification authenticates the message; `t` is also part of the signed text.
+
+This task deliberately uses a two-sided time policy. [stripe-go v84.4.1](https://github.com/stripe/stripe-go/blob/v84.4.1/webhook/client.go) checks only the past through `time.Since(timestamp) > tolerance`. Its default tolerance is 300 seconds. Stripe’s manual procedure verifies the signature first; this code checks time first. Acceptance requires both conditions, but the returned error can differ.
+
+`go test ./internal/webhook` is expected to fail on the starter. This output is from the rerun; `-count=1` disables the cache:
+
+```console
+$ go test ./internal/webhook -count=1
+--- FAIL: TestVerifyStripe (0.00s)
+    stripe_test.go:55: toʻgʻri imzo: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan nil (qabul) — TASK.md
+    stripe_test.go:55: v0 va boshqa kalitlar ham bor: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan nil (qabul) — TASK.md
+    stripe_test.go:55: rotatsiya: avval eski secret'ning v1'i: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan nil (qabul) — TASK.md
+    stripe_test.go:58: body'da bitta bayt boshqa: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan webhook: imzo mos emas — TASK.md
+    stripe_test.go:58: faqat v0: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan webhook: imzo mos emas — TASK.md
+    stripe_test.go:58: faqat eski secret: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan webhook: imzo mos emas — TASK.md
+    stripe_test.go:58: t oʻzgartirilgan: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan webhook: imzo mos emas — TASK.md
+    stripe_test.go:58: 6 daqiqa oldingi: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan webhook: vaqt oynadan tashqarida — TASK.md
+    stripe_test.go:58: 6 daqiqa keyingi: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan webhook: vaqt oynadan tashqarida — TASK.md
+    stripe_test.go:58: t yoʻq: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan webhook: id yoki timestamp yoʻq — TASK.md
+    stripe_test.go:58: boʻsh sarlavha: VerifyStripe = VerifyStripe hali yozilmagan (TASK.md), kutilgan webhook: id yoki timestamp yoʻq — TASK.md
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/webhook	0.003s
+FAIL
+```
+
+`stripe_test.go:55` reports a valid case being rejected; `:58` reports the wrong error type. `hali yozilmagan` means “not implemented yet.” This package needs no Postgres. Completion means this package and then the whole module pass `go test ./...`.
+
+<details>
+<summary>Answer</summary>
+
+Answer: [solution](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-05-webhook/solution) and [stripe.go](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-9-05-webhook/solution/internal/webhook/stripe.go). Compare this complete file after implementing your own version.
+
+```go filename="solution/internal/webhook/stripe.go" showLineNumbers
+package webhook
+
+// VAZIFA (GB-9.05, TASK.md): haqiqiy provayderning formati — Stripe'ning Stripe-Signature sarlavhasi.
+//
+//	Stripe-Signature: t=1798765432,v1=5257a8…(64 hex),v1=38c9f7…,v0=6ffbb5…
+//
+// Imzolanadigan matn: t + "." + body (xom baytlar). Imzo: HMAC-SHA256, kalit — secret satrining oʻzi
+// ([]byte(secret), "whsec_…" boshi bilan, base64'dan ochilmaydi), natija hex'da (64 belgi).
+// Sarlavhadagi boshqa boʻlaklar (v0, secret, destination, payload) HMAC ichida emas: ularga ishonilmaydi.
+// Manba: https://docs.stripe.com/webhooks (Verify signatures manually) va stripe-go v84.4.1 webhook/client.go
+// (ComputeSignature, parseSignatureHeader, validatePayload; DefaultTolerance = 300 s).
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// VerifyStripe Stripe-Signature sarlavhasini tekshiradi:
+//   - sarlavha vergul bilan boʻlinadi, har boʻlak "kalit=qiymat"; t — timestamp (Unix soniya), v1 — imzo (hex),
+//     boshqa kalitlar (v0, secret, destination …) va buzuq boʻlaklar tashlab ketiladi;
+//   - t yoʻq yoki son emas → ErrMissing;
+//   - now bilan t farqi Tolerance'dan katta (oʻtmish yoki kelajak) → ErrTooOld;
+//   - v1'lardan bittasi HMAC-SHA256([]byte(secret), t + "." + body) ga teng (hmac.Equal) → nil, aks holda ErrSignature.
+func VerifyStripe(secret, header string, body []byte, now time.Time) error {
+	var ts int64
+	var hasT bool
+	var sigs [][]byte
+	for _, part := range strings.Split(header, ",") {
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "t":
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return ErrMissing
+			}
+			ts, hasT = n, true
+		case "v1":
+			if sig, err := hex.DecodeString(v); err == nil {
+				sigs = append(sigs, sig)
+			}
+		}
+	}
+	if !hasT {
+		return ErrMissing
+	}
+	if now.Sub(time.Unix(ts, 0)).Abs() > Tolerance {
+		return ErrTooOld
+	}
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte(strconv.FormatInt(ts, 10) + "."))
+	m.Write(body)
+	want := m.Sum(nil)
+	for _, sig := range sigs {
+		if hmac.Equal(want, sig) {
+			return nil
+		}
+	}
+	return ErrSignature
+}
+```
+
+`hasT` distinguishes timestamp zero from absence. The loop parses `t` as a number and collects `v1` bytes; other keys pass through the `switch`. After the time check, HMAC uses the entire secret string. `want` is computed once; any `sigs` element matching through `Equal` returns `nil`.
+
+Solution check:
+
+```console
+$ (cd solution && go test ./internal/webhook -count=1)
+ok  	github.com/abdurahmon27/bozor/internal/webhook	0.002s
+```
+
+</details>
+
+```bash
+go test ./...
+(cd solution && go test ./...)
+```
+
+The whole starter failed only on the `VerifyStripe` task; every solution package passed. Test durations depend on the machine. Stop the API and remaining processes with Ctrl+C; cleanup below removes only your project and two request files:
+
+```bash
+docker compose down -v
+unlink ushlangan.http
+unlink soxta.http
+```
+
+`docker compose down -v` removes this project’s containers and volume. `unlink` removes only the named request file.
+
+## Sources
+
+Results from `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, `postgres:18-alpine`, 2026-11-30. Console blocks are from our rerun. Logs containing `…` are explicitly marked excerpts; the six-minute HTTP output is quoted from the video. The window was reproduced with the same request and an injected clock.
+
+- [Standard Webhooks v1.0.0](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md): headers, raw bytes, retries and rotation.
+- [Standard Webhooks](https://www.standardwebhooks.com/): project.
+- [crypto/hmac](https://pkg.go.dev/crypto/hmac): HMAC and Equal.
+- [hmac.New](https://pkg.go.dev/crypto/hmac#New): keyed computation.
+- [ConstantTimeCompare](https://pkg.go.dev/crypto/subtle#ConstantTimeCompare): length and content guarantees.
+- [Go: comparison operators](https://go.dev/ref/spec#Comparison_operators): slices and ==.
+- [json.Marshal](https://pkg.go.dev/encoding/json#Marshal): map key order.
+- [strings.CutPrefix](https://pkg.go.dev/strings#CutPrefix): prefix removal.
+- [Stripe: webhooks](https://docs.stripe.com/webhooks): raw body, quick 2xx, automatic and manual retries.
+- [Stripe: signature errors](https://docs.stripe.com/webhooks/signature): headers and unknown entries.
+- [stripe-go v84.4.1](https://github.com/stripe/stripe-go/blob/v84.4.1/webhook/client.go): ComputeSignature, parsing and time policy.
+- [RFC 2104](https://www.rfc-editor.org/rfc/rfc2104): HMAC.
+- [RFC 9110 §15.3.3](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.3): 202 Accepted.
+- [PostgreSQL 18](https://www.postgresql.org/docs/18/sql-insert.html#SQL-ON-CONFLICT): ON CONFLICT.
+- [GB-9.04](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-04-outbox): previous outbox and deduplication.
+- [GB-9.02](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry): backoff and full jitter.
+- [GB-9.05](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-05-webhook): API, MarkPaid, Publisher and experiment code.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-05-webhook)
+
+---
+
+← Previous lesson: [GB-9.04](/lab/youtube/gb/gb-9-04/en) · Next lesson: [GB-9.06](/lab/youtube/gb#gb-9-06) → · [All lessons](/lab/youtube/gb)
+
+</div>
