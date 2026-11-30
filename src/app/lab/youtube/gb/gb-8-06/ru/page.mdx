@@ -1,0 +1,841 @@
+---
+title: "Развёртывание на VPS: systemd или Docker, Caddy и HTTPS"
+date: "2026/11/30"
+description: "SSH, Caddy HTTPS, миграции, health check и откат в локальном Debian-контейнере; проверка readiness для Go API."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 1
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-8-06/ru"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-8-06"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-8-06/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-8-06/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-8-06"
+---
+
+<div lang="ru">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-8-06) · **Русский** · [English](/lab/youtube/gb/gb-8-06/en)  
+Урок GB-8.06 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-8-06) · ▶️ видео скоро · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-06-vps-deploy)
+
+> Это полная письменная версия видеоурока: по ней можно учиться, не смотря (и не слушая) видео. Само видео на узбекском языке.
+
+## Что вы узнаете
+
+Bozor работает на ноутбуке, CI зелёный. Как вернуть предыдущую версию, если новая версия на сервере не запускается?
+
+**Одна идея:** развёртывание — это замена с проверкой. Сначала выполняются миграции, затем проверяется новый API; его тег сохраняется только при успехе. При ошибке возвращается прежний образ.
+
+После урока вы сможете:
+
+- войти на локальный сервер по SSH-ключу и запретить вход root;
+- запустить Go API за Caddy с HTTPS;
+- проверить порядок миграций, health check и отката;
+- выполнить задание: превратить `/health` в readiness с проверкой базы.
+
+| Слово | Простое значение | Английский термин |
+|---|---|---|
+| SSH-ключ | сервер проверяет подпись открытым ключом | SSH key |
+| обратный прокси | сервер, передающий запрос внутреннему API | reverse proxy |
+| развёртывание с проверкой | проверка новой версии и возврат прежней при необходимости | deployment, rollback |
+
+**Роль Postgres** задаёт права подключения. `version` — версия, записанная при сборке в binary, который отвечает на запрос.
+
+## Что нужно знать заранее
+
+- [GB-8.05 · CI](/lab/youtube/gb/gb-8-05/ru), [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04/ru): образ, compose, health check, код выхода.
+- [GB-5.06 · Миграции](/lab/youtube/gb/gb-5-06/ru), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/ru), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03/ru), [GB-5.02 · Postgres](/lab/youtube/gb/gb-5-02/ru): goose, `Ping`, параметризованные запросы и compose.
+- [GB-8.01 · Конфигурация](/lab/youtube/gb/gb-8-01/ru), [GB-8.02 · Лог](/lab/youtube/gb/gb-8-02/ru), [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03/ru): `.env`, `loggerFrom`, SIGTERM.
+- [GB-4.03 · Handler](/lab/youtube/gb/gb-4-03/ru), [GB-4.04 · HTTP-сервер](/lab/youtube/gb/gb-4-04/ru), [GB-4.05 · Маршруты](/lab/youtube/gb/gb-4-05/ru): `/health`, статус и `http.Handler`.
+- [GB-2.07 · Интерфейс](/lab/youtube/gb/gb-2-07/ru), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/ru), [GB-6.02 · Ошибки](/lab/youtube/gb/gb-6-02/ru): `pinger`, срок и сокрытие ошибки от клиента.
+- [GB-3.02 · Файлы](/lab/youtube/gb/gb-3-02/ru), [GB-1.08 · Тесты](/lab/youtube/gb/gb-1-08/ru): права файлов и `go test -run`.
+
+Код находится в [папке урока](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-06-vps-deploy). В ней свой `go.mod`; Playground для этой лаборатории не подходит. Нужны Docker, SSH, SCP, git и curl. Для вложенного Docker лабораторный контейнер работает с `--privileged`. Команды выполняются в отдельной копии на Linux.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+Вспомним CI: обычный шаг `go test` завершился с кодом `1`. Что произойдёт со следующими обычными шагами?
+
+**A)** выполнятся · **B)** будут пропущены, job красный · **C)** автоматически повторятся
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Без специальных `if: always()` или `continue-on-error` ошибка останавливает следующие обычные шаги. Скрипт развёртывания тоже должен сохранять код ошибки.
+
+</details>
+
+## Локальный VPS и SSH-ключ
+
+**Урок выполняется только локально.** VPS — арендуемый виртуальный сервер; здесь его заменяет контейнер Debian 13. Реальный сервер, облачная учётная запись и DNS-запись не создаются. `bozor.test` — [зарезервированный тестовый домен](https://www.rfc-editor.org/rfc/rfc6761#section-6.2). IP взят из [TEST-NET-3](https://www.rfc-editor.org/rfc/rfc5737); маршрут к нему даёт локальная сеть Docker.
+
+В видео используется `203.0.113.10`. Для повторной проверки я выбрал `203.0.113.86` и префикс `gb806-written-vps`. Ниже команды используют этот адрес. Не затрагивайте другие контейнеры; сначала убедитесь, что диапазон сети и имена свободны.
+
+Сделайте временную копию папки урока: `/tmp/gb806-written-20261130/bozor`. Исключите `solution/`, `_video/` и созданные ключи. В копии замените все имена `gb806-vps` в `lab/vps.sh` на `gb806-written-vps`. В `lab/vps.sh` и `lab/ssh_config` замените `203.0.113.10` на `203.0.113.86`. Это лишь разделяет ресурсы; исходные файлы урока остаются прежними.
+
+SSH — зашифрованное подключение к серверу. `ssh-keygen` создаёт пару ключей: закрытый остаётся у клиента, `.pub` передаётся серверу. `-t` выбирает тип ключа, `-f` — файл. `-N ''` оставляет ключ без парольной фразы; это только для одноразовой лаборатории. `-C ''` исключает личный комментарий.
+
+```bash
+ssh-keygen -q -t ed25519 -f lab/deploy_key -N '' -C ''
+./lab/vps.sh
+```
+
+`lab/vps.sh` создаёт контейнер с systemd, SSH-сервером и Docker. Открытый ключ записывается в root-файл `authorized_keys`. Не публикуйте содержимое ключей и не добавляйте их в git.
+
+| Этап | Клиент | Сервер |
+|---|---|---|
+| Подготовка | закрытый и открытый ключи | открытый ключ в `authorized_keys` |
+| Подключение | подписывает данные текущей сессии | проверяет подпись открытым ключом |
+| Сеть | могут передаваться открытый ключ и подпись | закрытый ключ и пароль не передаются |
+
+Так устроен [метод SSH publickey](https://www.rfc-editor.org/rfc/rfc4252#section-7). Собственный ключ сервера нужен отдельно: он проверяет, к какому серверу вы подключились.
+
+`lab/ssh_config` в копии:
+
+```text
+Host vps
+    HostName 203.0.113.86
+    User deploy
+    IdentityFile lab/deploy_key
+    UserKnownHostsFile lab/known_hosts
+    StrictHostKeyChecking accept-new
+```
+
+`Host` — короткое имя; `HostName` — адрес; `User` — пользователь. `IdentityFile` задаёт закрытый ключ, `UserKnownHostsFile` — файл известных ключей серверов. `accept-new` сохраняет новый ключ сервера и отвергает изменившийся. Подлинность первого ключа он не доказывает; для реального сервера fingerprint сверяют с консолью провайдера. `-F` выбирает этот файл конфигурации; личные настройки SSH не меняются.
+
+```console
+$ ssh -F lab/ssh_config root@vps hostname
+Warning: Permanently added '203.0.113.86' (ED25519) to the list of known hosts.
+bozor-vps
+```
+
+## Однократная подготовка сервера
+
+`deploy/server-tayyor.sh` выполняется один раз от root. Он создаёт пользователя `deploy`; каталог `.ssh` получает права `700`, файл `authorized_keys` — `600`. `install -d` создаёт каталог; `install -m` копирует файл с заданными правами, `-o` и `-g` задают владельца.
+
+Основные строки из видео:
+
+```bash
+useradd -m -s /bin/bash -G docker deploy
+printf 'PermitRootLogin no\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/bozor.conf
+sshd -t
+systemctl reload ssh
+umask 077
+printf 'POSTGRES_PASSWORD=%s\nAPP_PASSWORD=%s\nTAG=\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > /opt/bozor/.env
+chown deploy:deploy /opt/bozor/.env
+```
+
+Это фрагмент; команда ниже выполняет полный скрипт. `useradd -m` создаёт домашнюю папку, `-s` выбирает shell, `-G docker` — дополнительную группу. Группа Docker [фактически даёт права root](https://docs.docker.com/engine/security/#docker-daemon-attack-surface).
+
+Shell-команда `printf` записывает две строки настроек с помощью `\n`. `sshd -t` проверяет конфигурацию; после успеха `reload` применяет её, не разрывая открытые сессии. В этой лаборатории вход root и вход по паролю отвергаются. В итоговой конфигурации Debian также есть `KbdInteractiveAuthentication no`; `sshd -T` подтвердил включённый вход по ключу и выключенные остальные методы. На другом сервере нужно проверять итоговые настройки: две строки не ограничивают все методы SSH.
+
+`umask 077` создаёт `.env` с правами `600`. `openssl rand -hex 16` выводит 16 случайных байт как 32 hex-символа. `$(…)` подставляет вывод вместо `%s`. Пароли создаются только на локальном сервере; значения здесь не показаны. `POSTGRES_PASSWORD` нужен для создания базы и миграций, `APP_PASSWORD` — для API. `TAG=` пока пуст. `chown` назначает владельцем файла `deploy`.
+
+```console
+$ ssh -F lab/ssh_config root@vps sh < deploy/server-tayyor.sh
+$ ssh -F lab/ssh_config vps id
+uid=1000(deploy) gid=1000(deploy) groups=1000(deploy),996(docker)
+```
+
+Первая команда ничего не вывела. `<` передаёт скрипт на вход серверного `sh`. `uid` и `gid` в выводе `id` — номера пользователя и группы; на другой системе номера групп могут отличаться.
+
+Ключ остался прежним. Что теперь произойдёт при входе root?
+
+**A)** вход разрешён · **B)** вход запрещён · **C)** запрос пароля
+
+<details>
+<summary>Ответ</summary>
+
+**B.** `PermitRootLogin no` запрещает вход. A ставит ключ выше политики доступа; C ожидает отключённый парольный метод.
+
+</details>
+
+```console
+$ ssh -F lab/ssh_config root@vps hostname
+root@203.0.113.86: Permission denied (publickey).
+$ ssh -F lab/ssh_config vps hostname
+bozor-vps
+```
+
+## systemd или Docker и Caddy
+
+Binary может запускаться под systemd. `deploy/bozor.service` — образец, который здесь не запускался: `User=bozor`, `EnvironmentFile=/etc/bozor/bozor.env`, `ExecStart=/opt/bozor/api`, `Restart=on-failure`. `[Unit]` описывает зависимости, `[Service]` — процесс, `[Install]` — группу автоматического запуска. `After` задаёт порядок, но не проверяет готовность базы. Postgres и Caddy устанавливаются отдельно.
+
+В уроке используется **compose**: Dockerfile из GB-8.04, один серверный compose-файл и сохранённый прежний образ для отката. `deploy.sh` заново собирает образ локально. Dockerfile совпадает с используемым CI, но готовый артефакт образа из CI сюда не передаётся.
+
+Полный compose-файл для сервера:
+
+```yaml filename="deploy/compose.yaml" showLineNumbers
+# Serverdagi bozor (GB-8.06): /opt/bozor/compose.yaml. Laboratoriyadagi compose.yaml'dan farqi:
+#   - image serverda qurilmaydi: noutbukda qurilgan bozor:<commit> yuklanadi (deploy.sh), TAG — qaysi biri;
+#   - ilova (api) oddiy rol bozor_app bilan ulanadi; migratsiyani alohida migrate servisi egasi (bozor) bilan qiladi;
+#   - db va api'da ports yoʻq: tashqaridan faqat Caddy (80, 443) koʻrinadi;
+#   - restart: unless-stopped — server qayta yuklanganda konteynerlar oʻzi koʻtariladi.
+# Qiymatlar (parollar, TAG) shu papkadagi .env'dan: u faqat serverda, 0600, gitda yoʻq.
+# TAG'da :? yoʻq ataylab: birinchi deploy'dan oldin TAG boʻsh, lekin «docker compose exec db …» (app-rol.sql qoʻlda,
+# GB-8.07'dagi zaxira.sh) baribir ishlashi kerak. Boʻsh TAG bilan faqat api/migrate ishga tushmaydi (image «bozor:»).
+name: bozor
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: bozor
+      PGUSER: bozor
+      PGDATABASE: bozor
+      APP_PASSWORD: ${APP_PASSWORD:?} # faqat app-rol.sql uchun (\getenv): bozor_app roli shu parol bilan yaratiladi
+    volumes:
+      - pgdata:/var/lib/postgresql
+      # Postgres image initdb.d'dagi SQL'ni baza BIRINCHI marta yaratilganda bajaradi (volume boʻsh boʻlsa).
+      - ./app-rol.sql:/docker-entrypoint-initdb.d/app-rol.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      start_period: 30s
+      start_interval: 1s
+      interval: 10s
+    restart: unless-stopped
+
+  migrate:
+    image: bozor:${TAG}
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://bozor:${POSTGRES_PASSWORD:?}@db:5432/bozor
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    image: bozor:${TAG}
+    environment:
+      DATABASE_URL: postgres://bozor_app:${APP_PASSWORD:?}@db:5432/bozor
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 10s # jarayon chiqmasa, SIGTERM'dan keyin SIGKILL'gacha; shutdownTimeout (8 s) undan qisqa (GB-8.03, GB-8.04)
+    healthcheck:
+      test: ["CMD", "/api", "health"]
+      start_period: 10s
+      start_interval: 1s
+      interval: 10s
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data # sertifikatlar va kalitlar: konteyner almashsa ham saqlanadi
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  caddydata:
+```
+
+Из-за `name: bozor` контейнеры называются, например, `bozor-api-1`. `db` хранит данные в `pgdata`. Для Postgres 18 mount расположен в `/var/lib/postgresql`; `app-rol.sql:ro` подключён только для чтения. `pg_isready` проверяет приём подключений базой. `start_period` — начальный льготный период, `start_interval` — интервал проверок в нём, `interval` — последующий интервал.
+
+`migrate` выполняет команду `migrate` из нового образа от владельца `bozor`. `depends_on: service_healthy` ожидает базу. `api` подключается как `bozor_app`; `stop_grace_period: 10s` даёт время на мягкое завершение. `/api health` выполняет HTTP-проверку внутри контейнера.
+
+`${APP_PASSWORD:?}` и `${POSTGRES_PASSWORD:?}` отвергают пустое значение. У `${TAG}` нет `:?`: `exec db` должен работать и до первого развёртывания. Но при пустом TAG нельзя запускать `api` и `migrate`.
+
+`restart: unless-stopped` перезапускает сервис, но намеренно остановленный контейнер остаётся выключенным. `caddy` публикует TCP 80 и 443; у `db` и `api` нет `ports`. `caddydata` хранит сертификаты.
+
+Caddy завершает входящее TLS-соединение и отправляет API внутренний HTTP-запрос:
+
+```text
+curl → HTTPS :443 → Caddy → HTTP api:8765 → Postgres db:5432
+```
+
+```text filename="deploy/Caddyfile" showLineNumbers
+# Caddy (GB-8.06): bozor.test uchun HTTPS, soʻrovlar api konteyneriga.
+# Laboratoriyada domen haqiqiy emas, Let's Encrypt unga sertifikat bera olmaydi: «tls internal» — Caddy'ning
+# oʻz lokal CA'si imzolaydi. Haqiqiy VPS'da: domen nomi yoziladi, tls qatori oʻchiriladi, Caddy sertifikatni
+# Let's Encrypt'dan oʻzi oladi va yangilaydi (shart: DNS A yozuvi server IP'siga, 80 va 443 internetdan ochiq).
+bozor.test {
+	tls internal
+	reverse_proxy api:8765
+	# HSTS: brauzer bu domenga keyingi bir yil faqat HTTPS bilan keladi (browser.go'dagi vaʼda, GB-6.07).
+	header Strict-Transport-Security "max-age=31536000"
+}
+```
+
+`tls internal` в блоке `bozor.test` использует **локальный центр сертификации (CA)** Caddy. CA — система, подписывающая сертификаты; её закрытый ключ мы не экспортируем. `reverse_proxy api:8765` выбирает внутренний адрес. `header` задаёт HSTS на год: получив этот заголовок по доверенному HTTPS, браузер требует HTTPS при следующих подключениях.
+
+**Отличия реального VPS объясняются, но здесь не выполняются.** DNS **A-запись** принадлежащего вам домена должна указывать на публичный IPv4 сервера. При использовании IPv6 нужна корректная AAAA-запись. Порты 80 и 443 должны быть доступны Caddy из интернета. После замены имени на реальный домен и удаления `tls internal` [Caddy Automatic HTTPS](https://caddyserver.com/docs/automatic-https) управляет выпуском и обновлением сертификатов публичной CA. Let's Encrypt — одна из таких CA; стандартная конфигурация Caddy может использовать и другого issuer. Проверка HTTP-01 использует 80, TLS-ALPN-01 — 443. В этой лаборатории DNS-записи не создаются и Let's Encrypt не используется.
+
+## Две роли для приложения и миграций
+
+Оставшийся из GB-5.02 `POSTGRES_USER=bozor` создаёт superuser в лаборатории. API такие права не нужны. `deploy/app-rol.sql` создаёт обычную роль:
+
+```sql filename="deploy/app-rol.sql" showLineNumbers
+-- Ilova uchun oddiy rol (GB-8.06). Server bazasi birinchi marta yaratilganda Postgres image uni oʻzi bajaradi
+-- (deploy/compose.yaml: /docker-entrypoint-initdb.d/). Mavjud bazada qoʻlda, bir marta:
+--   docker compose exec -T db psql -v ON_ERROR_STOP=1 < app-rol.sql
+-- bozor — jadvallar egasi: migratsiyalar shu rol bilan (migrate servisi). bozor_app — ilova: faqat qatorlarni
+-- oʻqish va yozish. Ilovada xato yoki SQL injection boʻlsa ham u jadval oʻchira, sxemani oʻzgartira olmaydi.
+\getenv parol APP_PASSWORD
+CREATE ROLE bozor_app LOGIN PASSWORD :'parol';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bozor_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE bozor IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO bozor_app;
+```
+
+`\getenv` — команда psql: она читает `APP_PASSWORD` из окружения в переменную psql `parol` («пароль»). `:'parol'` безопасно заключает значение в кавычки как SQL-строку. `CREATE ROLE … LOGIN` создаёт роль для подключения. `GRANT … ON ALL TABLES` даёт права на существующие таблицы. `ALTER DEFAULT PRIVILEGES FOR ROLE bozor` распространяет эти права на будущие таблицы, создаваемые `bozor`.
+
+Образ Postgres выполняет файл из `/docker-entrypoint-initdb.d/` **только при создании пустой базы**. Для существующей базы нужен однократный шаг psql из README; простого копирования файла недостаточно.
+
+| Процесс | Роль | Права |
+|---|---|---|
+| API | `bozor_app` | SELECT, INSERT, UPDATE, DELETE |
+| Миграции | `bozor` | создание и изменение схемы |
+
+Наименьшие привилегии ограничивают последствия SQL injection, но не устраняют её. `bozor_app` может изменять строки, включая `users.role` и таблицу миграций. Нужны параметризованные запросы, а при необходимости — более узкие GRANT по таблицам и столбцам. В реальной системе владелец миграций тоже не должен быть superuser.
+
+## Миграции до замены приложения
+
+В distroless-образе нет goose CLI. Аргумент `migrate` в `main.go` вызывает следующую функцию с context на пять минут. SQL-файлы миграций встроены в binary через `go:embed`.
+
+```go filename="cmd/api/migrate.go" showLineNumbers
+package main
+
+// «api migrate» (GB-8.06): migratsiyalar serverda, deploy paytida, yangi versiya ishga tushishidan OLDIN.
+// Migratsiya fayllari binary ichida (go:embed, migrate.go): serverga faqat image boradi, goose buyrugʻi kerak emas.
+// Baza manzili DATABASE_URL'dan, lekin serverdagi compose.yaml'da migrate servisi uchun u boshqa rol: jadvallar egasi
+// (bozor). Ilovaning oʻzi (api servisi) oddiy rol bilan ishlaydi: u jadval yarata ham, oʻchira ham olmaydi.
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/abdurahmon27/bozor"
+	_ "github.com/jackc/pgx/v5/stdlib" // database/sql uchun "pgx" drayveri (goose database/sql bilan ishlaydi)
+	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
+)
+
+// migrate — hali qoʻllanmagan migratsiyalarni tartib bilan qoʻllaydi. Postgres sessiya qulfi (advisory lock):
+// bir vaqtda ikkinchi «api migrate» ishga tushsa, u birinchisi tugashini kutadi (goose standarti: har 5 s'da
+// urinadi, ~5 daqiqadan keyin xato bilan voz kechadi). Har migratsiya oʻz tranzaksiyasida
+// (goose standarti): xato bergan migratsiya hech narsani oʻzgartirmaydi, keyingilari ishlamaydi.
+func migrate(ctx context.Context) error {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		return errors.New("DATABASE_URL qoʻyilmagan: migratsiya qaysi bazaga?")
+	}
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	locker, err := lock.NewPostgresSessionLocker()
+	if err != nil {
+		return err
+	}
+	p, err := bozor.NewProvider(db, goose.WithSessionLocker(locker))
+	if err != nil {
+		return err
+	}
+	results, err := p.Up(ctx)
+	for _, r := range results {
+		fmt.Printf("migratsiya %s: %s\n", r.Source.Path, r.Duration.Round(time.Millisecond))
+	}
+	if err != nil {
+		return err
+	}
+	v, err := p.GetDBVersion(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Println("migratsiya versiyasi:", v)
+	return nil
+}
+```
+
+| Строки | Что делает |
+|---|---|
+| 1–6 | `package main` и комментарии о назначении функции |
+| 8–20 | импорты; `_` регистрирует драйвер pgx импортом без использования имени |
+| 22–26 | комментарий и сигнатура: `context.Context` на входе, `error` на выходе |
+| 27–30 | чтение адреса базы из окружения; явная ошибка при пустом значении |
+| 31–35 | `sql.Open` создаёт объект доступа к базе; `defer` закрывает его; это ещё не `Ping` |
+| 36–39 | создание блокировки сессии Postgres; возврат ошибки |
+| 40–43 | `NewProvider` объединяет SQL-файлы, базу и блокировку |
+| 44–47 | `Up(ctx)` выполняет неприменённые миграции; печатает файл и округлённое время |
+| 48–50 | возврат ошибки миграции |
+| 51–56 | чтение и вывод текущей версии; `nil` при успехе |
+| 57 | конец функции |
+
+Блокировка выполняет два процесса миграции последовательно; весь скрипт развёртывания она не блокирует. Обычно goose запускает каждую миграцию в отдельной транзакции. Если третья миграция упала, первые две успешно завершённые остаются.
+
+## Health check решает, сохранять ли тег
+
+```bash filename="deploy/yangilash.sh" showLineNumbers
+#!/bin/sh
+# yangilash.sh <tag> — serverda (GB-8.06): migratsiya → almashtirish → health check → kerak boʻlsa rollback.
+# deploy.sh uni SSH orqali chaqiradi. .env'dagi TAG — hozir ishlayotgan versiya; u faqat muvaffaqiyatdan keyin yangilanadi.
+set -eu
+cd /opt/bozor
+case $1 in *[!0-9a-f]* | '') echo "teg notoʻgʻri: $1" >&2; exit 2 ;; esac # faqat commit SHA (sed'ga ham xavfsiz)
+TAG=$1 docker compose run --rm migrate
+if TAG=$1 docker compose up -d --wait --wait-timeout 30 api caddy; then
+	sed -i "s/^TAG=.*/TAG=$1/" .env
+	echo "deploy: $1 ishlayapti"
+else
+	echo "deploy: $1 sogʻlom emas, rollback"
+	docker compose logs --tail 1 api
+	docker compose up -d --wait api
+	exit 1
+fi
+```
+
+`yangilash` означает «обновление». `set -u` отвергает необъявленное значение. `set -e` завершает скрипт при обычной ошибке команды; ошибка условия `if` ведёт в `else`. `cd /opt/bozor` выбирает рабочую папку сервера. `$1` — новый тег; `case` принимает только непустой hex-текст.
+
+`TAG=$1` задаёт значение только для окружения этой команды; окружение shell приоритетнее `.env`. `run --rm migrate` запускает миграции новым образом и удаляет завершившийся разовый контейнер. При ошибке API ещё не заменён; предыдущие миграции уже могли примениться.
+
+`up -d --wait --wait-timeout 30 api caddy` запускает сервисы в фоне и ждёт running/healthy. Для API выполняется `/api health`. Проверка происходит **после замены API**.
+
+`sed -i` изменяет файл на месте: `^TAG=.*` соответствует всей строке TAG. При успехе записывается новый TAG. При ошибке `logs --tail 1` показывает причину; `up` без TAG возвращает старый образ из `.env`. `exit 1` сообщает о неудачном развёртывании даже после успешного отката.
+
+| Состояние | TAG в `.env` | API | База |
+|---|---|---|---|
+| Начало | старый | старый | старая схема |
+| После миграций | старый | старый | новая схема |
+| Новый API исправен | новый | новый | новая схема |
+| Новый API упал | старый | возвращается старый | новая схема остаётся |
+
+Откат не возвращает базу. Даже добавляемый столбец должен быть совместим со старым кодом и существующими строками. Удалять столбец можно лишь после прекращения его использования старым кодом; просто «в следующем deploy» недостаточно.
+
+## Передача образа и первое развёртывание
+
+```bash filename="deploy.sh" showLineNumbers
+#!/bin/bash
+# deploy.sh — noutbukda (GB-8.06): image qurish → serverga yuborish → serverda yangilash.sh.
+# Versiya — hozirgi git commit'i. Serverga SSH: lab/ssh_config (haqiqiy serverda bu blok ~/.ssh/config'da turadi).
+set -euo pipefail
+# Commit qilinmagan oʻzgarish boʻlsa, image teg (commit) bilan mos kelmaydi: deploy qilinmaydi.
+status=$(git status --porcelain --untracked-files=all)
+[ -z "$status" ] || { echo "commit qilinmagan oʻzgarish bor" >&2; exit 1; }
+tag=$(git rev-parse --short HEAD)
+docker build -q --build-arg VERSION="$tag" -t "bozor:$tag" .
+docker save "bozor:$tag" | ssh -F lab/ssh_config vps docker load
+ssh -F lab/ssh_config vps /opt/bozor/yangilash.sh "$tag"
+```
+
+`git status --porcelain --untracked-files=all` перечисляет tracked-изменения и untracked-файлы. Результат записывается в `status`; `[ -z "$status" ]` принимает только пустой результат. Иначе `||` выводит сообщение и завершает скрипт с `1`. Игнорируемые ключи лаборатории и `.env` не учитываются.
+
+`git rev-parse --short HEAD` записывает короткий commit SHA в `tag`. `docker build -q` выводит ID образа; `-t` назначает тег. `--build-arg VERSION` передаётся в `ARG VERSION` Dockerfile. Строка сборки:
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /api ./cmd/api
+```
+
+Это команда `RUN` внутри Dockerfile; отдельно в терминал host её копировать не нужно. `-trimpath` убирает пути, `-s -w` — отладочную информацию. Флаг `-X` Go linker записывает тег вместо `var version = "dev"`. `.dockerignore` исключает `lab/`, `deploy/`, `.env` и `.git` из build context.
+
+`docker save` пишет образ в поток; `|` передаёт его через SSH в `docker load`. Скрипт использует Bash с `set -euo pipefail`: ошибка `docker save` делает pipeline неуспешным даже при успешном SSH, поэтому обновление не запускается. Как и в `yangilash.sh`, у `-e` есть исключения для проверяемых команд; это не универсальная гарантия выхода при первой ошибке. Последняя SSH-команда вызывает серверный `yangilash.sh`.
+
+Если копия ещё не отдельный git-репозиторий, создайте его и включите все файлы урока в первый commit. Не публикуйте git-идентичность на странице или в выводе. Затем скопируйте серверные файлы и сохраните вывод развёртывания в лог:
+
+```bash
+git init -q
+git add -A
+git commit -qm 'bozor: serverga tayyor'
+```
+
+```bash
+scp -q -F lab/ssh_config deploy/compose.yaml deploy/Caddyfile deploy/app-rol.sql deploy/yangilash.sh vps:/opt/bozor/
+./deploy.sh > ../deploy-ok.log 2>&1
+```
+
+`scp` копирует файлы по зашифрованному соединению; `-q` скрывает прогресс. `2>&1` направляет в лог и stderr. Сколько миграций ожидается в пустой базе?
+
+**A)** 0 · **B)** 7 · **C)** ещё 7 при каждом restart
+
+<details>
+<summary>Ответ</summary>
+
+**B.** В папке семь миграций. Goose хранит версию в базе; в следующий раз применяются только новые миграции.
+
+</details>
+
+```console
+$ grep -E '^(Loaded image:|migratsiya |deploy:)' ../deploy-ok.log
+Loaded image: bozor:c9f2bd0
+migratsiya 00001_products.sql: 4ms
+migratsiya 00002_orders.sql: 7ms
+migratsiya 00003_orders_status.sql: 1ms
+migratsiya 00004_users.sql: 3ms
+migratsiya 00005_sessions.sql: 5ms
+migratsiya 00006_orders_owner.sql: 3ms
+migratsiya 00007_users_role.sql: 2ms
+migratsiya versiyasi: 7
+deploy: c9f2bd0 ishlayapti
+```
+
+`grep -E` выбрал только указанные строки; это не полный лог. `migratsiya` означает «миграция», `ishlayapti` — «работает». Успешный тег в видео — `5ff81d5`, в моём запуске — `c9f2bd0`. SHA и миллисекунды не являются гарантированными значениями.
+
+## HTTPS: доверие локальной CA
+
+`--resolve` задаёт для curl соответствие домен:порт:IP; DNS-запись не создаётся. Имя HTTP и домен проверки TLS остаются `bozor.test`. Локальная CA ещё не доверенная. Каков результат?
+
+**A)** сразу `ok` · **B)** ошибка сертификата · **C)** создание DNS-записи
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Поиск адреса и доверие сертификату — разные проверки. A предполагает доверие; C забывает, что `--resolve` действует только для этого curl.
+
+</details>
+
+```console
+$ curl -sS --resolve bozor.test:443:203.0.113.86 https://bozor.test/health 2>&1 | head -1
+curl: (60) SSL certificate verification failed: certificate signer not trusted. (CAfile: none CRLfile: none)
+```
+
+`head -1` показал только первую строку ошибки. Код `60` означает провал проверки сертификата. `CAfile` и `CRLfile` — диагностические поля; `none` само по себе не доказывает причину. Здесь проблема в отсутствии доверия локальной CA Caddy. Curl, собранный с OpenSSL, может описать ту же ситуацию другими словами.
+
+Получите через SSH **открытый корневой сертификат** Caddy, а не закрытый ключ CA. `--cacert` задаёт доверие для этой команды:
+
+```console
+$ ssh -F lab/ssh_config vps docker exec bozor-caddy-1 cat /data/caddy/pki/authorities/local/root.crt > lab/caddy-root.crt
+$ curl -sS --resolve bozor.test:443:203.0.113.86 --cacert lab/caddy-root.crt https://bozor.test/health
+ok c9f2bd0
+```
+
+Получение сертификата ничего не вывело: `>` записал его в файл. Значение после `ok` — работающая версия. `-k` полностью отключает проверку и не заменяет правильную настройку доверия. Сохраняйте `caddydata`: там сертификаты сервера и данные CA.
+
+## Проверка роли и портов
+
+Может ли `bozor_app` выполнить DROP таблицы `orders`?
+
+**A)** да, есть DELETE · **B)** нет, это не владелец таблицы · **C)** можно через HTTPS
+
+<details>
+<summary>Ответ</summary>
+
+**B.** DELETE удаляет строки, DROP — таблицу. HTTPS не меняет права базы. Общее правило: DROP доступен владельцу таблицы, владельцу схемы или superuser.
+
+</details>
+
+```console
+$ ssh -F lab/ssh_config vps "cd /opt/bozor && docker compose exec -T db psql -U bozor_app -c 'DROP TABLE orders'"
+ERROR:  must be owner of table orders
+```
+
+`-T` отключает pseudo-terminal; `-U` выбирает роль базы, `-c` — SQL-команду. `must be owner` значит «нужно быть владельцем». Это ошибка SQL, без адреса Go-файл:строка.
+
+`ss -tln`: `-t` — TCP, `-l` — слушающие сокеты, `-n` — числовые порты. Вывод получен внутри локального VPS:
+
+```console
+$ ssh -F lab/ssh_config vps 'ss -tln'
+State  Recv-Q Send-Q Local Address:Port  Peer Address:Port
+LISTEN 0      4096         0.0.0.0:443        0.0.0.0:*   
+LISTEN 0      128          0.0.0.0:22         0.0.0.0:*   
+LISTEN 0      4096         0.0.0.0:80         0.0.0.0:*   
+LISTEN 0      4096      127.0.0.11:46669      0.0.0.0:*   
+LISTEN 0      4096            [::]:443           [::]:*   
+LISTEN 0      128             [::]:22            [::]:*   
+LISTEN 0      4096            [::]:80            [::]:*
+```
+
+`Recv-Q` показывает текущую очередь, `Send-Q` — предел очереди слушателя. `0.0.0.0` означает все IPv4-адреса, `[::]` — IPv6-адреса. `Peer …:*` у слушателя означает отсутствие конкретного peer, а не правило разрешения доступа. `127.0.0.11` — слушатель Docker DNS лаборатории; его порт может меняться.
+
+На сервере в интернете firewall обычно ограничивает доступ к SSH, HTTP и HTTPS. Firewall host этой лаборатории не менялся. [Публикация Docker ports может обходить ufw](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw); поэтому важно отсутствие `ports` у базы и API.
+
+## Сломанная версия и откат
+
+Коллега добавил изменение, требующее новой настройки `SMS_TOKEN`. На сервере её нет. Реальный токен и SMS-сервис не нужны. Чтобы воспроизвести сбой в локальной копии, добавьте проверку в `config.go` и сделайте commit:
+
+```bash
+sed -i '/if len(errs) > 0 {/i\
+	if os.Getenv("SMS_TOKEN") == "" {\
+		errs = append(errs, errors.New("SMS_TOKEN qoʻyilmagan"))\
+	}' cmd/api/config.go
+git add cmd/api/config.go
+git commit -qm 'chek SMS bilan'
+```
+
+`sed` вставляет три строки Go перед проверкой ошибок. При пустом `os.Getenv` ошибка `errors.New` добавляется в `errs`. Существующий `errors.Join` завершит запуск до открытия HTTP-порта. `chek SMS bilan` — название commit о чеке через SMS.
+
+```console
+$ git log --oneline -2
+4d998df chek SMS bilan
+c9f2bd0 bozor: serverga tayyor
+```
+
+Что вернёт `/health` после завершения deploy? Предыдущая исправная версия существует.
+
+**A)** постоянный 502 · **B)** `ok c9f2bd0` · **C)** `ok 4d998df`
+
+<details>
+<summary>Ответ</summary>
+
+**B**, если откат успешен. A путает временный перерыв с конечным состоянием; C считает исправной версию, которая не запустилась.
+
+</details>
+
+Во втором терминале записывайте статусы; остановите через `Ctrl+C`. `-o /dev/null` отбрасывает тело, `-w` печатает статус, `--max-time 2` ограничивает один запрос. `sleep 0.2` выполняется **после** запроса; реальный период длиннее на длительность запроса.
+
+```bash
+while :; do curl -s --resolve bozor.test:443:203.0.113.86 --cacert lab/caddy-root.crt -o /dev/null -w '%{http_code}\n' --max-time 2 https://bozor.test/health; sleep 0.2; done > lab/kodlar.txt
+```
+
+В основном терминале выполните с Bash `time`. Ожидается код выхода `1`; следующая команда `grep` читает сохранённый лог.
+
+```bash
+{ time ./deploy.sh; } > ../deploy-bad.log 2>&1
+```
+
+```console
+$ grep -E '^(Loaded image:|migratsiya versiyasi:|container .*unhealthy|deploy:|api-1|real)' ../deploy-bad.log
+Loaded image: bozor:4d998df
+migratsiya versiyasi: 7
+container bozor-api-1 is unhealthy
+deploy: 4d998df sogʻlom emas, rollback
+api-1  | xato: SMS_TOKEN qoʻyilmagan
+real	0m14.199s
+$ curl -sS --resolve bozor.test:443:203.0.113.86 --cacert lab/caddy-root.crt https://bozor.test/health
+ok c9f2bd0
+$ uniq -c lab/kodlar.txt
+     49 200
+      5 502
+      7 200
+```
+
+`sogʻlom emas` означает «нездоров», `qoʻyilmagan` — «не настроено». `uniq -c` считает **подряд идущие** одинаковые строки. 502 означает, что Caddy не смог подключиться к API. Экземпляр API один: `up` останавливает прежний и создаёт новый. Откат не гарантирует отсутствие перерыва.
+
+| Измерение | Цитата из видео, не результат повторного запуска | Мой повторный запуск |
+|---|---|---|
+| Старый / новый SHA | `5ff81d5` / `1f3b76f` | `c9f2bd0` / `4d998df` |
+| Время неудачного deploy | `16.089 s` | `14.199 s` |
+| Последовательности статусов | `55 × 200`, `5 × 502`, `11 × 200` | `49 × 200`, `5 × 502`, `7 × 200` |
+
+Это измерения, зависящие от нагрузки и кеша сборки. `--wait-timeout 30` не означает обязательное ожидание 30 секунд; при раннем обнаружении ошибки команда вернётся раньше. Для замены без перерыва нужны два экземпляра и переключение прокси; это тема [GB-12.05](/lab/youtube/gb#gb-12-05).
+
+## Частые ошибки
+
+1. **«Откат возвращает и базу».** В таблице выше новая схема остаётся. Исправление: миграции должны быть совместимы со старым и новым кодом; не удаляйте используемый столбец.
+2. **«Исправлю HTTPS через `-k`».** Реальная ошибка `curl: (60)` выше показала недоверенную CA. Исправление в локальной лаборатории: полученный по SSH `root.crt` и `--cacert`.
+3. **«Первое развёртывание тоже откатится».** Вначале `TAG=` пуст: возвращать нечего. `bozor:` в шаге отката — неверное имя образа. Прочитайте лог и устраните причину сбоя первого развёртывания.
+4. **«Обычная роль базы не может удалить данные».** DROP запрещён, но DELETE разрешён. Нужны параметризованные запросы и более узкие права.
+5. **«`ok` означает, что база работает».** Текущий handler не обращается к базе. Если база недоступна до запуска, `Ping` в `run` останавливает сервер. Но после потери базы уже работающий сервер продолжает отвечать `/health` значением `ok`. Домашнее задание исправляет эту тихую ошибку.
+
+## Проверьте себя
+
+1. Что решает, сохранять ли новую версию?
+
+<details>
+<summary>Ответ</summary>
+
+Результат health check API через compose `--wait`. TAG в `.env` обновляется только при успехе. Это не доказательство исправности всех функций.
+
+</details>
+
+2. Миграция удалила столбец, который нужен старому коду. Результат отката? **A)** столбец вернётся · **B)** старый код выдаст ошибку · **C)** compose создаст столбец
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Скрипт не выполняет Down-миграций. Старый код работает с новой схемой уже во время миграций.
+
+</details>
+
+3. Почему приложение подключается как `bozor_app`?
+
+<details>
+<summary>Ответ</summary>
+
+Чтобы убрать у API права изменения схемы. Права менять строки остаются; безопасность не ограничивается ролью.
+
+</details>
+
+4. Из GB-8.03: какой сигнал получает заменяемый старый контейнер?
+
+<details>
+<summary>Ответ</summary>
+
+SIGTERM. Если процесс не завершится за 10 секунд — SIGKILL; при своевременном выходе SIGKILL не нужен. Срок shutdown приложения — 8 секунд.
+
+</details>
+
+## Домашнее задание
+
+🟢 **Основное задание — readiness.** Выполняйте эти тесты в исходной папке урока; не переносите сломанную конфигурацию копии для deploy в задание. В [папке урока с TASK.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-06-vps-deploy) измените `cmd/api/ready.go`. Liveness проверяет, отвечает ли процесс; readiness — может ли экземпляр выполнять рабочие запросы. Текущий файл:
+
+```go filename="cmd/api/ready.go" showLineNumbers
+package main
+
+// GET /health (GB-8.06). Deploy'da yangi versiya saqlanadimi yoki rollback — shu javobga qarab hal boʻladi:
+// compose healthcheck «/api health»ni ishga tushiradi, u esa shu konteynerdagi /health'ni soʻraydi (GB-8.04).
+//
+//	liveness   jarayon tirikmi? — javob bera olsa, ha (healthHandler: har doim «ok»)
+//	readiness  soʻrovlarni bajara oladimi? — bazasiz bozor hech narsa bajarolmaydi: Postgres ham javob berishi kerak
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+// pinger — bazaga ulanish bormi? *store.Store (va *pgxpool.Pool) shu metodga ega. Testlar oʻz pinger'ini beradi.
+type pinger interface {
+	Ping(ctx context.Context) error
+}
+
+// readyTimeout — /health bazani eng koʻp shuncha kutadi. Testlar uni qisqartiradi.
+var readyTimeout = time.Second
+
+// readyHandler — GET /health: readiness. Vazifa: TASK.md — hozir u bazaga qaramaydi, faqat «ok» (liveness).
+func readyHandler(db pinger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok", version)
+	})
+}
+```
+
+| Строки | Что делает |
+|---|---|
+| 1–7 | пакет и пояснение liveness/readiness |
+| 9–14 | пакеты context, текста ответа, HTTP и времени |
+| 16–19 | интерфейс `pinger`: нужен только `Ping(context.Context) error` |
+| 21–22 | срок проверки `time.Second` |
+| 24–29 | создаёт handler; пока пишет `ok` и версию, не используя `db` |
+
+1. Если `db.Ping(ctx)` вернул `nil`: 200 и прежнее `ok <version>`.
+2. При ошибке: 503, без `ok` и текста ошибки базы в body. Причину запишите через `loggerFrom(r.Context()).Error` в лог.
+3. Используйте `context.WithTimeout(r.Context(), readyTimeout)` и `defer cancel()`. Зависшая база не должна удерживать запрос бесконечно.
+4. Не изменяйте `cmd/api/ready_test.go`. Тесты сокращают срок до 200 ms; Postgres и Docker не нужны.
+
+Что сейчас делает handler при ошибке базы? **A)** 200 · **B)** 503 · **C)** ждёт срок
+
+<details>
+<summary>Ответ</summary>
+
+**A.** `db` пока не используется. B и C относятся к поведению после выполнения задания.
+
+</details>
+
+```console
+$ go test ./cmd/api -run Ready
+--- FAIL: TestReadyDBDown (0.00s)
+    ready_test.go:51: baza ishlamayapti, /health esa 200 «ok dev» qaytardi: kutilgan 503 Service Unavailable — deploy buzuq versiyani sogʻlom deb oʻylamasin (TASK.md, 1-qadam)
+--- FAIL: TestReadyTimeout (0.00s)
+    ready_test.go:74: baza javob bermayapti: /health 0s kutdi va 200 qaytardi; kutilgan readyTimeout (200ms) atrofida 503 — Ping'ga context.WithTimeout(r.Context(), readyTimeout) bering (TASK.md, 2-qadam)
+--- FAIL: TestReadyMux (0.00s)
+    ready_test.go:89: newMux: baza yoʻq, GET /health esa 200 «ok dev»: kutilgan 503 (newMux readyHandler(st)ni ishlatadi; TASK.md, 1-qadam)
+FAIL
+FAIL	github.com/abdurahmon27/bozor/cmd/api	0.047s
+FAIL
+```
+
+Это реальные ошибки стартового кода: `ready_test.go:51` проверяет статус, `:74` — срок, `:89` — настоящий route. Во всех трёх случаях проблема — 200 без проверки базы. После исправления эта команда должна пройти.
+
+🟡 **Дополнительно, автоматический тест не проверяет:** повторите локальный путь от ключа до отката. Затем разверните решение readiness и остановите базу на локальном сервере. Проверьте 503 от `/health` и unhealthy у API после следующих Docker health check. Это не обязано случиться ровно через 10 секунд: влияют интервал, retries и сроки. Снова запустите базу.
+
+Для всей папки порядок из README: запустите локальный Postgres через `docker compose up -d --wait db`, затем `go test ./...`. При общем Docker используйте отдельное имя compose-проекта и свободный host-порт. Я выполнил полный набор в отдельном проекте `gb806-written-tests`, порт `55986`: в стартере три ошибки Ready, в решении всё прошло.
+
+[Файл ответа](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-06-vps-deploy/solution/cmd/api/ready.go):
+
+<details>
+<summary>Решение и пояснение</summary>
+
+```go filename="solution/cmd/api/ready.go" showLineNumbers
+package main
+
+// GET /health (GB-8.06). Deploy'da yangi versiya saqlanadimi yoki rollback — shu javobga qarab hal boʻladi:
+// compose healthcheck «/api health»ni ishga tushiradi, u esa shu konteynerdagi /health'ni soʻraydi (GB-8.04).
+//
+//	liveness   jarayon tirikmi? — javob bera olsa, ha (healthHandler: har doim «ok»)
+//	readiness  soʻrovlarni bajara oladimi? — bazasiz bozor hech narsa bajarolmaydi: Postgres ham javob berishi kerak
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+// pinger — bazaga ulanish bormi? *store.Store (va *pgxpool.Pool) shu metodga ega. Testlar oʻz pinger'ini beradi.
+type pinger interface {
+	Ping(ctx context.Context) error
+}
+
+// readyTimeout — /health bazani eng koʻp shuncha kutadi. Testlar uni qisqartiradi.
+var readyTimeout = time.Second
+
+// readyHandler — GET /health: readiness. Baza readyTimeout ichida javob bermasa — 503 Service Unavailable:
+// compose healthcheck uni «sogʻlom emas» deb biladi, deploy esa rollback qiladi. Xatoning oʻzi log'ga, mijozga —
+// umumiy matn (GB-6.02): ulanish xatosida foydalanuvchi nomi, host va port boʻladi.
+func readyHandler(db pinger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
+		defer cancel()
+		if err := db.Ping(ctx); err != nil {
+			loggerFrom(r.Context()).Error("health: baza javob bermadi", "err", err)
+			http.Error(w, "baza javob bermayapti", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ok", version)
+	})
+}
+```
+
+Новые строки: `WithTimeout` создаёт ограниченный контекст (context) от контекста клиента и возвращает `cancel`. `defer cancel()` освобождает ресурсы. `if err := db.Ping(ctx)` сохраняет ошибку в пределах блока. `Error` пишет причину в лог. `http.Error` отправляет общий текст и 503; `return` предотвращает последующее `ok`. Успешный путь не меняется.
+
+Store.Ping обращается к Postgres через пул соединений. Интерфейс позволяет тесту передать `pingFunc` вместо настоящей базы. Срок context должен доходить до операции, ожидаемой драйвером; сам по себе timeout не останавливает функцию принудительно.
+
+```console
+$ go test ./cmd/api -run Ready -count=1
+ok  	github.com/abdurahmon27/bozor/cmd/api	0.247s
+```
+
+Этот вывод получен в `solution/`; `-count=1` обходит кеш тестов.
+
+</details>
+
+**Очистка:** выполните `./lab/vps.sh down` в своей лаборатории. В этой копии он удаляет только контейнер `gb806-written-vps`, его два volume и сеть. На host я удалил именно теги `bozor:c9f2bd0`, `bozor:4d998df`, тег readiness `bozor:a13b785` и `gb806-written-vps:lab`; подставьте собственные теги. Не удаляйте все общие образы `bozor`. Удалите созданные `lab/deploy_key`, `.pub`, `known_hosts` и `caddy-root.crt`. Тестовый Postgres удаляйте через `down -v` только со своим именем проекта.
+
+## Источники
+
+- [Caddy: Automatic HTTPS](https://caddyserver.com/docs/automatic-https), [Local HTTPS](https://caddyserver.com/docs/automatic-https#local-https), [reverse_proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy), [tls](https://caddyserver.com/docs/caddyfile/directives/tls), [Caddy Docker image](https://hub.docker.com/_/caddy).
+- [Let's Encrypt: challenge types](https://letsencrypt.org/docs/challenge-types/).
+- [OpenSSH: ssh-keygen](https://man.openbsd.org/ssh-keygen), [ssh_config](https://man.openbsd.org/ssh_config), [accept-new](https://man.openbsd.org/ssh_config#StrictHostKeyChecking), [sshd_config](https://man.openbsd.org/sshd_config), [PermitRootLogin](https://man.openbsd.org/sshd_config#PermitRootLogin), [host keys](https://man.openbsd.org/ssh#VERIFYING_HOST_KEYS), [RFC 4252 §7](https://www.rfc-editor.org/rfc/rfc4252#section-7).
+- [Docker: compose up](https://docs.docker.com/reference/cli/docker/compose/up/), [compose run](https://docs.docker.com/reference/cli/docker/compose/run/), [interpolation](https://docs.docker.com/reference/compose-file/interpolation/), [restart](https://docs.docker.com/reference/compose-file/services/#restart), [environment precedence](https://docs.docker.com/compose/how-tos/environment-variables/envvars-precedence/), [ufw](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw), [security](https://docs.docker.com/engine/security/), [Docker group](https://docs.docker.com/engine/security/#docker-daemon-attack-surface), [Debian installation](https://docs.docker.com/engine/install/debian/).
+- [PostgreSQL 18: CREATE ROLE](https://www.postgresql.org/docs/18/sql-createrole.html), [GRANT](https://www.postgresql.org/docs/18/sql-grant.html), [ALTER DEFAULT PRIVILEGES](https://www.postgresql.org/docs/18/sql-alterdefaultprivileges.html), [DROP TABLE](https://www.postgresql.org/docs/18/sql-droptable.html), [psql](https://www.postgresql.org/docs/18/app-psql.html), [Postgres Docker image](https://hub.docker.com/_/postgres).
+- [goose: Provider and WithSessionLocker](https://pkg.go.dev/github.com/pressly/goose/v3#WithSessionLocker), [session lock](https://pkg.go.dev/github.com/pressly/goose/v3/lock), [goose migrations](https://pressly.github.io/goose/).
+- [Go linker: -X](https://pkg.go.dev/cmd/link), [pgxpool.Ping](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool#Pool.Ping).
+- [curl: manpage](https://curl.se/docs/manpage.html), [--resolve](https://curl.se/docs/manpage.html#--resolve), [certificate verification](https://curl.se/docs/sslcerts.html).
+- [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html), [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
+- [OWASP: least privilege](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html#least-privilege), [GitHub: workflow steps](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax).
+- [RFC 5737: TEST-NET](https://www.rfc-editor.org/rfc/rfc5737), [RFC 6761: .test](https://www.rfc-editor.org/rfc/rfc6761), [RFC 6797: HSTS](https://www.rfc-editor.org/rfc/rfc6797).
+
+Результаты: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-11-30. Host: Docker 29.8.1, OpenSSH 10.5p1, curl 8.22.0 (GnuTLS); в локальном Debian 13 — `postgres:18-alpine` и `caddy:2`. Вариант systemd не запускался; числа из видео отдельно помечены в таблице как цитаты.
+
+## Видео и код
+
+▶️ Видео скоро выйдет. Эта страница объясняет урок полностью, ждать видео не обязательно.
+
+💻 [Код и ответы к домашнему заданию на GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-06-vps-deploy)
+
+---
+
+← Предыдущий урок: [GB-8.05](/lab/youtube/gb/gb-8-05/ru) · Следующий урок: [GB-8.07](/lab/youtube/gb/gb-8-07/ru) → · [Все уроки](/lab/youtube/gb)
+
+</div>

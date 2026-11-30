@@ -1,0 +1,705 @@
+---
+title: "CI: go vet, go test -race и govulncheck для каждого PR"
+date: "2026/11/30"
+description: "Workflow GitHub Actions для Go backend: Postgres, race detector, go vet, govulncheck и обязательные проверки."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 1
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-8-05/ru"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-8-05"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-8-05/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-8-05/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-8-05"
+---
+
+<div lang="ru">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-8-05) · **Русский** · [English](/lab/youtube/gb/gb-8-05/en)  
+Урок GB-8.05 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-8-05) · ▶️ видео скоро · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-05-ci)
+
+> Это полная письменная версия видеоурока: по ней можно учиться, не смотря (и не слушая) видео. Само видео на узбекском языке.
+
+## Что вы узнаете
+
+Коллега добавил счётчик запросов в bozor API. На его компьютере тесты зелёные, но параллельные запросы вызывают data race. Как обнаружить это до слияния PR?
+
+**Одна идея:** опишите проверки в файле репозитория и автоматически выполняйте их при изменениях в чистом окружении. Ошибка шага делает job красным; для запрета слияния нужно правило ветки.
+
+К концу урока вы:
+
+- напишете workflow GitHub Actions с Go, кэшем и Postgres;
+- прочитаете ошибки из-за data race, копирования атомарного значения и уязвимости стандартной библиотеки;
+- отклоните неверное форматирование через код выхода;
+- добавите staticcheck и еженедельную проверку, выполнив `TASK.md`.
+
+| Слово | Простой смысл | Английский термин |
+|---|---|---|
+| CI | автоматическая проверка изменений | continuous integration |
+| workflow / раннер | описание работ в YAML / машина для их выполнения | workflow / runner |
+| сервисный контейнер | служба рядом с тестами, например Postgres | service container |
+
+`job` — работа в собственном окружении; `step` — один её шаг. `ci-yerel.sh` локально воспроизводит шаги workflow. `go run пакет@версия` запускает инструмент указанной версии без установки.
+
+## Что нужно знать заранее
+
+- [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04/ru): multi-stage image, кэш слоёв и health check.
+- [GB-3.03 · Командные инструменты](/lab/youtube/gb/gb-3-03/ru): `go vet`, staticcheck, govulncheck и `&&`.
+- [GB-4.07 · Data race](/lab/youtube/gb/gb-4-07/ru), [GB-7.01 · Goroutine](/lab/youtube/gb/gb-7-01/ru), [GB-7.05 · Атомарные операции](/lab/youtube/gb/gb-7-05/ru): параллельные тесты, `sync.WaitGroup`, `atomic.Int64`.
+- [GB-2.05 · Методы](/lab/youtube/gb/gb-2-05/ru), [GB-2.06 · Пакеты](/lab/youtube/gb/gb-2-06/ru): receiver, `go.mod`, `go.sum`.
+- [GB-6.01 · Middleware](/lab/youtube/gb/gb-6-01/ru), [GB-4.04 · HTTP-сервер](/lab/youtube/gb/gb-4-04/ru), [GB-4.06 · Ограничение body](/lab/youtube/gb/gb-4-06/ru): `http.Handler`, `ListenAndServe`, `MaxBytesReader`.
+- [GB-5.02 · Postgres](/lab/youtube/gb/gb-5-02/ru), [GB-5.06 · Миграции](/lab/youtube/gb/gb-5-06/ru), [GB-5.10 · Тестовая база](/lab/youtube/gb/gb-5-10/ru): YAML, порты, `pgtest.New`.
+- [GB-8.01 · Конфигурация](/lab/youtube/gb/gb-8-01/ru), [GB-8.02 · Логи](/lab/youtube/gb/gb-8-02/ru), [GB-8.03 · Завершение](/lab/youtube/gb/gb-8-03/ru): переменные окружения, `request_id`, shutdown.
+- [GB-1.01 · Инструменты Go](/lab/youtube/gb/gb-1-01/ru), [GB-1.07 · Код завершения](/lab/youtube/gb/gb-1-07/ru), [GB-1.08 · Тесты](/lab/youtube/gb/gb-1-08/ru): форматирование, `echo $?`, результат теста.
+
+Код запускается в [папке урока](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-05-ci). Нужны собственный `go.mod`, Docker и Postgres; Playground такого окружения не предоставляет.
+
+**Результаты CI на этой странице получены вне GitHub.** Репозиторий не создавался, workflow не отправлялся. `ci-yerel.sh` воспроизвёл шаги в локальном Docker.
+
+Для следующих команд зафиксируйте версию Go и состояние cgo на хосте:
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+Эксперименты с PR выполняйте во временных копиях. Удалите из каждой `solution/` и `ci_test.go`: они не входят в этап видео. Наложите содержимое `_video/pr1/` или `_video/pr2/` на копию. **Не удаляйте `ci_test.go` из исходной папки:** это проверка задания.
+
+В локальном скрипте я дал кэш-томам префикс `gb805-docs-sol-`, образу — тег `gb805-docs-sol:ci`. Тестовая база использовала свободный порт хоста. Список релизов Go получен с go.dev и сохранён локально; toolchain и модули тоже заранее помещены в кэш. Команды проверок не менялись. Далее `ci.log` — полностью сохранённые stdout/stderr команды `./ci-yerel.sh` соответствующего этапа. `sed -n` печатает только выбранные строки; `1,7p` — строки 1–7, `/текст/,+2p` — совпавшая строка и две следующие.
+
+Вопрос из GB-8.04: почему `go mod download` стоит перед общим `COPY . .`?
+
+**A)** образ меньше · **B)** слой модулей используется повторно · **C)** меняется компилятор Go
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Пока `go.mod` и `go.sum` не меняются, слой модулей берётся из кэша. **A** путает порядок слоёв с размером; для **C** нет основания.
+
+</details>
+
+## Workflow: шаги в репозитории
+
+**CI** (continuous integration) автоматически выполняет проверки. Для GitHub Actions файл находится в `.github/workflows/ci.yml` в **корне** репозитория. Внутри вложенной папки урока он сам не запускается.
+
+Новый раннер → здоровая служба Postgres → checkout → Go и кэш → проверки.
+
+| Job | Шаги | При ошибке |
+|---|---|---|
+| `test` | gofmt → vet → race-тесты → govulncheck | следующие обычные шаги этого job пропускаются |
+| `docker` | checkout → сборка образа | результат независим от `test` |
+
+Между job нет `needs`: GitHub может выполнять их параллельно при наличии раннеров. Полный файл урока:
+
+```yaml filename=".github/workflows/ci.yml" showLineNumbers
+# bozor CI (GB-8.05): har push va pull request'da toza mashinada tekshiruvlar.
+# GitHub faqat repo ildizidagi .github/workflows/ papkasini oʻqiydi: kurs repo'sining ichida bu fayl
+# ishga tushmaydi. Oʻz repo'ngizda ishlatish uchun shu papkani repo ildiziga koʻchiring (README).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: bozor
+          POSTGRES_PASSWORD: bozor-ci
+          POSTGRES_DB: bozor
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgres://bozor:bozor-ci@localhost:5432/bozor
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache-dependency-path: go.sum
+      - name: gofmt
+        run: gofmt -l . && test -z "$(gofmt -l .)"
+      - name: go vet
+        run: go vet ./...
+      - name: go test -race
+        run: go test -race ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: docker build
+        run: docker build -t bozor:ci .
+```
+
+Что делают строки:
+
+| Строки | Значение |
+|---|---|
+| 1–4 | комментарии; `name: ci` — имя на странице Actions |
+| 6–9 | `on`: push в main; стандартные события `pull_request` — открытие, повторное открытие, новый commit (`synchronize`) |
+| 11–12 | `permissions: contents: read`: чтение содержимого репозитория; остальные настраиваемые права токена — `none` |
+| 14–16 | `jobs`, имя `test`, тип раннера `runs-on` |
+| 17–29 | сервис Postgres и проверка готовности |
+| 30–31 | `DATABASE_URL` тестовой базы для каждого шага |
+| 32–38 | список `steps`, checkout, setup-go и настройки `with` |
+| 39–46 | `name` — имя шага в логе; `run` — команда shell |
+| 48–53 | независимый Docker job; `-t` — тег образа, `.` — текущий контекст сборки |
+
+Отступы задают структуру YAML; `-` — элемент списка, `[main]` — однострочный список. `uses: владелец/repo@SHA` вызывает готовый action. `run` выполняет команду на раннере. На 2026-11-30 `ubuntu-latest` выбирает Ubuntu 26.04; позднее значение тега может измениться.
+
+`push.branches` не ограничивает целевую ветку PR. Workflow запускается не при любом событии PR: у `pull_request` три стандартных события. Есть ограничения для конфликтов слияния и подтверждения запусков из fork.
+
+## SHA action и кэш Go
+
+40-символьный commit SHA после `@` выбирает точный код action. Тег `@v7` может переместиться на другой commit. `# v7.0.1` — комментарий для человека.
+
+В атаке на tj-actions/changed-files в марте 2025 года вредоносный action выводил секреты в CI-логи. Фиксация SHA защищает от перемещения тега; доверие к самому коду проверяют отдельно.
+
+`actions/checkout` получает код репозитория. `actions/setup-go` подготавливает версию Go. `go-version-file: go.mod` читает директиву `go`, если в файле нет `toolchain`. Кеш включён по умолчанию: можно сохранять и восстанавливать модули и результаты сборки. `cache-dependency-path: go.sum` добавляет хеш этого файла в ключ.
+
+Чистый раннер не означает отсутствие кэша. Результат теста из кэша может иметь пометку `(cached)`. Но кэш не заменяет проверку корректности.
+
+`check-latest: true` выбирает новейший подходящий patch для `go 1.27`, как локальный скрипт; при этом запуске выбран 1.27.4. Точная строка `go 1.27.3` по-прежнему выбирает этот patch.
+
+## Окружение для Postgres и race detector
+
+`services.postgres` создаёт **сервисный контейнер** рядом с test job. `POSTGRES_USER`, `POSTGRES_DB` и демонстрационный пароль относятся только к временной CI-базе. Это не production-данные.
+
+`5432:5432` означает порт раннера → порт контейнера. Job работает на раннере, поэтому `DATABASE_URL` содержит `localhost:5432`. Если сам job работает в контейнере, адресация отличается.
+
+`options: >-` объединяет строки в одну и убирает завершающий перевод строки. `--health-cmd pg_isready` проверяет готовность. Интервал — `2s`; `--health-retries 30` ограничивает последовательные неудачные проверки, а не общее число проверок. Раннер ждёт здорового состояния службы.
+
+`pgtest.New` создаёт отдельную схему для каждого теста, применяет все миграции goose и seed. При выполнении тестов проверяется и применение миграций к пустой схеме. Успешные результаты тестов могут прийти из кеша; `-count=1` заставляет выполнить тесты заново. Это не проверка всех обновлений с существующими production-данными.
+
+В Linux race detector требует **cgo** и C-компилятор. На этом хосте `CGO_ENABLED=0`, gcc отсутствует. Что сделает первая команда?
+
+**A)** запустит тесты · **B)** остановится, потребовав cgo · **C)** ошибка Postgres
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Тесты ещё не выполнялись. **A** забывает требование cgo; до подключения к базе для **C** дело не дошло.
+
+</details>
+
+```console
+$ go test -race ./cmd/api
+go: -race requires cgo; enable cgo by setting CGO_ENABLED=1
+```
+
+```console
+$ CGO_ENABLED=1 go test -race ./cmd/api
+# runtime/cgo
+cgo: C compiler "gcc" not found: exec: "gcc": executable file not found in $PATH
+FAIL	github.com/abdurahmon27/bozor/cmd/api [build failed]
+FAIL
+```
+
+Во второй команде `CGO_ENABLED=1` действует только для этого запуска. `# runtime/cgo` — пакет, сборка которого упала. *C compiler … not found* — C-компилятор не найден; `[build failed]` — тестовый binary не собран.
+
+Локальный `ci-yerel.sh` заменяет раннер контейнером `buildpack-deps:resolute` с gcc. Он разделяет сеть контейнера Postgres, поэтому работает `localhost:5432`. Go и кэш сохраняются в томах; строки `run:` читаются из YAML и выполняются через `bash -e`.
+
+Это не полный эмулятор GitHub: он понимает только однострочный `run`, checkout и setup-go в форме урока. Локально job выполняются последовательно. Страница PR, защита ветки и настоящие логи action/cache в этом эксперименте не проверялись.
+
+## Первый PR: обычный тест зелёный, race-тест красный
+
+Полный новый файл из копии `pr1`:
+
+```go filename="_video/pr1/cmd/api/stats.go" showLineNumbers
+package main
+
+import "net/http"
+
+// stats — server ishga tushgandan beri kelgan soʻrovlar soni.
+type stats struct {
+	requests int64
+}
+
+// count — middleware: har soʻrovda sanagichni bittaga oshiradi.
+func (s *stats) count(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.requests++
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+| Строка | Код | Что делает |
+|---|---|---|
+| 1 | `package main` | добавляет файл в пакет программы API |
+| 3 | `import "net/http"` | получает handler и HTTP-типы |
+| 5–8 | комментарий, `type stats struct` | `requests int64` хранит число запросов; начальное значение 0 |
+| 10–11 | комментарий, `func (s *stats) count` | pointer receiver работает с исходным счётчиком; принимает `next` и возвращает handler |
+| 12 | `http.HandlerFunc(func(...))` | превращает анонимную функцию в handler; `w` — ответ, `r` — запрос |
+| 13 | `s.requests++` | чтение → прибавление единицы → запись; синхронизации нет |
+| 14 | `next.ServeHTTP(w, r)` | передаёт запрос следующему handler |
+| 15–16 | `})`, `}` | закрывают функцию, вызов и метод |
+
+`TestCountParallel` вызывает handler из 50 goroutine. Первая версия проверяет только код ответа, без проверки потерянных прибавлений.
+
+| Очередь | Goroutine A | Goroutine B | `requests` |
+|---|---|---|---|
+| 1 | прочитала 0 | | 0 |
+| 2 | | прочитала 0 | 0 |
+| 3 | записала 1 | | 1 |
+| 4 | | записала 1 | 1 |
+
+Это один возможный вариант потерянного обновления. Код с data race не гарантирует точный итог. Успех обычного теста не доказывает отсутствие race.
+
+**A)** обычный тест упадёт · **B)** может пройти · **C)** компилятор запрещает `++`
+
+<details>
+<summary>Ответ</summary>
+
+**B.** При правильном коде ответа тест зелёный. **A** предполагает, что любая race нарушает assertion; **C** неверно: `++` разрешён в Go.
+
+</details>
+
+```console
+$ go test ./...
+?   	github.com/abdurahmon27/bozor	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/api	3.981s
+ok  	github.com/abdurahmon27/bozor/internal/password	0.245s
+?   	github.com/abdurahmon27/bozor/internal/pgtest	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/store	0.711s
+```
+
+`ok` — тест прошёл; `? … [no test files]` — в пакете нет тестов. В видео `cmd/api` занял 3.236s, в повторном запуске 3.981s: примерно 1.23×. Это не бенчмарк скорости; влияют нагрузка и кэш. Важны результат и отношение при одинаковых условиях, а не отдельное число секунд.
+
+Теперь `./ci-yerel.sh`. Если race-шаг красный, что будет со следующим шагом и Docker job?
+
+**A)** govulncheck пропустится, Docker продолжит · **B)** продолжат все · **C)** Docker тоже пропустится
+
+<details>
+<summary>Ответ</summary>
+
+**A.** Обычный следующий шаг выполняется после успешных предыдущих. **B** забывает условие внутри job; **C** предполагает отсутствующую зависимость между job.
+
+</details>
+
+```console
+$ sed -n '1,8p;/Previous write at/,+2p;/--- FAIL: TestCountParallel/,+1p;/^docker:/p' ci.log
+test: postgres:18-alpine sogʻlom · go1.27.4 (go.mod: go 1.27)
+test: ✅ gofmt  ✅ go vet  ❌ go test -race  ⏭️ govulncheck
+  | ?   	github.com/abdurahmon27/bozor	[no test files]
+  | ==================
+  | WARNING: DATA RACE
+  | Read at 0x00c000018cb8 by goroutine 1113:
+  |   github.com/abdurahmon27/bozor/cmd/api.(*stats).count.func1()
+  |       /work/cmd/api/stats.go:13 +0x51
+  | Previous write at 0x00c000018cb8 by goroutine 1112:
+  |   github.com/abdurahmon27/bozor/cmd/api.(*stats).count.func1()
+  |       /work/cmd/api/stats.go:13 +0x64
+  | Previous write at 0x00c000018cb8 by goroutine 1127:
+  |   github.com/abdurahmon27/bozor/cmd/api.(*stats).count.func1()
+  |       /work/cmd/api/stats.go:13 +0x64
+  | --- FAIL: TestCountParallel (0.00s)
+  |     testing.go:1867: race detected during execution of test
+docker: ✅ docker build
+```
+
+`Read at` и `Previous write at` относятся к одному адресу. `stats.go:13` — несинхронизированный `++`. `count.func1` — анонимная функция внутри count. `/work` — папка контейнера; `+0x…` — смещение машинного кода внутри функции. Номера goroutine и адреса меняются между запусками.
+
+`race detected during execution of test` — race обнаружена во время теста. Детектор наблюдает только выполненные пути; зелёный результат не исключает все возможные race.
+
+## Второй PR: копирование атомарного значения
+
+Исправление из GB-7.05: `atomic.Int64` и `Add(1)`. Но новый метод `Requests` для логирования получил value receiver:
+
+```go filename="_video/pr2/cmd/api/stats.go" showLineNumbers
+package main
+
+import (
+	"net/http"
+	"sync/atomic"
+)
+
+// stats — server ishga tushgandan beri kelgan soʻrovlar soni.
+type stats struct {
+	requests atomic.Int64
+}
+
+// count — middleware: har soʻrovda sanagichni bittaga oshiradi.
+func (s *stats) count(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.requests.Add(1)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Requests — hozirgacha kelgan soʻrovlar soni.
+func (s stats) Requests() int64 {
+	return s.requests.Load()
+}
+```
+
+Новые строки 3–6 импортируют `sync/atomic`. Строка 10 меняет тип `requests`; строка 16 выполняет атомарное прибавление `Add(1)`. Строка 22 копирует весь `stats`; строка 23 читает через `Load()`.
+
+`atomic.Int64` нельзя копировать после первого использования. Маркер `noCopy` помогает vet находить такие копии; это не блокировка во время выполнения. `Load()` не отменяет предшествующее копирование.
+
+Обычный `go test` прошёл и на этом этапе. Он запускает 11 наиболее надёжных проверок vet; `copylocks` среди них нет. Отдельный `go vet ./...` её выполняет.
+
+Предскажите результат `./ci-yerel.sh test`:
+
+**A)** всё зелёное · **B)** vet красный, следующие шаги пропущены · **C)** красный только race
+
+<details>
+<summary>Ответ</summary>
+
+**B.** **A** приравнивает `go test` к полному vet. До **C** выполнение не дойдёт: vet стоит раньше.
+
+</details>
+
+```console
+$ ./ci-yerel.sh test
+test: postgres:18-alpine sogʻlom · go1.27.4 (go.mod: go 1.27)
+test: ✅ gofmt  ❌ go vet  ⏭️ go test -race  ⏭️ govulncheck
+  | cmd/api/stats.go:22:9: Requests passes lock by value: github.com/abdurahmon27/bozor/cmd/api.stats contains sync/atomic.Int64 contains sync/atomic.noCopy
+```
+
+`stats.go:22:9` — файл, строка, столбец. *Requests passes lock by value* — Requests копирует значение, которое копировать не следует. Цепочка `contains` показывает `stats → atomic.Int64 → noCopy`.
+
+Полный исправленный файл:
+
+```go filename="cmd/api/stats.go" showLineNumbers
+package main
+
+// Soʻrovlar sanagichi (GB-8.05: jamoadoshning PR'i). Birinchi variantda `requests int64` va `s.requests++` edi:
+// soʻrovlar alohida goroutine'larda ishlaydi, ++ esa oʻqish va yozish — data race. Laptop'da `go test` oʻtdi,
+// CI'dagi `go test -race` uni topdi. Tuzatish: atomic.Int64 (GB-7.05). Requests'ning receiver'i pointer:
+// qiymat receiver struct'ni nusxalaydi, atomic.Int64 esa nusxalanmasligi kerak (go vet copylocks).
+
+import (
+	"net/http"
+	"sync/atomic"
+)
+
+// stats — server ishga tushgandan beri kelgan soʻrovlar soni.
+type stats struct {
+	requests atomic.Int64
+}
+
+// count — middleware: har soʻrovda sanagichni bittaga oshiradi.
+func (s *stats) count(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.requests.Add(1)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Requests — hozirgacha kelgan soʻrovlar soni.
+func (s *stats) Requests() int64 {
+	return s.requests.Load()
+}
+```
+
+В строке 27 pointer receiver `*stats` получает адрес исходного значения. `Add` и `Load` работают с одним атомарным значением.
+
+В API `var stat stats` создаёт один счётчик. `srv.Handler = stat.count(srv.Handler)` ставит его снаружи цепочки middleware. Лог после завершения записывает `stat.Requests()` в атрибут `requests`. Теперь шаги должны пройти:
+
+```console
+$ grep -n 'Requests()' cmd/api/stats.go
+27:func (s *stats) Requests() int64 {
+```
+
+```console
+$ ./ci-yerel.sh
+test: postgres:18-alpine sogʻlom · go1.27.4 (go.mod: go 1.27)
+test: ✅ gofmt  ✅ go vet  ✅ go test -race  ✅ govulncheck
+docker: ✅ docker build
+```
+
+## Красный статус и правило слияния
+
+Красный job в GitHub сам по себе не запрещает merge. В Settings репозитория задайте для main branch protection или ruleset. Выберите `test` и `docker` как **обязательные проверки** (required status checks).
+
+| Состояние | Только workflow | Есть и обязательные проверки |
+|---|---|---|
+| test красный, docker зелёный | ошибка видна | слияние, к которому применяется правило, заблокировано |
+| оба зелёные | проверки прошли | merge возможен после остальных review и правил |
+
+Права bypass и другие правила репозитория тоже влияют на результат. Здесь правило объяснено; настройки GitHub не менялись. Docker job собирает образ, без deploy.
+
+## govulncheck краснеет без изменений кода
+
+`go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...` фиксирует версию анализатора кода. База уязвимостей обновляется отдельно. `./...` означает все пакеты текущего модуля; инструмент проверяет их и стандартную библиотеку используемого Go.
+
+В копии `vuln` изменена только строка `go.mod` на `go 1.27.3`. Локальный скрипт получает именно эту версию Go. Что произойдёт?
+
+**A)** код прежний, всё зелёное · **B)** возможна уязвимость стандартной библиотеки · **C)** проверяется только pgx
+
+<details>
+<summary>Ответ</summary>
+
+**B.** **A** не учитывает базу инструмента и версию Go. **C** неверно: проверяется и стандартная библиотека.
+
+</details>
+
+```console
+$ sed -n '1,3p;5,11p;/#7:/p;/Your code is affected/p;/exit status/p' ci.log
+test: postgres:18-alpine sogʻlom · go1.27.3 (go.mod: go 1.27.3)
+test: ✅ gofmt  ✅ go vet  ✅ go test -race  ❌ govulncheck
+  | === Symbol Results ===
+  | Vulnerability #1: GO-2026-6859
+  |     HTTP/1 server crash due to MaxBytesReader header race in net/http
+  |   More info: https://pkg.go.dev/vuln/GO-2026-6859
+  |   Standard library
+  |     Found in: net/http@go1.27.3
+  |     Fixed in: net/http@go1.27.4
+  |     Example traces found:
+  |       #7: cmd/api/main.go:113:40: api.run calls http.Server.ListenAndServe
+  | Your code is affected by 1 vulnerability from the Go standard library.
+  | exit status 3
+```
+
+GO-2026-6859 опубликована 2026-11-11. `Found in` показывает обнаруженную версию, `Fixed in` — исправленную. Go 1.27.3 затронут; в 1.27.4 исправлено.
+
+Проблема: если HTTP/1 handler читает body параллельно с записью response header, превышение лимита `MaxBytesReader` может вызвать несинхронизированную запись заголовка и panic сервера.
+
+`api.run calls http.Server.ListenAndServe` — статический путь вызовов. Он показывает достижимость symbol, но не доказывает выполнение всех условий уязвимости на сервере. Отчёт govulncheck требует внимания: обновляем toolchain.
+
+`exit status 3` — состояние affected у govulncheck. Его печатает `go run`; внешняя команда `go run` при этом завершается с кодом 1. Для CI существенно, что оба кода ненулевые.
+
+В копии с восстановленным `go 1.27` локальный скрипт выбрал 1.27.4:
+
+```console
+$ grep -n '^go ' go.mod
+3:go 1.27
+```
+
+```console
+$ ./ci-yerel.sh test
+test: postgres:18-alpine sogʻlom · go1.27.4 (go.mod: go 1.27)
+test: ✅ gofmt  ✅ go vet  ✅ go test -race  ✅ govulncheck
+```
+
+`grep -n` добавляет номер строки; `^go ` выбирает `go ` в начале строки. Еженедельный `schedule` помогает находить новые уязвимости до следующего commit. Его добавите в задании.
+
+## Частые ошибки
+
+**1. Считать, что имя файла от `gofmt -l` делает шаг красным.** В копии `format` два таба в `cmd/api/stats.go` заменены двумя пробелами:
+
+```go
+  s.requests.Add(1)
+```
+
+`-l` выводит имя неформатированного файла. Какой код выхода будет при правильном синтаксисе и неверном формате?
+
+**A)** 0 · **B)** 1 · **C)** 2
+
+<details>
+<summary>Ответ</summary>
+
+**A.** Список успешно получен. **B/C** путают отличие форматирования с ошибкой команды. При ошибке синтаксиса или чтения файла gofmt может вернуть ненулевой код.
+
+</details>
+
+```console
+$ gofmt -l .; echo $?
+cmd/api/stats.go
+0
+```
+
+```console
+$ test -z "$(gofmt -l .)"; echo $?
+1
+```
+
+```console
+$ grep -n 'gofmt -l' .github/workflows/ci.yml
+40:        run: gofmt -l . && test -z "$(gofmt -l .)"
+```
+
+`;` выполняет следующую команду независимо от результата предыдущей. `echo $?` показывает предыдущий код выхода. `$(gofmt -l .)` подставляет текст вывода; кавычки сохраняют его одним аргументом. `test -z` возвращает 0 для пустой строки и 1 для непустой.
+
+Workflow сначала выводит имена файлов, а через `&&` выполняет `test` только после успеха первой команды. Исправление формата — `gofmt -w cmd/api/stats.go`; `-w` записывает файл.
+
+**2. Копировать struct с атомарным полем.** Сообщение и исправление показаны во втором PR: `(s *stats)` вместо `(s stats)`. Удаление `noCopy` или отключение vet не исправляет код.
+
+**3. Принимать проверку задания за ошибку видео.** `go test . -run CI` в исходном starter падает с тремя понятными ошибками:
+
+`task.log` — сохранённый вывод `go test . -run CI`. Следующая команда `sed` удаляет только пустые строки; `d` означает удаление.
+
+```console
+$ sed '/^[[:space:]]*$/d' task.log
+--- FAIL: TestCIStaticcheck (0.00s)
+    ci_test.go:65: ci.yml'da staticcheck qadami yoʻq (TASK.md, 1-qadam).
+          kutilgan: run: go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
+--- FAIL: TestCIStaticcheckST1012 (0.01s)
+    ci_test.go:87: cmd/api/log_test.go: «var leak» — staticcheck ST1012: xato oʻzgaruvchisining nomi errFoo shaklida boʻlsin (TASK.md, 1-qadam)
+--- FAIL: TestCISchedule (0.00s)
+    ci_test.go:101: on: boʻlimida schedule yoʻq (TASK.md, 2-qadam).
+          hozir on:
+          push:
+            branches: [main]
+          pull_request:
+FAIL
+FAIL	github.com/abdurahmon27/bozor	0.009s
+FAIL
+```
+
+`ci_test.go:65`, `:87`, `:101` указывают на недостающие части задания: нет staticcheck, неверное имя переменной ошибки, нет `schedule`. В исходной папке сохраните этот файл. До завершения задания полный workflow тоже упадёт на этих тестах в race-шаге.
+
+## Проверьте себя
+
+**1.** Почему race detector не запустился на хосте, но работал в локальном раннере?
+
+<details>
+<summary>Ответ</summary>
+
+На хосте cgo выключен и нет gcc. В Linux race detector требует и cgo, и C-компилятор. В контейнере раннера компилятор есть.
+
+</details>
+
+**2.** Зачем фиксировать action полным SHA?
+
+<details>
+<summary>Ответ</summary>
+
+Тег может переместиться на другой commit; SHA выбирает точный commit. Это не отменяет проверку выбранного кода.
+
+</details>
+
+**3.** Из GB-8.02: какое поле связывает строки лога одного запроса?
+
+<details>
+<summary>Ответ</summary>
+
+`request_id`: middleware `requestID` прикрепляет его к logger через `logger.With`.
+
+</details>
+
+**4.** Что выведет `test -z "$(gofmt -l .)"; echo $?` при неверном формате? **A)** 0 · **B)** 1 · **C)** имя файла
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Имя файла остаётся внутри подстановки; строка непустая, поэтому `test` возвращает 1. **A** — для пустой строки; **C** эта команда на экран не выводит.
+
+</details>
+
+**5.** Доказывает ли зелёный Docker job успех test job?
+
+<details>
+<summary>Ответ</summary>
+
+Нет. Job независимы. В защите main сделайте обязательными оба результата.
+
+</details>
+
+## Домашнее задание
+
+Задание находится в [папке урока](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-05-ci), требования — в [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-05-ci/TASK.md). Ответ: [solution/](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-05-ci/solution).
+
+- 🟢 Между `go vet` и `go test -race` добавьте staticcheck с точной версией. Запустите локально и исправьте реальную находку ST1012.
+- 🟡 Добавьте в `on` еженедельный `schedule`, например в понедельник в 03:00 UTC.
+
+`go test . -run CI` не требует Postgres и Docker. Интернет не нужен, если Go и модули уже есть в кеше. Не меняйте `ci_test.go`. Полным тестам API нужен настоящий Postgres. `./ci-yerel.sh` сам создаёт службы; для локального `go test ./...` дайте отдельную тестовую базу и `DATABASE_URL`.
+
+Результат копии с добавленным staticcheck, но ещё не исправленным именем:
+
+```console
+$ sed -n '1,2p;/ST1012/p;/exit status/p' ci.log
+test: postgres:18-alpine sogʻlom · go1.27.4 (go.mod: go 1.27)
+test: ✅ gofmt  ✅ go vet  ❌ staticcheck  ⏭️ go test -race  ⏭️ govulncheck
+  | cmd/api/log_test.go:38:5: error var leak should have name of the form errFoo (ST1012)
+  | exit status 1
+```
+
+<details>
+<summary>Ответ</summary>
+
+Шаг staticcheck:
+
+```yaml
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
+```
+
+Релиз `2026.2.2` соответствует версии Go-модуля `v0.8.2`. ST1012 требует для пакетной переменной ошибки имя вида `errFoo`. Замените `leak` и все его использования в `cmd/api/log_test.go` на `errLeak`.
+
+Расписание:
+
+```yaml
+  schedule:
+    - cron: "0 3 * * 1"
+```
+
+Пять полей: минута, час, день месяца, месяц, день недели. `*` — любое значение; `1` — понедельник. Время по умолчанию UTC. При нагрузке GitHub может задержать запуск; в public repo после 60 дней без активности schedule отключается. Расписание запускает workflow из default branch. Локальный скрипт не ждёт cron и не проверяет его: выполняет только шаги.
+
+</details>
+
+Проверка в папке ответа и полный локальный workflow:
+
+```console
+$ go test . -run CI
+ok  	github.com/abdurahmon27/bozor	0.006s
+```
+
+```console
+$ ./ci-yerel.sh
+test: postgres:18-alpine sogʻlom · go1.27.4 (go.mod: go 1.27)
+test: ✅ gofmt  ✅ go vet  ✅ staticcheck  ✅ go test -race  ✅ govulncheck
+docker: ✅ docker build
+```
+
+```console
+$ go test ./...
+ok  	github.com/abdurahmon27/bozor	0.004s
+ok  	github.com/abdurahmon27/bozor/cmd/api	3.988s
+ok  	github.com/abdurahmon27/bozor/internal/password	0.232s
+?   	github.com/abdurahmon27/bozor/internal/pgtest	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/store	0.900s
+```
+
+Дальнейшие рабочие настройки: `timeout-minutes` для job, `concurrency` для отмены старого run, `persist-credentials: false` для checkout. Начиная с Go 1.24 инструментами можно управлять через директиву `tool`. В основное задание этого урока они не входят.
+
+Следующий урок: [GB-8.06 · VPS, Caddy и HTTPS](/lab/youtube/gb/gb-8-06/ru).
+
+## Источники
+
+- GitHub: [Understanding GitHub Actions](https://docs.github.com/en/actions/get-started/understand-github-actions), [Workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax), [pull_request events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request), [schedule](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+- GitHub: [GITHUB_TOKEN permissions](https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/controlling-permissions-for-github_token), [Security hardening](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions#using-third-party-actions), [PostgreSQL service containers](https://docs.github.com/en/actions/tutorials/use-containerized-services/create-postgresql-service-containers), [Required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+- Actions: [runner-images](https://github.com/actions/runner-images), [setup-go v7.1.0](https://github.com/actions/setup-go/tree/v7.1.0), [setup-go: version selection](https://github.com/actions/setup-go/blob/v7.1.0/docs/advanced-usage.md#check-latest-version), [checkout v7.0.1](https://github.com/actions/checkout/releases/tag/v7.0.1).
+- CISA: [tj-actions/changed-files, CVE-2025-30066](https://www.cisa.gov/news-events/alerts/2025/03/18/supply-chain-compromise-third-party-tj-actionschanged-files-cve-2025-30066-and-reviewdogaction).
+- Go: [Data Race Detector](https://go.dev/doc/articles/race_detector), [Requirements](https://go.dev/doc/articles/race_detector#Requirements), [Memory Model](https://go.dev/ref/mem), [Go 1.20: cgo](https://go.dev/doc/go1.20#cgo), [atomic.Int64](https://pkg.go.dev/sync/atomic#Int64), [copylock](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/copylock), [go test](https://pkg.go.dev/cmd/go#hdr-Test_packages), [go run](https://pkg.go.dev/cmd/go#hdr-Compile_and_run_Go_program), [gofmt](https://pkg.go.dev/cmd/gofmt), [slog.Logger.With](https://pkg.go.dev/log/slog#Logger.With).
+- Go: [Vulnerability management](https://go.dev/doc/security/vuln/), [govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck), [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859), [advisory JSON](https://vuln.go.dev/ID/GO-2026-6859.json).
+- [Staticcheck ST1012](https://staticcheck.dev/docs/checks/#ST1012), [Bash command substitution](https://www.gnu.org/software/bash/manual/bash.html#Command-Substitution), [Docker build cache](https://docs.docker.com/build/cache/optimize/), [act](https://github.com/nektos/act).
+- [README / ci-yerel.sh](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-05-ci), [_video](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-05-ci/_video).
+- [setup-go cache](https://github.com/actions/setup-go/tree/v7.1.0#caching-dependency-files-and-build-outputs), [Postgres: runner](https://docs.github.com/en/actions/tutorials/use-containerized-services/create-postgresql-service-containers#running-jobs-directly-on-the-runner-machine), [jobs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobs), [steps](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idsteps), [race report](https://go.dev/doc/articles/race_detector#Report_Format).
+
+Результаты: `go1.27.4 linux/amd64`, 2026-11-30; на хосте `CGO_ENABLED=0`, кроме одного намеренного показа ошибки cgo. Race-шаги выполнялись в локальном контейнере раннера с gcc. Эксперимент с уязвимостью использует Go 1.27.3; Docker 29.8.1, govulncheck v1.10.0, staticcheck 2026.2.2. База уязвимостей получена в день повторного запуска. Все выводы выше получены повторно; 3.236s из видео — историческая цитата.
+
+## Видео и код
+
+▶️ Видео скоро выйдет. Эта страница объясняет урок полностью, ждать видео не обязательно.
+
+💻 [Код и ответы к домашнему заданию на GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-05-ci)
+
+---
+
+← Предыдущий урок: [GB-8.04](/lab/youtube/gb/gb-8-04/ru) · Следующий урок: [GB-8.06](/lab/youtube/gb/gb-8-06/ru) → · [Все уроки](/lab/youtube/gb)
+
+</div>

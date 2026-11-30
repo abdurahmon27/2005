@@ -1,0 +1,1148 @@
+---
+title: "Restore, not just backup: pg_dump and a restore drill"
+date: "2026/11/30"
+description: "Restore a Postgres backup onto an empty server, find missing roles, verify with Go, and automate nightly backups."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-8-07/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-8-07"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-8-07/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-8-07/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-8-07"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-8-07) · [Русский](/lab/youtube/gb/gb-8-07/ru) · **English**  
+Lesson GB-8.07 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-8-07) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-07-zaxira-tiklash)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Bozor's orders live in a volume on one disk. If that disk fails, can your backup file get the application running again?
+
+**One idea:** having a backup file is insufficient. Restore it onto an empty server and check the data and application.
+
+After this lesson, you will:
+
+- export a database as plain SQL and a compressed archive;
+- identify a partial restore caused by a missing Postgres role and control it with `pg_restore -1`;
+- verify the restore through counts, a known order, and the API, and measure its duration;
+- produce dated backups with a script and a systemd timer.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| backup and archive format | a saved copy for reconstructing a database; here SQL or a custom archive | backup, archive format |
+| restore drill | restoring a copy onto an empty server and checking the result in practice | restore drill |
+| verification and automation | checking the restored database through the application and taking scheduled backups | verification, automation |
+
+`cmd/tekshir` is a Go program that reads the state of two databases. A **systemd timer** is a unit that starts a service on a schedule.
+
+## Before you start
+
+- [GB-8.06 · VPS, systemd or Docker, Caddy and HTTPS](/lab/youtube/gb/gb-8-06/en) is the preceding track lesson; this local drill needs no VPS.
+- [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04/en), [GB-5.02 · Postgres and Compose](/lab/youtube/gb/gb-5-02/en): services, ports, named volumes, `exec -T`.
+- [GB-8.01 · Configuration](/lab/youtube/gb/gb-8-01/en), [GB-8.02 · Logging](/lab/youtube/gb/gb-8-02/en), [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03/en): `.env`, exit codes, the API binary, and systemd.
+- [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03/en), [GB-5.04 · JOIN and grouping](/lab/youtube/gb/gb-5-04/en): tables, `count`, `sum`, `GROUP BY`.
+- [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.06 · Migrations](/lab/youtube/gb/gb-5-06/en), [GB-5.07 · Transactions](/lab/youtube/gb/gb-5-07/en), [GB-5.08 · Isolation](/lab/youtube/gb/gb-5-08/en): pools, `Scan`, goose versions, queries within one transaction.
+- [GB-4.08 · Catalog API](/lab/youtube/gb/gb-4-08/en), [GB-4.02 · curl](/lab/youtube/gb/gb-4-02/en): retrieving a product over HTTP.
+- [GB-3.06 · Atomic saving](/lab/youtube/gb/gb-3-06/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en), [GB-2.08 · Errors](/lab/youtube/gb/gb-2-08/en), [GB-2.07 · io.Writer](/lab/youtube/gb/gb-2-07/en), [GB-2.06 · Packages](/lab/youtube/gb/gb-2-06/en).
+- [GB-2.01 · Slices](/lab/youtube/gb/gb-2-01/en), [GB-2.02 · Maps](/lab/youtube/gb/gb-2-02/en), [GB-2.03 · Structs](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en): `append`, `v, ok`, fields, and `&`.
+- [GB-1.01 · Building](/lab/youtube/gb/gb-1-01/en), [GB-1.02 · Values](/lab/youtube/gb/gb-1-02/en), [GB-1.03 · Money](/lab/youtube/gb/gb-1-03/en), [GB-1.04 · Formatting](/lab/youtube/gb/gb-1-04/en), [GB-1.05 · Conditions](/lab/youtube/gb/gb-1-05/en), [GB-1.06 · for](/lab/youtube/gb/gb-1-06/en), [GB-1.07 · Errors](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en).
+
+The [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-07-zaxira-tiklash) is `lessons/gb-8-07-zaxira-tiklash`.
+Run the commands in a separate copy. You need Docker, Compose, Go 1.27.4, and goose; this lab cannot run in the Go Playground.
+
+For this page's rerun, the copy's Compose project name was set to `gb807-docs-tmh__fhf`.
+The host ports are `15987` for `db`, `16987` for `tiklash`, and `18987` for the API; check they are free.
+The course ports are `5587`, `5687`, and `8797`, respectively; change the copy's `compose.yaml` and `.env` URL ports together.
+Each service has its own volume; do not remove another project's volume.
+
+```bash
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4
+cp .env.example .env
+```
+
+In both URLs in `.env`, use role `bozor` and database `bozor`. Replace both `PAROL` placeholders with the configured `db` lab password.
+The restored role's password comes from the backup; it can differ from the `tiklash` service's administrator password.
+Keep passwords out of the page, logs, and git.
+
+```bash
+set -a; . ./.env; set +a
+```
+
+`set -a` exports the loaded values to the environment; `.` reads the file in this shell; `set +a` disables that mode.
+`CGO_ENABLED=0` removes the need for a C compiler here. `GOTOOLCHAIN` selects the Go version used for the measurements.
+
+**Recall:** what does `docker compose down -v` do to a named volume?
+**A)** keeps it · **B)** removes it too · **C)** stops only the API.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `down` removes containers and keeps named volumes. `down -v` also removes this project's named volumes.
+External volumes are an exception. The data cannot be recovered without a separate backup.
+
+</details>
+
+## Two separate Postgres servers
+
+`db` is the server running bozor. `tiklash` is a new server with only the default administrative `postgres` role.
+A **Postgres role** is a server identity with privileges; the `LOGIN` attribute allows connections under that name.
+It is separate from the application's `users.role` field.
+
+| State | `db` | `tiklash` |
+|---|---|---|
+| initially | `bozor` role and database | `postgres` role, no `bozor` |
+| storage | `pgdata` | `tiklashdata` |
+| host port in the copy | `15987` | `16987` |
+
+Compose's `PGUSER` sets the connection role for clients inside the container.
+On a new image without `POSTGRES_USER`, the initial administrator is `postgres`.
+The `postgres:18-alpine` image provided PostgreSQL 18.7 for this rerun.
+
+```console
+$ docker compose up -d --wait db tiklash
+ Container gb807-docs-tmh__fhf-tiklash-1 Running 
+ Container gb807-docs-tmh__fhf-db-1 Running 
+ Container gb807-docs-tmh__fhf-tiklash-1 Waiting 
+ Container gb807-docs-tmh__fhf-db-1 Waiting 
+ Container gb807-docs-tmh__fhf-db-1 Healthy 
+ Container gb807-docs-tmh__fhf-tiklash-1 Healthy 
+```
+
+This is the output from checking already running containers. A first start also prints creation and `Started` lines.
+`up -d --wait` starts them in the background and waits for `Healthy`. `Running` means running; `Waiting` means readiness is being checked.
+
+Apply the migration files, then load the synthetic lab data:
+
+```console
+$ GOOSE_DRIVER=postgres GOOSE_DBSTRING=$DATABASE_URL GOOSE_MIGRATION_DIR=migrations goose up
+2026/11/30 10:09:57 OK   00001_products.sql (4.65ms)
+2026/11/30 10:09:57 OK   00002_orders.sql (8.92ms)
+2026/11/30 10:09:57 OK   00003_orders_status.sql (2.19ms)
+2026/11/30 10:09:57 OK   00004_users.sql (4.68ms)
+2026/11/30 10:09:57 OK   00005_sessions.sql (4.81ms)
+2026/11/30 10:09:57 OK   00006_orders_owner.sql (2.99ms)
+2026/11/30 10:09:57 OK   00007_users_role.sql (1.86ms)
+2026/11/30 10:09:57 goose: successfully migrated database to version: 7
+```
+
+```console
+$ docker compose exec -T db psql -f /lab/seed.sql
+TRUNCATE TABLE
+INSERT 0 3
+INSERT 0 4
+ALTER TABLE
+INSERT 0 2
+INSERT 0 4
+```
+
+```console
+$ docker compose exec -T db psql -f /lab/kop.sql
+INSERT 0 200000
+INSERT 0 400000
+```
+
+`GOOSE_DRIVER`, `GOOSE_DBSTRING`, and `GOOSE_MIGRATION_DIR` give goose the driver, address, and migration folder.
+`-f /lab/...` executes a mounted SQL file inside the container. Seed clears existing lab rows; do not run it on a real database.
+`kop.sql` adds 200,000 old orders and 400,000 order items. `INSERT 0 N` reports `N` inserted rows.
+Goose's timings vary between runs.
+
+```console
+$ go build ./cmd/api
+
+```
+
+`go build ./cmd/api` created the `api` binary in this folder and printed nothing.
+
+## pg_dump: SQL and a custom archive
+
+`pg_dump` exports one database's tables, data, and indexes.
+Its consistent export does not stop ordinary reads and writes; schema changes such as `ALTER TABLE` can cause lock waits.
+The [pg_dump documentation](https://www.postgresql.org/docs/18/app-pgdump.html) explains this limitation.
+
+```console
+$ mkdir zaxira
+
+```
+
+```console
+$ docker compose exec -T db pg_dump bozor > zaxira/bozor.sql
+
+```
+
+Both commands completed silently. `>` writes standard output to a file on the host.
+`exec -T db` runs the command inside `db` without allocating a TTY: avoid sending a binary archive through a terminal.
+
+```console
+$ grep -n -e 'CREATE TABLE public.orders' -e 'orders OWNER' -e 'COPY public.orders' zaxira/bozor.sql
+89:CREATE TABLE public.orders (
+98:ALTER TABLE public.orders OWNER TO bozor;
+400221:COPY public.orders (id, note, status, user_id) FROM stdin;
+```
+
+`grep -e` supplies three search patterns; `-n` adds line numbers.
+`CREATE TABLE` creates the structure. `OWNER TO bozor` sets the object's owner.
+Table data follows `COPY ... FROM stdin`. `public` is the schema containing these tables.
+`psql` executes plain SQL; custom format needs `pg_restore`.
+
+```console
+$ docker compose exec -T db pg_dump -Fc bozor > zaxira/bozor.dump
+
+```
+
+`-Fc` means `-F c`, a compressed custom archive. The command printed nothing.
+You can select objects from the archive and change their restore order.
+
+**Predict:** which file is smaller for this data?
+**A)** SQL · **B)** the custom archive · **C)** their sizes are always equal.
+
+<details>
+<summary>Answer</summary>
+
+**B.** This data compresses. Equal size is not guaranteed; the SQL text is larger in this measurement.
+
+</details>
+
+```console
+$ wc -c zaxira/bozor.sql zaxira/bozor.dump
+17954696 zaxira/bozor.sql
+ 3041935 zaxira/bozor.dump
+20996631 total
+```
+
+`wc -c` counts bytes; `total` is the sum.
+
+| Measurement | In the video | In this rerun |
+|---|---|---|
+| SQL | `ls -lh`: `18M` | 17,954,696 bytes |
+| custom | `ls -lh`: `3.0M` | 3,041,935 bytes |
+| SQL/custom | approximately 6 using rounded values | approximately 5.90 |
+
+The video's numbers are quoted from the recording, not new measurements.
+Here `M` in `ls -lh` is a rounded base-1024 size. The one-byte archive difference is immaterial; the size ratio matters.
+
+## Tables restored, but the role is missing
+
+```console
+$ docker compose exec -T tiklash createdb bozor
+
+```
+
+`createdb` created an empty `bozor` database on the new server and printed nothing.
+The archive contains `OWNER TO bozor`, but that role does not exist on the server.
+
+**Predict:** what does ordinary `pg_restore` do?
+**A)** full success, code 0 · **B)** errors, tables remain, code 1 · **C)** no tables remain.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The default mode continues after errors. Other statements can succeed even when ownership changes fail.
+**C** assumes a single transaction; there is no `-1` yet.
+
+</details>
+
+```console
+$ docker compose exec -T tiklash pg_restore -d bozor < zaxira/bozor.dump; echo "kod: $?"
+pg_restore: error: could not execute query: ERROR:  role "bozor" does not exist
+Command was: ALTER TABLE public.goose_db_version OWNER TO bozor;
+
+pg_restore: error: could not execute query: ERROR:  role "bozor" does not exist
+Command was: ALTER TABLE public.order_items OWNER TO bozor;
+
+pg_restore: error: could not execute query: ERROR:  role "bozor" does not exist
+Command was: ALTER TABLE public.orders OWNER TO bozor;
+
+pg_restore: error: could not execute query: ERROR:  role "bozor" does not exist
+Command was: ALTER TABLE public.products OWNER TO bozor;
+
+pg_restore: error: could not execute query: ERROR:  role "bozor" does not exist
+Command was: ALTER TABLE public.sessions OWNER TO bozor;
+
+pg_restore: error: could not execute query: ERROR:  role "bozor" does not exist
+Command was: ALTER TABLE public.users OWNER TO bozor;
+
+pg_restore: warning: errors ignored on restore: 6
+kod: 1
+```
+
+`could not execute query` identifies a failed query. `role ... does not exist` means the intended object owner is missing.
+`Command was` shows the failed SQL; six `ALTER TABLE ... OWNER TO` statements failed.
+`errors ignored on restore: 6` is not success: the process exit code is `1`.
+`; echo "kod: $?"` prints the previous command's code (`kod` means “code”). After `echo`, the shell status is usually `0`; preserve the original status in automation.
+
+```console
+$ docker compose exec -T tiklash psql -d bozor -c '\dt'
+                List of tables
+ Schema |       Name       | Type  |  Owner   
+--------+------------------+-------+----------
+ public | goose_db_version | table | postgres
+ public | order_items      | table | postgres
+ public | orders           | table | postgres
+ public | products         | table | postgres
+ public | sessions         | table | postgres
+ public | users            | table | postgres
+(6 rows)
+```
+
+`psql -d bozor -c '\dt'` lists the database's tables. Six tables exist, owned by `postgres`.
+
+**Predict:** can the API connect to the restored database as `bozor`?
+**A)** it works · **B)** password authentication fails · **C)** it connects, then table permission is denied.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The role itself is missing; table privileges have not been checked yet. Tables existing does not prove connectivity.
+
+</details>
+
+```console
+$ DATABASE_URL=$TIKLASH_URL ./api -port 18987; echo "kod: $?"
+{"time":"2026-11-30T10:11:26.035330996+05:00","level":"INFO","msg":"config","config":{"addr":":18987","db":"localhost:16987/bozor"}}
+xato: failed to connect to `user=bozor database=bozor`:
+	127.0.0.1:16987 (localhost): tls error: server refused TLS connection
+	[::1]:16987 (localhost): dial error: dial tcp [::1]:16987: connect: connection refused
+	127.0.0.1:16987 (localhost): failed SASL auth: FATAL: password authentication failed for user "bozor" (SQLSTATE 28P01)
+kod: 1
+```
+
+`DATABASE_URL=$TIKLASH_URL` supplies the value only to this command.
+`failed to connect` reports connection failure; `FATAL` means the server rejected the connection; `28P01` identifies failed password authentication.
+The log's `db` address contains no password. TLS and IPv6 attempts for `localhost` are also printed; the final line shows the authentication problem.
+This message alone does not prove the role is absent: a wrong password produces it too.
+
+| What is saved | Scope | Tool |
+|---|---|---|
+| tables, rows, indexes, ownership statements | one database | `pg_dump` |
+| role names, attributes, password hashes | the whole Postgres server | `pg_dumpall --roles-only` |
+
+`pg_dump` does not create roles. This separation is documented in [SQL Dump](https://www.postgresql.org/docs/18/backup-dump.html).
+
+## -1: all or nothing
+
+`pg_restore -1` executes all restore statements in one **transaction** and stops at the first error.
+First recreate only the drill's `tiklash` database. `dropdb` removes that database; leave the original `db` alone.
+
+```console
+$ docker compose exec -T tiklash dropdb bozor
+
+```
+
+```console
+$ docker compose exec -T tiklash createdb bozor
+
+```
+
+Neither command printed anything.
+
+**Predict:** the role is still missing. What remains after `-1`?
+**A)** tables owned by `postgres` · **B)** a database without tables · **C)** tables without data.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The first ownership error rolls back the transaction, including the tables it created.
+The database was created by the earlier `createdb` command, so it remains.
+
+</details>
+
+```console
+$ docker compose exec -T tiklash pg_restore -1 -d bozor < zaxira/bozor.dump; echo "kod: $?"
+pg_restore: error: could not execute query: ERROR:  role "bozor" does not exist
+Command was: ALTER TABLE public.goose_db_version OWNER TO bozor;
+
+kod: 1
+```
+
+```console
+$ docker compose exec -T tiklash psql -d bozor -c '\dt'
+Did not find any tables.
+```
+
+`Did not find any tables` confirms that no tables were found.
+`-1` does not remove pre-existing objects; we started with an empty database.
+According to [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html), `-1` cannot be combined with parallel `-j`.
+
+## Roles first, then the database and timing
+
+```console
+$ docker compose exec -T db pg_dumpall --roles-only > zaxira/roles.sql
+
+```
+
+```console
+$ grep '^CREATE ROLE' zaxira/roles.sql
+CREATE ROLE bozor;
+```
+
+The first command completed silently. `grep '^CREATE ROLE'` shows only role creation lines; `^` anchors the start of a line.
+We do not print the `ALTER ROLE` line containing the password hash on this page.
+`ALTER ROLE ... WITH` sets attributes: `LOGIN` allows connections and `SUPERUSER` grants broad administrative privileges.
+SCRAM is Postgres's password authentication mechanism; the file contains a secret verifier instead of the password itself.
+
+Inspect `roles.sql` locally before restoring it. In this lab, `bozor` is a superuser; a real API should have only necessary table privileges.
+On another server, the file may also contain statements to create an existing `postgres` role or replace its password.
+
+```console
+$ docker compose exec -T tiklash psql -v ON_ERROR_STOP=1 < zaxira/roles.sql
+SET
+SET
+SET
+CREATE ROLE
+ALTER ROLE
+```
+
+`-v ON_ERROR_STOP=1` stops `psql` on SQL errors. `SET` confirms settings were applied, `CREATE ROLE` creates the role, and `ALTER ROLE` applies attributes.
+
+**Predict:** with this role present, how does our archive restore?
+**A)** another missing-role error · **B)** code 0 · **C)** tables only, without rows.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The archive contains structure and data; the object owner now exists too.
+This prediction applies to this lab's archive, not to every possible backup.
+
+</details>
+
+```console
+$ time docker compose exec -T tiklash pg_restore -1 -d bozor < zaxira/bozor.dump; echo "kod: $?"
+
+real	0m0.586s
+user	0m0.056s
+sys	0m0.024s
+kod: 0
+```
+
+In `time`, `real` is elapsed time; `user` and `sys` are client-side CPU times, not total server CPU usage.
+
+| Measurement | Quoted from the video | Our rerun |
+|---|---|---|
+| `pg_restore -1`, `real` | 0.541 s | 0.586 s |
+| rerun/video | 1 | approximately 1.08 |
+
+Machine load changes timing. The goal is to know recovery time in your environment, not reproduce 0.541 seconds.
+**RTO** (Recovery Time Objective) is the target deadline for restoring service.
+It includes provisioning the server, fetching the copy, roles, restoration, verification, and reconnecting the application.
+This measurement covers one stage; one run does not prove the RTO is met.
+**RPO** (Recovery Point Objective) is the allowed time window of data loss.
+With successful, available nightly backups, roughly a day's writes after the latest snapshot may be lost.
+A missed backup or a long dump can increase that window.
+[AWS recovery objectives](https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/plan-for-disaster-recovery-dr.html) explains the distinction between objectives and measurements.
+
+## Verification in Go: the complete program
+
+Code 0 means the restore statements completed. Now verify the restored data.
+`tekshir` means “check”; `src` is the original, `dst` the restored database, `Rows` holds table counts, and `Version` is the migration version.
+The following file is copied unchanged from the course; `compare` is deliberately incomplete for the homework.
+
+```go filename="cmd/tekshir/main.go" showLineNumbers
+// tekshir — tiklash mashqining isboti (GB-8.07): tiklangan bazani asl baza bilan solishtiradi.
+// Zaxira fayli borligi hech narsani isbotlamaydi; isbot — undan tiklangan bazada maʼlumot borligi.
+//
+//	DATABASE_URL  asl baza (bozor ishlayotgan Postgres)
+//	TIKLASH_URL   tiklangan baza (tiklash mashqidagi yangi server)
+//
+//	go run ./cmd/tekshir   → har jadvaldagi qatorlar soni va migratsiya versiyasi, ikki bazada yonma-yon;
+//	                         farq boʻlsa «FARQ: …» qatorlari va 1 kodi, boʻlmasa «tiklash toʻgʻri» va 0.
+//
+// Ikkala manzil ham muhitdan (GB-8.01): ichida parol bor, buyruq qatori esa ps'da hammaga koʻrinadi.
+// Sonlar teng boʻlishi uchun asl bazaga tekshiruv paytida yozilmasin (laboratoriyada shunday). Ishlab turgan
+// bozor'da zaxiradan keyin kelgan buyurtmalar ham farq beradi: README, «Ishlab turgan bazada».
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// tables — bozor'ning maʼlumot jadvallari (migrations/). goose_db_version alohida: Version maydoni.
+// Nomlar SQL matniga qoʻshiladi, shuning uchun faqat shu roʻyxatdan keladi, hech qachon tashqaridan emas.
+var tables = []string{"users", "products", "orders", "order_items", "sessions"}
+
+// snapshot — bitta bazaning holati.
+type snapshot struct {
+	Rows    map[string]int64 // jadval → qatorlar soni; jadval bazada yoʻq boʻlsa, kaliti ham yoʻq
+	Version int64            // goose_db_version'dagi oxirgi qoʻllangan migratsiya (GB-5.06)
+}
+
+func main() {
+	if err := run(os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "xato:", err)
+		os.Exit(1)
+	}
+}
+
+func run(w io.Writer) error {
+	srcURL, dstURL := os.Getenv("DATABASE_URL"), os.Getenv("TIKLASH_URL")
+	if srcURL == "" || dstURL == "" {
+		return errors.New("DATABASE_URL va TIKLASH_URL kerak: avval set -a; . ./.env; set +a")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	src, err := snapshotOf(ctx, srcURL)
+	if err != nil {
+		return fmt.Errorf("asl baza: %w", err)
+	}
+	dst, err := snapshotOf(ctx, dstURL)
+	if err != nil {
+		return fmt.Errorf("tiklangan baza: %w", err)
+	}
+	for _, t := range tables {
+		fmt.Fprintf(w, "%-12s %8s %8s\n", t, rows(src, t), rows(dst, t))
+	}
+	fmt.Fprintf(w, "%-12s %8d %8d\n", "migratsiya", src.Version, dst.Version)
+	if diffs := compare(src, dst); len(diffs) > 0 {
+		for _, d := range diffs {
+			fmt.Fprintln(w, "FARQ:", d)
+		}
+		return fmt.Errorf("tiklash toʻliq emas: %d ta farq", len(diffs))
+	}
+	fmt.Fprintln(w, "tiklash toʻgʻri")
+	return nil
+}
+
+// rows — jadvaldagi qatorlar soni matn sifatida; jadval yoʻq boʻlsa «yoʻq».
+func rows(s snapshot, table string) string {
+	n, ok := s.Rows[table]
+	if !ok {
+		return "yoʻq"
+	}
+	return fmt.Sprint(n)
+}
+
+// snapshotOf url'dagi bazaga ulanadi va takeSnapshot'ni chaqiradi.
+func snapshotOf(ctx context.Context, url string) (snapshot, error) {
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		return snapshot{}, err
+	}
+	defer pool.Close()
+	return takeSnapshot(ctx, pool)
+}
+
+// takeSnapshot har jadvaldagi qatorlarni sanaydi va oxirgi migratsiyani oʻqiydi. Hamma soʻrov bitta read-only
+// tranzaksiyada (REPEATABLE READ): sonlar bazaning bir lahzadagi holati, soʻrovlar orasida yozilgan qator aralashmaydi.
+func takeSnapshot(ctx context.Context, pool *pgxpool.Pool) (snapshot, error) {
+	s := snapshot{Rows: map[string]int64{}}
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return s, err
+	}
+	defer tx.Rollback(ctx) // faqat oʻqidik: Commit kerak emas
+	exists, err := existingTables(ctx, tx)
+	if err != nil {
+		return s, err
+	}
+	for _, t := range tables {
+		if !exists[t] {
+			continue // jadval bazada yoʻq: Rows'da kaliti ham yoʻq
+		}
+		var n int64
+		// Jadval nomi SQL matniga qoʻshiladi: Identifier uni qoʻshtirnoqqa olib, xavfsiz qiladi.
+		q := "SELECT count(*) FROM " + pgx.Identifier{t}.Sanitize()
+		if err := tx.QueryRow(ctx, q).Scan(&n); err != nil {
+			return s, fmt.Errorf("%s: %w", t, err)
+		}
+		s.Rows[t] = n
+	}
+	err = tx.QueryRow(ctx,
+		"SELECT max(version_id) FROM goose_db_version WHERE is_applied").Scan(&s.Version)
+	if err != nil {
+		return s, fmt.Errorf("goose_db_version: %w", err)
+	}
+	return s, nil
+}
+
+// existingTables — joriy sxemadagi (odatda public; testlarda pgtest sxemasi) jadvallar nomlari. pg_tables katalogi
+// huquqqa qaramay hamma jadvalni koʻrsatadi (information_schema.tables esa faqat huquqi borlarini): oddiy rol bilan
+// ulanganda ham «yoʻq» faqat haqiqatan yoʻq jadvalga chiqadi. Yoʻq jadvalni count(*) bilan sinab koʻrish boʻlmaydi:
+// tranzaksiya ichida xato bergan soʻrov butun tranzaksiyani toʻxtatadi (keyingi soʻrovlar ham xato beradi).
+func existingTables(ctx context.Context, tx pgx.Tx) (map[string]bool, error) {
+	rows, err := tx.Query(ctx,
+		"SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
+	if err != nil {
+		return nil, err
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m, nil
+}
+
+// compare src (asl) va dst (tiklangan) holatlarini solishtiradi va farqlar roʻyxatini qaytaradi.
+// Boʻsh roʻyxat — tiklash toʻgʻri. Har farq bitta qator, tables tartibida:
+//
+//	"orders: asl 200002, tiklangan 41"     — qatorlar soni boshqa
+//
+// VAZIFA (TASK.md): yoʻq jadval («orders: tiklangan bazada yoʻq») va migratsiya versiyasi
+// («migratsiya: asl 7, tiklangan 6», roʻyxat oxirida).
+func compare(src, dst snapshot) []string {
+	var diffs []string
+	for _, t := range tables {
+		if src.Rows[t] != dst.Rows[t] {
+			diffs = append(diffs, fmt.Sprintf("%s: asl %d, tiklangan %d", t, src.Rows[t], dst.Rows[t]))
+		}
+	}
+	return diffs
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–12, 27–28, 31, 73, 82, 92–93, 110, 125–128, 146–152 | `//` | comments describing the task, environment, limitations, and functions; blank lines do not affect execution |
+| 13–25 | `package`, `import` | `main` is executable; `context` handles deadlines, `errors` errors, `fmt` formatting, `io` writers, `os` environment, `time` time; `pgx` handles SQL and `pgxpool` connections |
+| 29–35 | `tables`, `snapshot` | five table names; `map[string]int64` stores counts by name; `Version` is a separate field |
+| 37–42 | `main` | prints a `run` error to stderr and exits with code 1; `xato` means “error” |
+| 44–50 | `run`, `Getenv`, `WithTimeout` | checks both URLs; an empty one is an error; `\|\|` means OR; the shared deadline is 30 seconds; `defer cancel()` releases resources |
+| 51–58 | `snapshotOf` | reads the original database, then the restored database; `%w` wraps the cause |
+| 59–62 | `Fprintf`, `rows` | three columns in table order; `%-12s` aligns left, `%8s` right; `%8d` formats an integer |
+| 63–71 | `compare`, `FARQ` | prints differences (`FARQ`); if empty, prints `tiklash toʻgʻri` (“restore correct”) and returns `nil`; the message is limited by the checks performed |
+| 74–80 | `n, ok` | `rows` renders a missing key as `yoʻq` (“missing”) and an existing count as text; missing and zero remain distinct |
+| 83–90 | `pgxpool.New`, `Close` | creates a pool, reads the state, closes on return; `snapshot{}` is an empty struct |
+| 94–104 | `BeginTx`, `TxOptions` | `RepeatableRead` gives queries within one database a consistent snapshot; `ReadOnly` prevents writes; `Rollback` ends the read transaction on return |
+| 105–116 | `exists`, `Identifier`, `Scan(&n)` | counts existing tables; `!` negates; `continue` skips absent tables; quotes the identifier; writes the result through `&n` |
+| 117–123 | `max(version_id)` | reads the largest version from rows with true `is_applied`; returns any error |
+| 129–144 | `existingTables` | reads current-schema table names from `pg_tables`; `CollectRows` and `RowTo[string]` collect a string slice; the map created by `make` stores `true` for each name |
+| 153–161 | `compare` | `range` visits names, `_` discards the index; `!=` detects count differences; `append` adds a formatted message; `return` returns the differences |
+
+`[]string`, `{}`, `:=`, `if`, `for`, `return`, `&`, `*`, and `nil` follow the rules taught in earlier Go lessons.
+`pgx.Identifier{t}.Sanitize()` does not replace `$1` for values: here it safely quotes a table name from a fixed list.
+
+| Stage | Program state |
+|---|---|
+| `snapshotOf(srcURL)` | a separate read-only snapshot of the original database |
+| `snapshotOf(dstURL)` | another snapshot of the restored database |
+| `compare` | checks `Rows` counts; the starter does not fully check versions or missing keys |
+
+`pg_tables` checks existence without a query error. Sending `count(*)` to a missing table would leave the transaction in an error state.
+The two databases are not read at the same instant. For a valid comparison, keep the original unchanged **from the start of the dump until verification finishes**.
+
+**Predict:** under those conditions, what should we see?
+**A)** equal counts · **B)** zero rows in the restored database · **C)** a role error.
+
+<details>
+<summary>Answer</summary>
+
+**A.** We took a copy, restored the role and data, and kept the original unchanged. Zero counts or connection errors would fail verification.
+
+</details>
+
+```console
+$ go run ./cmd/tekshir
+users               3        3
+products            4        4
+orders         200002   200002
+order_items    400004   400004
+sessions            0        0
+migratsiya          7        7
+tiklash toʻgʻri
+```
+
+The full output also includes `sessions 0 0`: an existing table with zero rows.
+Equal counts do not prove equal contents; the starter only prints `Version` and does not compare it yet.
+
+## A known order and the application itself
+
+Order 42 should total 6,000,000 tiyin, or 60,000 soʻm, in both databases.
+Check these two queries against that expected value:
+
+```console
+$ docker compose exec -T tiklash psql -d bozor -c 'SELECT order_id, sum(quantity * unit_price) FROM order_items WHERE order_id = 42 GROUP BY order_id'
+ order_id |   sum   
+----------+---------
+       42 | 6000000
+(1 row)
+```
+
+```console
+$ docker compose exec -T db psql -c 'SELECT order_id, sum(quantity * unit_price) FROM order_items WHERE order_id = 42 GROUP BY order_id'
+ order_id |   sum   
+----------+---------
+       42 | 6000000
+(1 row)
+```
+
+`quantity * unit_price` calculates an item total; `sum` adds them; `WHERE` selects order 42; `GROUP BY` groups one order.
+`(1 row)` means one result row. No personal data is printed.
+
+Now connect the API to the restored database in the first terminal; this is the rerun's startup log:
+
+```console
+$ DATABASE_URL=$TIKLASH_URL ./api -port 18987
+{"time":"2026-11-30T10:11:57.193926678+05:00","level":"INFO","msg":"config","config":{"addr":":18987","db":"localhost:16987/bozor"}}
+{"time":"2026-11-30T10:11:57.200100576+05:00","level":"INFO","msg":"bozor API ishga tushdi","addr":":18987"}
+```
+
+Request a product in the second terminal:
+
+```console
+$ curl -sS localhost:18987/products/4
+{"id":4,"name":"oʻrik","price":3500000,"stock":2}
+```
+
+`-sS` hides progress while preserving errors. `oʻrik` means “apricot”; `price` is in tiyin and `stock` is the available quantity.
+This proves a real HTTP request worked using the restored role and database. Then stop the API with `Ctrl+C` in the first terminal.
+
+```console
+$ docker compose exec -T tiklash psql -d bozor -c 'ANALYZE'
+ANALYZE
+```
+
+`ANALYZE` updates query planner statistics. This default PostgreSQL 18 dump does not include them.
+One order and one product do not prove all database contents; important tables need content hashes or stronger queries.
+Do not directly equate current live counts with an old dump; tie verification criteria to the dump's snapshot.
+
+## Nightly backups: apply retention after checking
+
+Here is the complete course `zaxira.sh` file:
+
+```sh filename="zaxira.sh" showLineNumbers
+#!/bin/sh
+# zaxira.sh — bozor bazasining zaxira nusxasi (GB-8.07). Shu papkadan ishga tushiriladi: ./zaxira.sh
+# Jadval boʻyicha: deploy/bozor-zaxira.timer (har kecha 03:00). Tiklash: README, «Tiklash mashqi».
+#   zaxira/<sana_soat>-<noyob>-bozor.dump   pg_dump -Fc: bitta baza, siqilgan
+#   zaxira/<sana_soat>-<noyob>-roles.sql    pg_dumpall --roles-only: rollar va parol xeshlari
+# Ikkala faylda maxfiy maʼlumot bor: yangi fayllar faqat egasiga oʻqish-yozish (umask 077).
+# mktemp har ishga alohida papka yaratadi; fayllar tayyor boʻlgach uning yoniga koʻchadi.
+# Qoʻlda ham systemctl start bozor-zaxira.service bilan ishga tushirish mumkin (README).
+set -eu
+umask 077
+mkdir -p zaxira
+vaqt=$(mktemp -d "zaxira/$(date +%F_%H%M)-XXXXXX")
+docker compose exec -T db pg_dump -Fc bozor > "$vaqt/bozor.tmp"
+docker compose exec -T db pg_dumpall --roles-only > "$vaqt/roles.tmp"
+grep -q '^CREATE ROLE' "$vaqt/roles.tmp" # kamida bitta rol bor
+docker compose exec -T db pg_restore -f /dev/null < "$vaqt/bozor.tmp" # tuzilishni tekshiradi, mazmunni emas
+mv "$vaqt/roles.tmp" "$vaqt-roles.sql"
+mv "$vaqt/bozor.tmp" "$vaqt-bozor.dump"
+rmdir "$vaqt"
+find zaxira -type f -mtime +13 -delete # kamida 14 sutka; faqat yuqoridagilar muvaffaqiyatli boʻlsa
+```
+
+| Line | Operation | What it does |
+|---|---|---|
+| 1–8 | shebang and comments | `/bin/sh` executes the file; comments describe backups and unique run directories |
+| 9 | `set -eu` | stops on unhandled failing commands in this script; an unset variable is an error |
+| 10 | `umask 077` | new regular files allow only owner read/write; new directories allow owner access |
+| 11–12 | `vaqt`, `mkdir -p` | `mkdir -p` accepts an existing folder; `$(...)` captures output; `%F_%H%M` supplies date/time; `mktemp -d` replaces six `X` characters with a unique suffix and creates a private directory |
+| 13–14 | `.tmp` files | archive and roles do not receive final names yet |
+| 15 | `grep -q` | checks for at least one `CREATE ROLE` using its exit code, without output |
+| 16 | `pg_restore -f /dev/null` | expands the archive to SQL and discards the output; it does not restore into a database |
+| 17–18 | `mv` | gives both files dated names; each rename is separate, not an atomic operation on the pair |
+| 19 | `rmdir` | removes the now-empty temporary directory |
+| 20 | `find` | removes regular files aged at least 14 whole days, after the new files are ready |
+
+`set -e` has exceptions for conditions, pipelines, and other contexts; it is not a universal guarantee for shell errors.
+`mktemp -d` gives each run its own directory; both temporary and final names are unique, including concurrent runs.
+`umask` affects newly created files; it does not narrow existing permissions. Failed runs may leave a private temporary directory for inspection.
+
+Reading an archive's table of contents is insufficient. What happens with this deliberately truncated file?
+**A)** both checks pass · **B)** `-l` passes, full expansion fails · **C)** both must fail.
+
+<details>
+<summary>Answer</summary>
+
+**B**, for this archive truncated in the middle. `-l` reads the table of contents; `-f /dev/null` also expands the data.
+Different truncations need not give the same result.
+
+</details>
+
+```console
+$ head -c 1500000 zaxira/bozor.dump > zaxira/kesilgan.dump
+
+```
+
+```console
+$ docker compose exec -T db pg_restore -l < zaxira/kesilgan.dump > /dev/null; echo "kod: $?"
+kod: 0
+```
+
+```console
+$ docker compose exec -T db pg_restore -f /dev/null < zaxira/kesilgan.dump; echo "kod: $?"
+pg_restore: error: could not read from input file: end of file
+kod: 1
+```
+
+`could not read ... end of file` means the file ended unexpectedly. Structural checks do not prove content correctness.
+
+Keep the demonstration files in another folder, then start with just two old files:
+
+```console
+$ mkdir -p zaxira-drill && mv zaxira/bozor.sql zaxira/bozor.dump zaxira/roles.sql zaxira/kesilgan.dump zaxira-drill/
+
+```
+
+```console
+$ touch -d '20 days ago' zaxira/old-bozor.dump zaxira/old-roles.sql
+
+```
+
+```console
+$ ls zaxira
+old-bozor.dump
+old-roles.sql
+```
+
+`mkdir -p` and `mv` preserved the demonstration copies. `touch -d` set two files' modification times to 20 days ago; both commands completed silently.
+
+**Predict:** after a successful `./zaxira.sh`, how many files remain in `zaxira`?
+**A)** 4 · **B)** 2 · **C)** 0.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Two new files appear and two 20-day-old files disappear. Four would mean retention failed; zero would mean no new copies exist.
+
+</details>
+
+The script output was rerun in an isolated environment after the filename and retention fixes. A 13-day-23-hour file survived, a 14-day file was removed, and two concurrent runs produced four distinct files.
+
+```console
+$ ./zaxira.sh
+
+```
+
+```console
+$ find zaxira -type f -printf '%f %m\n' | sort
+2026-11-30_1044-tbwguy-bozor.dump 600
+2026-11-30_1044-tbwguy-roles.sql 600
+```
+
+The script printed nothing. GNU `find -printf` prints filenames and octal permissions; `sort` sorts by name.
+`600` means only the owner can read and write. We checked permissions without printing owner or group names.
+`-mtime +13` rounds age down to complete 24-hour days and selects files **at least 14 days old**.
+Preserve modification times when copying; age-based cleanup does not read the date in the final filename.
+
+## systemd: what runs and when
+
+These are the two course units. `/opt/bozor` is the server deployment folder; it must contain the Compose file and executable script.
+
+```ini filename="deploy/bozor-zaxira.service" showLineNumbers
+# /etc/systemd/system/bozor-zaxira.service — bitta zaxira (GB-8.07). Uni timer ishga tushiradi.
+# Qoʻlda sinash: sudo systemctl start bozor-zaxira.service && journalctl -u bozor-zaxira.service
+[Unit]
+Description=bozor: Postgres zaxirasi
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bozor
+ExecStart=/opt/bozor/zaxira.sh
+```
+
+```ini filename="deploy/bozor-zaxira.timer" showLineNumbers
+# /etc/systemd/system/bozor-zaxira.timer — har kecha 03:00 da bozor-zaxira.service (GB-8.07).
+# Yoqish: sudo systemctl daemon-reload && sudo systemctl enable --now bozor-zaxira.timer
+# Koʻrish: systemctl list-timers bozor-zaxira.timer
+[Unit]
+Description=bozor zaxirasi har kecha
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+| Setting | Purpose |
+|---|---|
+| `[Unit]`, `Description` | unit description |
+| `[Service]`, `Type=oneshot` | runs the script once, then finishes |
+| `WorkingDirectory`, `ExecStart` | working folder and executable |
+| `[Timer]`, `OnCalendar` | every year/month/day, at 03:00 in the server's local time |
+| `Persistent=true` | catches up once on activation if a scheduled time was missed while the timer was inactive |
+| `[Install]`, `WantedBy=timers.target` | connects the enabled timer to the boot-time timer target |
+
+`enable --now` enables the timer for future boots and activates it now.
+It does not always start the backup service immediately; `Persistent` matters when a scheduled time was missed.
+The default `AccuracySec` also means execution is not promised at the exact second.
+[systemd.timer](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html) defines these rules.
+
+On the server, install both units in `/etc/systemd/system/`, reload the daemon configuration, and enable the timer.
+The units' commented `systemctl` commands are **server instructions; they were not executed in this rerun**.
+`daemon-reload` reloads files; `enable --now` activates the timer; `list-timers` shows the next scheduled time.
+`systemctl start bozor-zaxira.service` takes one manual backup; `journalctl -u bozor-zaxira.service` displays logs.
+A timer does not start a second instance of an already active unit; this script also gives direct calls unique filenames.
+Without `User=`, this system unit runs under the administrative account; Docker access also grants broad privileges. This lab unit does not replace a limited API role.
+
+## Off-server copies and regular drills
+
+A backup on the same disk can disappear with that disk. Copy it to another server or provider's storage with encryption.
+The archive contains customer data and the roles file contains password hashes; keep the files themselves secret.
+No external upload was performed in this lesson.
+Repeat restore drills regularly using the latest backup; separately monitor missed backups.
+A script's successful exit alone does not prove a recent usable copy exists.
+
+## Going deeper (optional): WAL and PITR
+
+Writes between dumps are absent from the latest dump.
+Postgres records data-file changes through **WAL** (write-ahead log); the corresponding log record reaches disk before the data page.
+A file-level base backup plus continuously archived WAL can recover a state within the covered time interval.
+This is **point-in-time recovery (PITR)**. A `pg_dump` file cannot replace that base backup.
+All consecutive WAL segments are required; recovery beyond a missing segment is not guaranteed.
+Configuration is outside this lesson; continue with [PostgreSQL PITR](https://www.postgresql.org/docs/18/continuous-archiving.html).
+
+## Common mistakes
+
+**1. “I can see the tables, so restoration is complete.”** The first `pg_restore -d` above created tables despite six role errors.
+`role ... does not exist` identifies a missing object owner; prepare roles first and restore into an empty database with `-1`.
+`--no-owner` skips ownership statements; it does not create the API role.
+
+**2. “I printed `kod: 1`, so the script fails too.”** After `; echo`, the status belongs to `echo`. Check the original command's status in automation.
+The page's `echo` commands make errors readable; the backup script executes commands directly.
+
+**3. “Equal counts mean equal data.”** Rows can hold different values even with equal counts.
+Add a known order, an application request, and important content checks.
+The starter's `compare` does not compare migration versions; do not read “restore correct” as complete proof.
+
+**4. “A missing table has zero rows.”** `dst.Rows[t]` returns `0` for an absent key.
+Distinguish existence with `n, ok := dst.Rows[t]`; the task fixes this silent bug.
+
+**5. “Stopping writes during verification is enough.”** Writes after the dump also make the current original differ from its old copy.
+This lab has no writes throughout the dump-to-verification interval. A live system needs verification tied to the same snapshot.
+
+**6. “`-mtime +14` means 14 days.”** It selects files at least 15 whole days old; this script uses `+13` for 14 days.
+`pg_restore -f /dev/null` only expands the archive; it does not replace a successful restore drill.
+
+## Check yourself
+
+**1.** Tables were restored. Why could the API not connect?
+
+<details>
+<summary>Answer</summary>
+
+`pg_dump` excludes server roles. `bozor` was absent on the new server, so authentication failed.
+Save roles with `pg_dumpall --roles-only`, inspect them, and restore them before the data.
+
+</details>
+
+**2.** What does `pg_restore -1` change?
+
+<details>
+<summary>Answer</summary>
+
+One transaction and stopping at the first error: either all restore statements succeed or that transaction's changes roll back.
+A pre-existing database is not automatically removed.
+
+</details>
+
+**3.** From GB-8.04: why copy `go.mod` before the code in a Dockerfile?
+
+<details>
+<summary>Answer</summary>
+
+If module files are unchanged, the module download layer stays cached. A code-only change need not download dependencies again.
+
+</details>
+
+**4.** The source snapshot has `sessions: 0`; the restored snapshot has no `sessions` key. What does the starter's `compare` return?
+**A)** no difference for that table · **B)** “table missing” · **C)** panic.
+
+<details>
+<summary>Answer</summary>
+
+**A.** A missing map key also has zero value `0`; `0 != 0` is false. Without `ok`, the missing table goes unnoticed.
+**B** is the solution's behavior; reading a missing map key does not panic.
+
+</details>
+
+**5.** Does a nightly backup automatically give a one-day RPO? Is `real=0.586s` the RTO?
+
+<details>
+<summary>Answer</summary>
+
+No. RPO and RTO are objectives set beforehand. The available copy's snapshot time determines actual data loss.
+Command duration is only part of restoring the whole service.
+
+</details>
+
+## Homework
+
+🟢 **Modify:** complete only `compare`, following [TASK.md in the course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-07-zaxira-tiklash/TASK.md).
+The [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-07-zaxira-tiklash) and [answer file](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-07-zaxira-tiklash/solution/cmd/tekshir/main.go) are available.
+
+- Skip a table absent from `src.Rows`.
+- If present in the original but missing from the restored database, report `orders: tiklangan bazada yoʻq`.
+- Keep the current message for different counts.
+- For different versions, append `migratsiya: asl 7, tiklangan 6` at the end.
+- Keep differences in `tables` order; return an empty list for equal states. Do not change `run`, `takeSnapshot`, or tests.
+
+Check without Postgres; `-count=1` runs the tests without using cached results. The starter fails as intended:
+
+```console
+$ go test ./cmd/tekshir -run Compare -count=1
+--- FAIL: TestCompareMissingTable (0.00s)
+    tekshir_test.go:44: tiklangan bazada orders jadvali yoʻq: kutilgan ["orders: tiklangan bazada yoʻq"], compare ["orders: asl 200002, tiklangan 0"] qaytardi.
+        Yoʻq jadval «0 qator» emas: dst.Rows'da kalit borligini tekshiring (v, ok := m[k], GB-2.02)
+--- FAIL: TestCompareVersion (0.00s)
+    tekshir_test.go:54: migratsiya 7 → 6: kutilgan ["migratsiya: asl 7, tiklangan 6"], compare [] qaytardi.
+        Qatorlar soni bir xil boʻlsa ham sxema boshqa — bu ham farq (TASK.md)
+--- FAIL: TestCompareOrder (0.00s)
+    tekshir_test.go:70: uch farq: kutilgan ["users: tiklangan bazada yoʻq" "orders: asl 200002, tiklangan 0" "migratsiya: asl 7, tiklangan 5"] (tables tartibida, migratsiya oxirida), compare ["users: asl 3, tiklangan 0" "orders: asl 200002, tiklangan 0"] qaytardi
+FAIL
+FAIL	github.com/abdurahmon27/bozor/cmd/tekshir	0.002s
+FAIL
+```
+
+`tekshir_test.go:44`, `:54`, and `:70` identify test lines where requirements failed; these are not compile errors.
+The test names check missing tables, versions, and difference order, respectively.
+Work until `ok`. Checking the answer:
+
+```console
+$ cd solution && go test ./cmd/tekshir -run Compare -count=1
+ok  	github.com/abdurahmon27/bozor/cmd/tekshir	0.002s
+```
+
+`cd solution` enters the answer folder. Run this in a separate shell or return to the lesson root afterward.
+
+<details>
+<summary>Answer and explanation</summary>
+
+This fragment is the function from `solution/cmd/tekshir/main.go`:
+
+```go
+func compare(src, dst snapshot) []string {
+	var diffs []string
+	for _, t := range tables {
+		n, ok := src.Rows[t]
+		if !ok {
+			continue // aslida ham yoʻq: solishtiradigan narsa yoʻq
+		}
+		m, ok := dst.Rows[t]
+		if !ok {
+			diffs = append(diffs, fmt.Sprintf("%s: tiklangan bazada yoʻq", t))
+			continue
+		}
+		if n != m {
+			diffs = append(diffs, fmt.Sprintf("%s: asl %d, tiklangan %d", t, n, m))
+		}
+	}
+	if src.Version != dst.Version {
+		diffs = append(diffs, fmt.Sprintf("migratsiya: asl %d, tiklangan %d", src.Version, dst.Version))
+	}
+	return diffs
+}
+```
+
+Check presence in `src` first, then in `dst`. `continue` prevents two messages for one table.
+Checking the version after the loop places it last. Zero rows and an absent table are now distinct.
+This answer does not prove content equality; it implements the TASK.md requirements.
+
+</details>
+
+Also try real databases: remove two tables only from the restore server.
+
+```console
+$ docker compose exec -T tiklash psql -d bozor -c 'DROP TABLE order_items; DROP TABLE orders'
+DROP TABLE
+DROP TABLE
+```
+
+The full starter output shows the silent bug:
+
+```console
+$ go run ./cmd/tekshir
+users               3        3
+products            4        4
+orders         200002     yoʻq
+order_items    400004     yoʻq
+sessions            0        0
+migratsiya          7        7
+FARQ: orders: asl 200002, tiklangan 0
+FARQ: order_items: asl 400004, tiklangan 0
+xato: tiklash toʻliq emas: 2 ta farq
+exit status 1
+```
+
+The solution's output clearly distinguishes missing tables:
+
+```console
+$ cd solution && go run ./cmd/tekshir
+users               3        3
+products            4        4
+orders         200002     yoʻq
+order_items    400004     yoʻq
+sessions            0        0
+migratsiya          7        7
+FARQ: orders: tiklangan bazada yoʻq
+FARQ: order_items: tiklangan bazada yoʻq
+xato: tiklash toʻliq emas: 2 ta farq
+exit status 1
+```
+
+`FARQ` means “difference”; `yoʻq` means “missing”; `exit status 1` means the program run by `go run` failed.
+After the drill, ensure the API has stopped and remove only the Compose project you created:
+
+```bash
+docker compose down -v
+```
+
+This cleanup was executed for our separate project; do not target another project. Local backups remain in the copy.
+
+## Sources
+
+- [Docker Docs: docker compose down (-v, --volumes)](https://docs.docker.com/reference/cli/docker/compose/down/)
+- [Docker Official Image: postgres (POSTGRES_PASSWORD, POSTGRES_USER)](https://hub.docker.com/_/postgres)
+- [PostgreSQL 18: pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html)
+- [PostgreSQL 18: COPY](https://www.postgresql.org/docs/18/sql-copy.html)
+- [PostgreSQL 18: pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html)
+- [PostgreSQL 18: Restoring the Dump](https://www.postgresql.org/docs/18/backup-dump.html#BACKUP-DUMP-RESTORE)
+- [PostgreSQL 18: Authentication Problems](https://www.postgresql.org/docs/18/client-authentication-problems.html)
+- [PostgreSQL 18: Backup and Restore — SQL Dump (roles)](https://www.postgresql.org/docs/18/backup-dump.html)
+- [PostgreSQL 18: pg_dumpall --roles-only](https://www.postgresql.org/docs/18/app-pg-dumpall.html)
+- [Bash manual: time](https://www.gnu.org/software/bash/manual/bash.html#Pipelines)
+- [Google SRE Book: Data Integrity](https://sre.google/sre-book/data-integrity/)
+- [Go pgx/v5: Row.Scan](https://pkg.go.dev/github.com/jackc/pgx/v5#Row)
+- [pgx v5: TxOptions, Identifier.Sanitize](https://pkg.go.dev/github.com/jackc/pgx/v5#Identifier.Sanitize)
+- [Go fmt: Sprintf](https://pkg.go.dev/fmt#Sprintf)
+- [PostgreSQL 18: GROUP BY](https://www.postgresql.org/docs/18/queries-table-expressions.html#QUERIES-GROUP)
+- [POSIX sh: set -e, set -u](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html#set)
+- [POSIX find: -mtime](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/find.html)
+- [systemd.service: Type=oneshot](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)
+- [systemd.timer: OnCalendar=, Persistent=](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
+- [PostgreSQL 18: Backup and Restore](https://www.postgresql.org/docs/18/backup.html)
+- [PostgreSQL 18: Continuous Archiving, PITR](https://www.postgresql.org/docs/18/continuous-archiving.html)
+- [Docker Docs: Build cache](https://docs.docker.com/build/cache/)
+- [PostgreSQL 18: psql](https://www.postgresql.org/docs/18/app-psql.html)
+- [systemd-analyze](https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html)
+- [POSIX: umask](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/umask.html)
+- [Docker Compose: exec -T](https://docs.docker.com/reference/cli/docker/compose/exec/)
+- [AWS: recovery objectives](https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/plan-for-disaster-recovery-dr.html)
+- [GB-8.07: README, TASK.md, code](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-07-zaxira-tiklash)
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, PostgreSQL 18.7, Docker Engine 29.8.1, Compose 5.4.0, 2026-11-30.
+The Go program and shell script come from the course; console results on this page were rerun.
+Video sizes and timings are separately identified quotations. The systemd units were inspected, not installed on a server.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-07-zaxira-tiklash)
+
+---
+
+← Previous lesson: [GB-8.06](/lab/youtube/gb/gb-8-06/en) · Next lesson: [GB-8.08](/lab/youtube/gb#gb-8-08) → · [All lessons](/lab/youtube/gb)
+
+</div>
