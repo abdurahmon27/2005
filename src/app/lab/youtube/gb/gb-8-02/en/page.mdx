@@ -1,0 +1,798 @@
+---
+title: "log/slog: searchable structured logs"
+date: "2026/11/28"
+description: "Turn bozor API logs into JSON lines, trace a request with request_id, and stop leaks through error messages."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-8-02/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-8-02"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-8-02/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-8-02/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-8-02"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-8-02) · [Русский](/lab/youtube/gb/gb-8-02/ru) · **English**  
+Lesson GB-8.02 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-8-02) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-02-slog)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Can logging an error also reveal a password? The bozor API did this through two paths: an email in a store error and a password fragment in a JSON error.
+
+**The one idea:** a log is a stream of records with fields. Write each record as one JSON line and attach one `request_id` to each request. Choose the contents separately.
+
+By the end you will:
+
+- write searchable JSON lines with `log/slog`;
+- connect records from one request through `request_id`;
+- find leaks in error text and output only the fields you need.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| structured log | a record with time, level, message and key-value attributes | structured log |
+| request logger | a logger that adds the request ID to each record | request logger |
+| `LogValuer` | an interface that selects the fields of a value to log | LogValuer |
+
+An **attribute** is a key-value pair, such as `"status", 401`. A **handler** decides where and in which format a record is written.
+
+## Before you start
+
+- [GB-8.01 · Configuration and secrets](/lab/youtube/gb/gb-8-01/en): `run`, `config`, `String()`, environment and flags.
+- [GB-6.01 · Middleware](/lab/youtube/gb/gb-6-01/en): `requestID`, `logRequests`, `statusRecorder`, chain order.
+- [GB-6.02 · API errors](/lab/youtube/gb/gb-6-02/en): `problemFor`, `writeProblem`, `detail`, status selection.
+- [GB-6.03 · Password hashing](/lab/youtube/gb/gb-6-03/en) and [GB-6.04 · Login and sessions](/lab/youtube/gb/gb-6-04/en): `User`, `UserByEmail`, `currentUser`, context keys.
+- [GB-6.07 · Browser protection](/lab/youtube/gb/gb-6-07/en) and [GB-6.08 · Protected bozor](/lab/youtube/gb/gb-6-08/en): the current API chain.
+- [GB-5.05 · Postgres connections](/lab/youtube/gb/gb-5-05/en), [GB-5.06 · Migrations](/lab/youtube/gb/gb-5-06/en): pool, goose and seed.
+- [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/en): unexported fields do not appear in JSON.
+- [GB-2.05 · Methods](/lab/youtube/gb/gb-2-05/en), [GB-2.07 · Interfaces](/lab/youtube/gb/gb-2-07/en), [GB-2.08 · Errors](/lab/youtube/gb/gb-2-08/en): receivers, interface satisfaction, `%w`.
+- [GB-2.03 · Structs](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en), [GB-2.06 · Packages](/lab/youtube/gb/gb-2-06/en), [GB-2.09 · defer and panic](/lab/youtube/gb/gb-2-09/en): fields, `&`, `*`, exports and resource cleanup.
+- [GB-7.05 · Shared state](/lab/youtube/gb/gb-7-05/en): atomic operations for the closing recall question.
+
+**Environment.** Run the code in `go-backend-uz/lessons/gb-8-02-slog`, with its own `go.mod`. HTTP and Postgres make Playground unsuitable.
+The Go fragments below are functions in that project; the complete `main.go` is also included. `solution/` contains the exercise answer.
+
+Outputs were rerun on 2026-11-28 with `GOTOOLCHAIN=go1.27.4`, `CGO_ENABLED=0`. The video uses API port `8782` and database port `5582`.
+This verification used free ports `41573` and `34343`. Your IDs, times and durations will change.
+In a project copy, change the `compose.yaml` port mapping to `127.0.0.1:34343:5432`; the separate `gb802written` project creates its own volume.
+The demo database password is only for this lab. Do not substitute real account data in these examples.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export DATABASE_URL=postgres://bozor:bozor-lab@localhost:34343/bozor
+docker compose -p gb802written up -d --wait
+GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DATABASE_URL" GOOSE_MIGRATION_DIR=migrations goose up
+docker compose -p gb802written exec -T db psql -q -f /lab/seed.sql
+```
+
+Goose applies migrations; `seed.sql` creates demo users. Run the API in one terminal and send requests from another.
+
+Recall GB-8.01: `config` only has a `String()` method. What does `fmt.Printf("%#v", cfg)` do?
+
+**A)** Calls `String()` · **B)** prints all fields, including the password · **C)** prints `{}`
+
+<details>
+<summary>Answer</summary>
+
+**B.** `%#v` does not call `String()`. This type has no `GoString()` either, so its internal fields appear.
+`%v`, `%+v` and `%s` use this value's `String()` method. `{}` belongs to the next JSON example.
+
+</details>
+
+## JSON lines and levels
+
+Extracting method, status and ID from free text requires separate parsing rules.
+A **structured log** stores those values in separate fields. `JSONHandler` writes each record as one JSON line.
+`log/slog` has been in the standard library since Go 1.21.
+
+| Field | Purpose | Example |
+|---|---|---|
+| `time` | record time with a time zone | `2026-11-28T18:24:59.824102516+05:00` |
+| `level` | event severity | `INFO` |
+| `msg` | an event name we choose | `config` |
+| attribute | an additional key and value | `"status":401` |
+
+`run` builds one base logger. Below is the course's complete `cmd/api/main.go`, including its original comments.
+This final version already has `config.LogValue()`. First we will also verify the stage without that method.
+
+```go filename="cmd/api/main.go" showLineNumbers
+// api — bozor API'si (GB-6.08'dagi himoyalangan bozor), sozlamasi tashqaridan (GB-8.01, config.go):
+// port flag yoki muhitdan, DATABASE_URL faqat muhitdan; notoʻgʻri sozlamada server aniq xato bilan toʻxtaydi.
+// GB-8.02: log'lar log/slog bilan, har yozuv bitta JSON qator stdout'ga; har soʻrovning qatorlarida bitta request_id.
+//
+//	docker compose up -d --wait
+//	goose up                     (GOOSE_DRIVER, GOOSE_DBSTRING, GOOSE_MIGRATION_DIR: GB-5.06)
+//	docker compose exec db psql -f /lab/seed.sql
+//	cp .env.example .env         (bir marta; .env gitga tushmaydi)
+//	set -a; . ./.env; set +a     (.env'dagi qatorlarni muhitga eksport qiladi)
+//	go build ./cmd/api && ./api -port 8782 > api.log   (log faylga; ikkinchi terminalda: cat api.log)
+//	./api -h                     → flag'lar roʻyxati
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/store"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// newServer — bozor API serveri (GB-4.04). Handler — newHandler: middleware zanjiri, ichida newMux (GB-6.01).
+// logger — asosiy logger (GB-8.02): run uni bir marta yasaydi va aniq parametr bilan beradi.
+func newServer(addr string, st *store.Store, logger *slog.Logger) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           newHandler(st, logger),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+}
+
+func main() {
+	err := run(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return // -h: flag yordam matnini chiqardi, bu xato emas
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "xato:", err)
+		os.Exit(1)
+	}
+}
+
+// run — dasturning hammasi shu yerda (GB-5.10): xato qaytaradi, defer'lar ishlaydi, chiqish kodini main hal qiladi.
+func run(args []string) error {
+	cfg, err := loadConfig(args)
+	if err != nil {
+		return err
+	}
+	// GB-8.02: log — JSON qatorlar, stdout'ga (Twelve-Factor App, XI. Logs). nil — standart sozlama: daraja Info.
+	handler := slog.NewJSONHandler(os.Stdout, nil)
+	logger := slog.New(handler)
+	// slog.Default() ham shu logger: loggerFrom'ning zaxirasi va log paketi ham JSON yozadi, stdout'ga.
+	slog.SetDefault(logger)
+	logger.Info("config", "config", cfg) // cfg.LogValue() chaqiriladi: parol chiqmaydi
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, cfg.databaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := pool.Ping(ctx); err != nil { // baza ishlamasa server ishga tushmaydi
+		return err
+	}
+	logger.Debug("Postgres ulandi") // Debug < Info: standart sozlamada yozilmaydi
+	srv := newServer(cfg.addr(), store.New(pool), logger)
+	logger.Info("bozor API ishga tushdi", "addr", cfg.addr())
+	return srv.ListenAndServe()
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–10 | comments | API purpose and lab commands; this page substitutes the ports described above |
+| 11 | `package main` | executable package |
+| 13–26 | `import` | context and time; errors and flags; fmt and os; HTTP; new `log/slog`; store and pgxpool |
+| 28–36 | `newServer` | sets the address, handler and previous header timeout; passes the logger to `newHandler` |
+| 38–47 | `main` | calls `run`; returns on help; writes other errors to stderr and exits with 1 |
+| 49–54 | `run`, `loadConfig` | validates configuration; opens no resources on an error |
+| 55–57 | `handler`, `logger` | creates a JSON handler for stdout and a logger using it |
+| 58–59 | `SetDefault` | makes this logger the package fallback |
+| 60 | `Info` | message `config`, attribute key `config`, value `cfg` |
+| 61–62 | `WithTimeout`, `defer` | limits the database connection to 5 seconds and later cancels the context |
+| 63–67 | `pgxpool.New`, `defer` | opens a pool, returns errors, closes the pool on exit |
+| 68–70 | `Ping` | prevents startup if the database does not answer |
+| 71 | `Debug` | connection event; discarded at the default level |
+| 72–75 | `newServer`, `Info`, `ListenAndServe` | passes the logger, logs the address, starts the server |
+
+`:=`, `*`, `&`, `[]`, `defer` and `return` are syntax from earlier lessons. The new part: attributes follow the message.
+`slog.New(handler)` returns `*slog.Logger`; `nil` options select an `Info` minimum.
+
+| Named level | Value | Role in this API |
+|---|---|---|
+| `Debug` | −4 | connection details |
+| `Info` | 0 | startup and request record |
+| `Warn` | 4 | client error |
+| `Error` | 8 | internal error and panic |
+
+These are four named levels; `slog.Level` can also represent other integers.
+Records below the minimum are discarded. For Debug, replace the handler's `nil` with `&slog.HandlerOptions{Level: slog.LevelDebug}`.
+This configures the existing line; it is not a separate program.
+
+## `LogValue()` instead of `String()`
+
+The `config` fields start with lowercase letters: `host`, `port`, `databaseURL`. It has `String()`, but the JSON handler does not use it for this struct.
+JSON encoding omits unexported fields. What appears in the copy that has no `LogValue()` yet?
+
+**A)** The result of `String()` · **B)** `"config":{}` · **C)** all fields, including the password
+
+<details>
+<summary>Answer</summary>
+
+**B.** Protection in `String()` does not automatically transfer to the JSON handler. For this type, `encoding/json` rules produce an empty object.
+A applies fmt's behavior to the JSON handler. C forgets the unexported-field rule.
+
+</details>
+
+For this stage, `config.LogValue()` and its `log/slog` import were temporarily removed from a project copy.
+In the first terminal, `>` redirects stdout to `api.log`. There is no terminal output while the server runs:
+
+```console
+$ go build ./cmd/api && ./api -port 41573 > api.log
+```
+
+In the second terminal:
+
+```console
+$ cat api.log
+{"time":"2026-11-28T18:24:59.824102516+05:00","level":"INFO","msg":"config","config":{}}
+{"time":"2026-11-28T18:24:59.830509377+05:00","level":"INFO","msg":"bozor API ishga tushdi","addr":":41573"}
+```
+
+The timestamps are complete. There is no `Debug` line: the minimum is `Info`. Stop the server with `Ctrl+C` and restore `LogValue()`:
+
+```go
+func (c config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("addr", c.addr()),
+		slog.String("db", c.dbHost()),
+	)
+}
+```
+
+Line 1 declares a value-receiver method returning `slog.Value`. This method makes `config` satisfy `slog.LogValuer`.
+Line 2 groups attributes with `GroupValue`; JSON represents this as a nested object.
+Line 3 gives `slog.String` the `addr` key and a safe address.
+Line 4 selects only the database host and path for `db`; lines 5–6 close the call and method.
+
+`dbHost()` was extracted from GB-8.01's `String()`:
+
+```go
+func (c config) dbHost() string {
+	if u, err := url.Parse(c.databaseURL); err == nil && u.Host != "" {
+		return u.Host + u.Path
+	}
+	return "[yashirin]"
+}
+```
+
+If `url.Parse` succeeds and the host is nonempty, it returns `u.Host + u.Path`. The username, password and query are not selected.
+Otherwise it returns `[yashirin]` (hidden). Logging the host and database name is this lab's choice.
+If those are confidential in your system, omit that field too.
+
+| Stage | Value passed to the handler | JSON `config` |
+|---|---|---|
+| before | a struct with unexported fields | `{}` |
+| after | the group selected by `LogValue()` | `addr` and `db` |
+
+Actual output after rebuilding and restarting:
+
+```console
+$ go build ./cmd/api && ./api -port 41573 > api.log
+```
+
+```console
+$ cat api.log
+{"time":"2026-11-28T18:25:00.543996833+05:00","level":"INFO","msg":"config","config":{"addr":":41573","db":"localhost:34343/bozor"}}
+{"time":"2026-11-28T18:25:00.550324799+05:00","level":"INFO","msg":"bozor API ishga tushdi","addr":":41573"}
+```
+
+## A logger for one request
+
+The base logger is one dependency, passed explicitly through `run` → `newServer` → `newHandler` → `requestID`.
+The request logger is new for each request. `With` returns a new logger with attributes without changing the base logger.
+Put it in the context, like the user in GB-6.04:
+
+```go
+func requestID(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := rand.Text()
+		w.Header().Set("X-Request-Id", id)
+		ctx := context.WithValue(r.Context(), loggerKey{}, logger.With("request_id", id))
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+Lines 1–2 retain the middleware shape with a new `*slog.Logger` parameter.
+Line 3 creates a server ID through `rand.Text()`. It does not trust an ID supplied by the client.
+Line 4 writes it to the response header `X-Request-Id`.
+Line 5 attaches `request_id` through `With` and stores the logger in the context under `loggerKey{}`.
+Line 6 passes a request copy with the new context to the next handler; lines 7–8 close the functions.
+
+The getter and our own key type:
+
+```go
+type loggerKey struct{}
+
+func loggerFrom(ctx context.Context) *slog.Logger {
+	if l, ok := ctx.Value(loggerKey{}).(*slog.Logger); ok {
+		return l
+	}
+	return slog.Default()
+}
+```
+
+`loggerKey` is an empty struct and a distinct key type. The comma-`ok` assertion checks whether the value from `ctx.Value` is a `*slog.Logger`.
+It returns `l` if found, otherwise `slog.Default()`. Because of `SetDefault`, the fallback also writes JSON to stdout, but without an ID.
+
+This is a project choice, not a slog requirement. `writeError` is called in 27 places, including `decodeJSON` and `pathID`.
+They already have `r`. The context carries a value specific to this request.
+The base logger stays an explicit parameter so tests can replace it easily.
+
+| Step | Base logger | Value in the next handler's `r.Context()` |
+|---|---|---|
+| before | no `request_id` | no logger |
+| after `With` | unchanged | not stored yet |
+| after `WithValue` and `WithContext` | unchanged | new logger with this ID |
+| `loggerFrom` | available as a fallback | all inner records get the same logger |
+
+The updated `logRequests`:
+
+```go
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		loggerFrom(r.Context()).Info("soʻrov",
+			"method", r.Method, "path", r.URL.Path,
+			"status", rec.status, "dur", time.Since(start))
+	})
+}
+```
+
+`start` remembers the time; `rec` remembers the status; `&statusRecorder` wraps the writer.
+After `next.ServeHTTP(rec, r)`, `loggerFrom` retrieves the request logger. The `Info` message is `soʻrov`, meaning request.
+`method`, `path` and `status` are the previous values; `dur` is `time.Since(start)`.
+The JSON handler writes this `time.Duration` as an integer number of nanoseconds. The query is omitted here, but the path can also contain personal data.
+Newlines inside JSON strings are escaped; this does not remove secrets from their contents.
+
+Chain order:
+
+```go
+func newHandler(st *store.Store, logger *slog.Logger) http.Handler {
+	return requestID(logger,
+		logRequests(
+			recoverPanic(
+				cors(
+					protectCSRF(
+						muxErrors(newMux(st)))))))
+}
+```
+
+`requestID` is outermost; `logRequests` is inside it. Recovery stays inside logging, and CORS stays outside CSRF protection.
+What happens to the request record with `logRequests(requestID(logger, next))`?
+
+**A)** The ID remains · **B)** The ID disappears · **C)** The server crashes
+
+<details>
+<summary>Answer</summary>
+
+**B.** The outer `logRequests` kept the old `r`. The inner `r.WithContext(ctx)` does not change that request's context.
+Inner handlers see the logger with an ID; the outer record uses the fallback without one. A and C are therefore wrong.
+
+</details>
+
+## Deliberate leak demonstration: error text
+
+**This section deliberately shows a leak.** Addresses are demo values in the `.test` domain; the password is also a demo value.
+No real emails or passwords were used. Later sections omit or mask such values in log lines.
+
+In the first slog version, `writeError` still logged the complete error:
+
+```go
+func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	p := problemFor(err)
+	loggerFrom(r.Context()).Warn("xato", "status", p.Status, "err", err)
+	writeProblem(w, p)
+}
+```
+
+`problemFor` prepares a safe response. But for the `err` attribute in `Warn`, the JSON handler writes the text of `err.Error()`.
+Then `writeProblem` sends the response. For `POST /login` with an unknown email, how many lines appear, and which comes first?
+
+**A)** Only the request record · **B)** error first, then request · **C)** request first, then error
+
+<details>
+<summary>Answer</summary>
+
+**B.** `writeError` runs inside the inner handler. `logRequests` writes after `next` returns.
+A overlooks the error record; C overlooks call order.
+
+</details>
+
+`curl -s` hides progress messages; `-o /dev/null` discards the body. `-w` prints the status and `X-Request-Id`.
+`%header{x-request-id}` reads the response header; `\n` ends the line. `-H` sets the JSON type; `-d` supplies the body.
+`grep` finds lines containing that ID:
+
+```console
+$ curl -s -o /dev/null -w '%{http_code} %header{x-request-id}\n' localhost:41573/login -H 'Content-Type: application/json' -d '{"email":"nodira@bozor.test","password":"x"}'
+401 TOTL5AHCCMP4DYEPAUTBRZRKVZ
+```
+
+```console
+$ grep TOTL5AHCCMP4DYEPAUTBRZRKVZ api.log
+{"time":"2026-11-28T18:25:00.683931289+05:00","level":"WARN","msg":"xato","request_id":"TOTL5AHCCMP4DYEPAUTBRZRKVZ","status":401,"err":"email yoki parol notoʻgʻri: email \"nodira@bozor.test\": foydalanuvchi topilmadi"}
+{"time":"2026-11-28T18:25:00.684008373+05:00","level":"INFO","msg":"soʻrov","request_id":"TOTL5AHCCMP4DYEPAUTBRZRKVZ","method":"POST","path":"/login","status":401,"dur":53051991}
+```
+
+Both lines have the same `request_id`. But the email remains inside `err`: the old `UserByEmail` added it to the error:
+
+```go
+return User{}, fmt.Errorf("email %q: %w", email, ErrUserNotFound)
+```
+
+`%q` quotes the email; `%w` wraps `ErrUserNotFound`. Changing the format did not clean the contents.
+
+Now the password contains an unescaped `\u` sequence. JSON expects four hexadecimal digits after `\u`.
+The next request violates that rule. What do you expect when the full `err` is logged?
+
+**A)** Only 400 · **B)** a password fragment · **C)** the entire password
+
+<details>
+<summary>Answer</summary>
+
+**B.** In this Go version the decoder includes the invalid sequence in its error text: a backslash and five letters.
+It is not the entire password, but it is part of a secret. A overlooks error text; C overlooks that the rest is not shown.
+
+</details>
+
+```console
+$ curl -s -o /dev/null -w '%{http_code} %header{x-request-id}\n' localhost:41573/login -H 'Content-Type: application/json' -d '{"email":"jasur@bozor.test","password":"Samarqand\ulugbek1394"}'
+400 54MDPNFKN23KVF5FUBRO5FGRYM
+```
+
+```console
+$ grep 54MDPNFKN23KVF5FUBRO5FGRYM api.log
+{"time":"2026-11-28T18:25:00.701952741+05:00","level":"WARN","msg":"xato","request_id":"54MDPNFKN23KVF5FUBRO5FGRYM","status":400,"err":"body JSON sifatida oʻqilmadi: invalid escape sequence `\\ulugb` in string"}
+{"time":"2026-11-28T18:25:00.70198976+05:00","level":"INFO","msg":"soʻrov","request_id":"54MDPNFKN23KVF5FUBRO5FGRYM","method":"POST","path":"/login","status":400,"dur":85158}
+```
+
+`invalid escape sequence` identifies an invalid JSON escape. The log's JSON represents the backslash as `\\`.
+The problem is not limited to the login handler: the shared `writeError` logged a `decodeJSON` error.
+
+The video had `dur:121904087` for this login record; this run had `53051991` nanoseconds: about 122 ms and 53 ms.
+The ratio is about 2.3; this is one sample, not a slog performance measurement. Argon2id and machine load affect the duration.
+The important result is the structure: two lines share one ID, and the leak is in the error attribute.
+
+## Selected text and fields
+
+OWASP advises against directly recording data such as passwords and session IDs. Email can also need special treatment.
+In this lesson, bozor omits email from logs entirely. Log copies may reach several services and people; deleting every copy is difficult.
+
+The final `writeError`:
+
+```go
+func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	p := problemFor(err)
+	logger := loggerFrom(r.Context())
+	if p.Status >= 500 {
+		logger.Error("ichki xato", "status", p.Status, "err", err)
+	} else {
+		logger.Warn("mijoz xatosi", "status", p.Status, "detail", p.Detail)
+	}
+	writeProblem(w, p)
+}
+```
+
+Lines 1–3 get the status and logger. Lines 4–5 log a 5xx internal error at `Error`.
+Lines 6–7 log `status` and `detail` for 4xx at `Warn`. Lines 8–10 close the condition and send the response.
+For these two requests, `detail` is constant text from our code. The decoder's text is not included.
+
+**The status alone does not guarantee confidentiality.** Making `detail` visible to the client does not always make it suitable for logs.
+For example, this project's stock error inserts a product name into `detail`. Review inserted values in each new error.
+A 5xx `err` is not automatically safe either: library errors may contain a DSN, email or request data.
+Control that text at its source or log a safe error class. This example is not a general secret filter.
+
+Both email-inserting paths in the store have been removed:
+
+```go
+if errors.Is(err, pgx.ErrNoRows) {
+	return User{}, ErrUserNotFound
+}
+if err != nil {
+	return User{}, fmt.Errorf("foydalanuvchi oʻqilmadi: %w", err)
+}
+```
+
+`errors.Is` checks for a missing user; it returns `ErrUserNotFound` directly.
+Other errors are wrapped with `%w`, without inserting an email into the format. This fragment is from `UserByEmail`.
+The write error in `AddUser` no longer adds the email either.
+
+Restart the API with the final code. What should remain after repeating the two requests above?
+
+**A)** Email and password fragment · **B)** safe `detail` and status · **C)** no error records at all
+
+<details>
+<summary>Answer</summary>
+
+**B.** The security event remains, but the raw error text does not. A is the old version; C removes the event entirely.
+The request record can still be found through `request_id`.
+
+</details>
+
+```console
+$ go build ./cmd/api && ./api -port 41573 > api.log
+```
+
+```console
+$ curl -s -o /dev/null -w '%{http_code} %header{x-request-id}\n' localhost:41573/login -H 'Content-Type: application/json' -d '{"email":"nodira@bozor.test","password":"x"}'
+401 FJLLXX5KQJLDAK6H43LWKBROPF
+```
+
+```console
+$ curl -s -o /dev/null -w '%{http_code} %header{x-request-id}\n' localhost:41573/login -H 'Content-Type: application/json' -d '{"email":"jasur@bozor.test","password":"Samarqand\ulugbek1394"}'
+400 BMZ4O3ZGNDMP43NMPL2WZZTLJG
+```
+
+```console
+$ grep WARN api.log
+{"time":"2026-11-28T18:25:01.361988668+05:00","level":"WARN","msg":"mijoz xatosi","request_id":"FJLLXX5KQJLDAK6H43LWKBROPF","status":401,"detail":"email yoki parol notoʻgʻri"}
+{"time":"2026-11-28T18:25:01.369898864+05:00","level":"WARN","msg":"mijoz xatosi","request_id":"BMZ4O3ZGNDMP43NMPL2WZZTLJG","status":400,"detail":"body bitta JSON obyekt boʻlsin, faqat maʼlum kalitlar bilan"}
+```
+
+```console
+$ grep -c -e nodira -e ulugb api.log
+0
+```
+
+`grep -c` counts matching lines; each `-e` supplies a search string. With no matches it prints `0`, but grep exits with code `1`.
+This does not mean the API response failed: there are no matching lines. This check proves only that these two demo values are absent.
+To check for other secrets, review the log fields and error paths as well.
+
+| Situation | What reaches the log | What is omitted |
+|---|---|---|
+| login rejected | `Warn`, `status`, selected `detail`, ID | email |
+| malformed JSON | `Warn`, `status`, selected `detail`, ID | the decoder's password fragment |
+| internal error | `Error`, reviewed internal `err`, ID | personal data previously inserted into the text |
+
+`recoverPanic` also logs `panic` and `stack` at `Error`. A panic value may be arbitrary: its contents need the same review.
+A startup configuration error occurs before the logger exists and appears as plain text on stderr.
+
+## Common mistakes
+
+**A key without its value.** This code compiles, but `status` has no value.
+The complete helper file below is not kept in the course folder; the video script creates and then removes it.
+Create it as `cmd/api/vet_demo.go` in a project copy:
+
+```go
+package main
+
+import "log/slog"
+
+func vetDemo(logger *slog.Logger) {
+	logger.Info("soʻrov", "status")
+}
+```
+
+```console
+$ grep -n Info cmd/api/vet_demo.go
+6:	logger.Info("soʻrov", "status")
+```
+
+```console
+$ go vet ./cmd/api
+cmd/api/vet_demo.go:6:2: call to slog.Logger.Info missing a final value
+```
+
+`grep -n` includes the line number. `6:2` means line six, column two.
+`missing a final value` means the final key needs a value. At runtime slog creates a `!BADKEY` key; it does not panic.
+Fix: `logger.Info("soʻrov", "status", 200)`. After removing the helper file, vet passes silently.
+Vet finds malformed calls like this; it does not automatically detect emails or secrets.
+
+**Assuming JSON format provides security by itself.** Both log lines in the leak section were valid JSON.
+The fix changes more than format: selected text in `writeError`, no email in store errors, and fields selected by `LogValue()`.
+
+**Assuming every handler uses `String()`.** The result for `config` was `{}`, while `User` outputs its exported email.
+Use `LogValue()` for the log representation. If you turn the value into text with `fmt.Sprintf` first, slog no longer sees the original value's method.
+
+**Using a logger without the context.** Calling the base logger or `slog.Info` inside a request does not automatically attach the ID.
+In this project, use `loggerFrom(r.Context())` and preserve middleware order.
+
+## Check yourself
+
+1. Why do all inner records for one request share the same `request_id`?
+
+<details>
+<summary>Answer</summary>
+
+`requestID` attaches the ID with `With` and stores the logger in the context. Inner functions retrieve it through `loggerFrom`.
+
+</details>
+
+2. Why does the 4xx branch log selected `detail` instead of raw `err`?
+
+<details>
+<summary>Answer</summary>
+
+`err` can contain client-supplied text, including a password fragment. In these two cases, `detail` is constant safe text. Each new case still needs review.
+
+</details>
+
+3. With a `Warn` minimum, which of `Debug`, `Info`, `Warn` and `Error` appear?
+
+<details>
+<summary>Answer</summary>
+
+`Warn` and `Error`. The minimum itself is included; the two lower levels are discarded.
+
+</details>
+
+4. GB-7.05: why is checking stock with atomic `Load` and then decrementing with `Add` insufficient?
+
+<details>
+<summary>Answer</summary>
+
+Two atomic operations do not form one step. Another goroutine can change stock between them. A logical race condition remains even without a data race.
+
+</details>
+
+## Homework
+
+[Course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-02-slog) · [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-02-slog/TASK.md).
+
+🟢 **Login event.** In `cmd/api/auth.go`, write an `Info` record with the request logger after setting the cookie.
+Use message `login`, attribute key `user`, and value `u`. Keep `request_id`.
+
+🟡 **A safe user representation.** In `internal/store/store.go`, write `User.LogValue() slog.Value`.
+Keep only `id` (`slog.Int64`) and `role` (`slog.String`). Omit email and the password hash.
+Do not change the test files. `LogValue` runs without Postgres; `LoginLog` uses the real database.
+
+Predict why the first test fails on the starter: **A)** no database · **B)** no method · **C)** invalid JSON.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The starter lacks `User.LogValue`. Its JSON is valid, but includes the exported email. In the test log below, the demo email is replaced with `[email masked]`; other output is unchanged.
+
+</details>
+
+```console
+$ go test ./internal/store -run LogValue -count=1
+--- FAIL: TestUserLogValue (0.00s)
+    tekshiruv_test.go:22: User'da LogValue metodi yoʻq: JSON handler uni json.Marshal qiladi va email chiqadi (TASK.md, 2-qadam).
+        hozir: {"time":"2026-11-28T18:25:02.48162711+05:00","level":"INFO","msg":"login","user":{"id":3,"email":"[email masked]","role":"admin"}}
+    tekshiruv_test.go:26: log qatorida email yoki parol hash'i bor:
+        {"time":"2026-11-28T18:25:02.48162711+05:00","level":"INFO","msg":"login","user":{"id":3,"email":"[email masked]","role":"admin"}}
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/store	0.002s
+FAIL
+```
+
+```console
+$ go test ./cmd/api -run LoginLog -count=1
+--- FAIL: TestLoginLogLine (0.16s)
+    tekshiruv_test.go:31: log'da "login" qatori yoʻq (TASK.md, 1-qadam: login handler'ida, cookie yozilgandan keyin soʻrovning logger'i bilan Info darajada: xabar "login", atribut "user"). Hozirgi log:
+        {"time":"2026-11-28T18:25:02.953540637+05:00","level":"INFO","msg":"soʻrov","request_id":"6U2HN55KR6Y5E4AWIHNAYWV2KA","method":"POST","path":"/login","status":200,"dur":63668010}
+FAIL
+FAIL	github.com/abdurahmon27/bozor/cmd/api	0.220s
+FAIL
+```
+
+The second message, `login qatori yoʻq`, means the login record is missing. The file and line number identify the assertion in the test.
+These are the two expected starter failures. The lesson's completed logging rules already pass:
+
+```console
+$ go test ./cmd/api -run Slog -count=1
+ok  	github.com/abdurahmon27/bozor/cmd/api	0.054s
+```
+
+[Login answer](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-02-slog/solution/cmd/api/auth.go) and [User answer](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-02-slog/solution/internal/store/store.go):
+
+<details>
+<summary>Answer</summary>
+
+One additional line after setting the cookie:
+
+```go
+loggerFrom(r.Context()).Info("login", "user", u)
+```
+
+`u` is the user who logged in. Its log representation is:
+
+```go
+func (u User) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Int64("id", u.ID),
+		slog.String("role", u.Role),
+	)
+}
+```
+
+`slog.Int64` preserves the ID type; `slog.String` takes the role. The group has two attributes.
+There is no need to change the API's JSON tags to hide email: `LogValue()` selects only the slog representation.
+The resulting `user` has only `id` and `role`; an ID can still identify a person, so restrict access and retention.
+
+</details>
+
+To check the answer, enter `solution`; `cd` changes the working folder.
+These commands were also rerun; your test durations will differ:
+
+```console
+$ go test ./internal/store -run LogValue -count=1
+ok  	github.com/abdurahmon27/bozor/internal/store	0.002s
+$ go test ./cmd/api -run LoginLog -count=1
+ok  	github.com/abdurahmon27/bozor/cmd/api	0.231s
+$ go test ./... -count=1
+?   	github.com/abdurahmon27/bozor	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/api	3.514s
+ok  	github.com/abdurahmon27/bozor/internal/password	0.323s
+?   	github.com/abdurahmon27/bozor/internal/pgtest	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/store	0.834s
+$ go vet ./...
+```
+
+`go vet ./...` printed nothing.
+
+The actual login record from the manual check:
+
+```console
+$ grep '"msg":"login"' api.log
+{"time":"2026-11-28T18:33:42.389504771+05:00","level":"INFO","msg":"login","request_id":"4IC4MAYWTAIZL5J4QLABHRHB6K","user":{"id":3,"role":"admin"}}
+```
+
+Your own solution should pass both targeted checks and the full `go test ./...`.
+For a manual check, log in with the seed admin from TASK.md; do not log the cookie or response body.
+`grep '"msg":"login"' api.log` should show `id:3` and `role:"admin"` inside `user`.
+Stop the server with `Ctrl+C`. Then remove only your own lab project and its volume:
+
+```bash
+docker compose -p gb802written down -v
+```
+
+Next: [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03/en), finishing an active request after a `SIGTERM` signal.
+
+## Sources
+
+- [Go log/slog](https://pkg.go.dev/log/slog)
+- [JSONHandler.Handle](https://pkg.go.dev/log/slog#JSONHandler.Handle)
+- [Level](https://pkg.go.dev/log/slog#Level)
+- [HandlerOptions](https://pkg.go.dev/log/slog#HandlerOptions)
+- [Logger.With](https://pkg.go.dev/log/slog#Logger.With)
+- [LogValuer](https://pkg.go.dev/log/slog#LogValuer)
+- [Default](https://pkg.go.dev/log/slog#Default)
+- [SetDefault](https://pkg.go.dev/log/slog#SetDefault)
+- [Go 1.21: slog](https://go.dev/doc/go1.21#slog)
+- [Structured Logging with slog](https://go.dev/blog/slog)
+- [go vet: slog analyzer](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/slog)
+- [context](https://pkg.go.dev/context)
+- [context.WithValue](https://pkg.go.dev/context#WithValue)
+- [time.Duration](https://pkg.go.dev/time#Duration)
+- [fmt](https://pkg.go.dev/fmt#hdr-Printing)
+- [net/http.Handler](https://pkg.go.dev/net/http#Handler)
+- [sync/atomic](https://pkg.go.dev/sync/atomic)
+- [OWASP Logging Cheat Sheet: Data to exclude](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude)
+- [OWASP: Disposal of logs](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#disposal-of-logs)
+- [The Twelve-Factor App: XI. Logs](https://12factor.net/logs)
+- [RFC 8259 §7](https://www.rfc-editor.org/rfc/rfc8259#section-7)
+- [RFC 9457 §3.1.4](https://www.rfc-editor.org/rfc/rfc9457#section-3.1.4)
+- [curl -w](https://curl.se/docs/manpage.html#-w)
+- [GNU grep](https://www.gnu.org/software/grep/manual/grep.html#Matching-Control)
+- [Bash: Redirecting Output](https://www.gnu.org/software/bash/manual/bash.html#Redirecting-Output)
+
+Rerun results: `go1.27.4 linux/amd64`, 2026-11-28; `CGO_ENABLED=0`, PostgreSQL 18 in Docker.
+The video duration above is quoted for comparison; all other console results come from this verification.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-02-slog)
+
+---
+
+← Previous lesson: [GB-8.01](/lab/youtube/gb/gb-8-01/en) · Next lesson: [GB-8.03](/lab/youtube/gb/gb-8-03/en) → · [All lessons](/lab/youtube/gb)
+
+</div>
