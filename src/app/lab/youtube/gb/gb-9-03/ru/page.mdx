@@ -1,0 +1,1072 @@
+---
+title: "Ключ идемпотентности: один заказ без дубликатов"
+date: "2026/11/30"
+description: "Защитите POST /orders от дублей: Idempotency-Key, сохранённый ответ в Postgres, 409, 422 и повторный захват просроченного ключа."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 1
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-03/ru"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-03"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-03/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-03/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-03"
+---
+
+<div lang="ru">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-9-03) · **Русский** · [English](/lab/youtube/gb/gb-9-03/en)  
+Урок GB-9.03 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-03) · ▶️ видео скоро · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency)
+
+> Это полная письменная версия видеоурока: по ней можно учиться, не смотря (и не слушая) видео. Само видео на узбекском языке.
+
+## Что вы узнаете
+
+Клиент заказал одну порцию чая. Ответ не пришёл, клиент повторил запрос, и в базе появились два заказа. Как сделать повтор безопасным?
+
+**Одна идея:** сервер должен узнавать повторное намерение клиента. Клиент создаёт один ключ на намерение; сервер сохраняет результат вместе с заказом.
+
+К концу урока вы:
+
+- найдёте SQL-запросами два заказа после таймаута и двойное уменьшение остатка;
+- создадите `Idempotency-Key` до попыток и разберёте границы `Begin` и `Finish`;
+- проверите сохранённый ответ, `422` при другом теле и `409` при параллельном повторе;
+- повторно захватите просроченный ключ одной SQL-командой.
+
+| Слово | Простой смысл | Английский термин |
+|---|---|---|
+| ключ идемпотентности | общий идентификатор всех попыток одного намерения | idempotency key |
+| отпечаток запроса | SHA-256 для сравнения байтов тела | request fingerprint |
+| возврат сохранённого ответа | прежние статус и тело без создания нового заказа | response replay |
+
+Вспомогательные понятия: **UUID** — формат идентификатора; используемый здесь вариант v4 генерируется случайно.
+`bytes.Equal` сравнивает два слайса байтов. **Идемпотентность** управляет предполагаемым эффектом повторного запроса.
+
+## Что нужно знать заранее
+
+- [GB-9.02 · Повторы](/lab/youtube/gb/gb-9-02/ru): `Policy.Do`, таймаут и `Retryable`.
+- [GB-5.07 · Транзакция](/lab/youtube/gb/gb-5-07/ru): `pgx.Tx`, `COMMIT`, `ROLLBACK`.
+- [GB-9.01 · Очередь заданий](/lab/youtube/gb/gb-9-01/ru): lease, токен получения и задание чека.
+- [GB-5.03 · SQL-таблица](/lab/youtube/gb/gb-5-03/ru), [GB-5.04 · JOIN и NULL](/lab/youtube/gb/gb-5-04/ru), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/ru), [GB-5.06 · Миграция](/lab/youtube/gb/gb-5-06/ru), [GB-5.08 · Блокировка](/lab/youtube/gb/gb-5-08/ru), [GB-5.10 · Postgres API](/lab/youtube/gb/gb-5-10/ru).
+- [GB-6.01 · Защита HTTP](/lab/youtube/gb/gb-6-01/ru), [GB-6.02 · Problem JSON](/lab/youtube/gb/gb-6-02/ru), [GB-6.04 · Сессия](/lab/youtube/gb/gb-6-04/ru), [GB-6.06 · Владение](/lab/youtube/gb/gb-6-06/ru): аутентификация, `user_id`, SHA-256 и ответы с ошибками.
+- [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/ru), [GB-7.07 · Импортёр](/lab/youtube/gb/gb-7-07/ru), [GB-8.01 · Конфигурация](/lab/youtube/gb/gb-8-01/ru), [GB-8.02 · Логи](/lab/youtube/gb/gb-8-02/ru), [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04/ru), [GB-8.08 · Релиз](/lab/youtube/gb/gb-8-08/ru).
+- [GB-2.01 · Слайс](/lab/youtube/gb/gb-2-01/ru), [GB-2.03 · Структура](/lab/youtube/gb/gb-2-03/ru), [GB-2.04 · Указатель и интерфейс](/lab/youtube/gb/gb-2-04/ru), [GB-2.05 · Метод](/lab/youtube/gb/gb-2-05/ru), [GB-2.08 · Error](/lab/youtube/gb/gb-2-08/ru), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/ru), [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/ru).
+
+Работайте в `go-backend-uz/lessons/gb-9-03-idempotency`. Это отдельный модуль; нужны локальные Go, Docker Compose, curl и goose.
+`cd` переходит в нужную папку. Playground не запускает лабораторию с Postgres.
+
+**Вспомните:** `Policy.Do` отправил запрос трижды, каждый раз таймаут. Сколько заказов может быть в базе?
+**A)** 0 · **B)** 1 · **C)** 0…3.
+
+<details>
+<summary>Ответ</summary>
+
+**C.** Таймаут означает отсутствие ответа. Каждая попытка могла выполниться на сервере или вообще не дойти. A и B сводят неизвестный результат к одному числу.
+
+</details>
+
+### Отдельная лаборатория
+
+В видео используются `gb903`, порт БД `5593` и порт API `8794`. Здесь проверено с `gb903-docs`, `19593` и `18794`.
+Эти порты должны быть свободны. Следующий Compose-файл относится только к этой лаборатории; `trust` допускает подключение через loopback без пароля.
+Не заменяйте Compose-файл курса. Все команды выполняются из папки урока.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export LAB_LESSON_DIR="$PWD"
+export COMPOSE_FILE=/tmp/gb903-docs/compose.yaml COMPOSE_PROJECT_NAME=gb903-docs
+export DATABASE_URL=postgres://bozor@127.0.0.1:19593/bozor
+mkdir -p /tmp/gb903-docs
+cat > /tmp/gb903-docs/compose.yaml <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_DB: bozor
+      POSTGRES_HOST_AUTH_METHOD: trust
+      PGUSER: bozor
+      PGDATABASE: bozor
+    ports:
+      - "127.0.0.1:19593:5432"
+    volumes:
+      - data:/var/lib/postgresql
+      - "${LAB_LESSON_DIR}/seed.sql:/lab/seed.sql:ro"
+      - "${LAB_LESSON_DIR}/qulf.sql:/lab/qulf.sql:ro"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      interval: 1s
+      retries: 30
+volumes:
+  data:
+YAML
+docker compose up -d --wait db
+export GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DATABASE_URL" GOOSE_MIGRATION_DIR=migrations
+goose up
+docker compose exec -T db psql -q -f /lab/seed.sql
+go build -o /tmp/gb903-docs/api ./cmd/api
+```
+
+`GOTOOLCHAIN` выбирает версию. С `CGO_ENABLED=0` gcc не нужен.
+`COMPOSE_FILE` и `COMPOSE_PROJECT_NAME` действуют и для следующих команд Compose.
+`LAB_LESSON_DIR` подключает к контейнеру только `seed.sql` и `qulf.sql`. `up -d --wait db` ждёт готовности БД.
+`goose up` применяет девять миграций; `seed.sql` возвращает данные этой отдельной базы в исходное состояние.
+`go build -o` записывает бинарный файл в `/tmp`. Если goose не установлен, возьмите версию из README курса в источниках.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+Запустите следующую команду в одном терминале и оставьте его открытым. Во второй терминал также перенесите строки `export` выше.
+
+```bash
+/tmp/gb903-docs/api -host 127.0.0.1 -port 18794
+```
+
+Сообщение `bozor API ishga tushdi` в логе означает запуск API; `addr` — адрес прослушивания.
+Блоки console на этой странице получены повторным запуском. Числа из видео отдельно помечены как «видео»; это не новые измерения.
+
+## Ответ не пришёл, а заказ записан
+
+`cmd/mijoz` входит как пользователь из seed и отправляет `product_id: 3`, `quantity: 1`.
+**Прокси** — промежуточный сервер, передающий запрос API. `httputil.ReverseProxy` задерживает первый ответ `/orders` до 1.5 секунды.
+У клиента `Timeout` равен 1 секунде, предел `Policy.Do` — три попытки.
+При отключении клиента ожидание прокси тоже может закончиться; API уже передал ему ответ.
+
+| Этап | API и база | Клиент |
+|---|---|---|
+| Начало | Заказы 41, 42; чая 8 единиц | Одно намерение |
+| Первая попытка | Записан 43; чая 7 | Ждёт ответ |
+| 1 секунда | Заказ уже существует | Таймаут |
+| Повтор | Записан 44; чая 6 | Получает `201` |
+
+**Предскажите:** клиент увидел один `201`. Сколько новых заказов записано в базе?
+**A)** 1 · **B)** 2 · **C)** 0.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Первая попытка тоже выполнилась. A считает ответы, увиденные клиентом; C принимает таймаут за отсутствие выполнения.
+
+</details>
+
+```console
+$ go run ./cmd/mijoz -api http://127.0.0.1:18794
+1-urinish: Post "http://127.0.0.1:41745/orders": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2-urinish: 201 Created · buyurtma 44
+```
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, status FROM orders WHERE id > 42 ORDER BY id'
+ id | status 
+----+--------
+ 43 | yangi
+ 44 | yangi
+(2 rows)
+```
+
+```console
+$ docker compose exec -T db psql -c 'SELECT name, stock FROM products WHERE id = 3'
+ name | stock 
+------+-------
+ choy |     6
+(1 row)
+```
+
+`-api` задаёт адрес лаборатории. `docker compose exec -T db` выполняет команду в контейнере БД без подключения терминала.
+`psql -c` выполняет SQL; `ORDER BY id` упорядочивает вывод. `yangi` означает начальное состояние заказа, «новый».
+`context deadline exceeded` — срок истёк; `awaiting headers` — ожидались заголовки ответа.
+Это не сообщение об откате на сервере. `Created` — `201`, заказ создан.
+
+В логе API обе попытки имеют `201`. Первый обработчик: **видео 16.53 ms (около 17 ms), здесь 8.51 ms**.
+Второй: **видео 4.84 ms, здесь 2.94 ms**. Это длительность обработчика; ожидание клиента в 1 секунду — другая величина.
+
+## Идемпотентность: предполагаемый эффект на сервере
+
+Запрос **идемпотентен**, если его повторение не умножает предполагаемый эффект на сервере.
+Байты ответа и статус могут различаться: первый `DELETE` может вернуть `204`, следующий — `404`.
+`GET`, `PUT`, `DELETE` и остальные безопасные методы идемпотентны; у обычного `POST /orders` такой гарантии нет.
+
+[RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2) описывает два основания для автоматического повтора:
+известно, что семантика запроса идемпотентна, или можно установить, что исходный запрос не применялся.
+Ключ реализует первый вариант для этого endpoint. Одной отправки заголовка недостаточно: сервер должен его поддерживать.
+
+## Создавайте ключ до попыток
+
+`Idempotency-Key` обозначает намерение клиента и не меняется при повторных попытках.
+[IETF httpapi draft-09](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-09) пока является проектом стандарта.
+Он требует значение Structured Field String в кавычках и рекомендует UUID либо похожий случайный идентификатор.
+В Go 1.27.4 `uuid.New()` сейчас эквивалентен `NewV4()`: из 128 бит 122 случайны.
+`String()` возвращает обычную запись из 36 символов. Это не означает, что все версии UUID случайны.
+
+Ниже функция `retrying` из `cmd/mijoz/main.go`. `mijoz` — программа-клиент; `urinish` — одна попытка.
+
+```go
+func retrying(client *http.Client, base string, body []byte, c config) error {
+	policy := retry.Policy{MaxAttempts: 3, Base: 200 * time.Millisecond, Max: time.Second}
+	key := ""
+	if c.key {
+		key = uuid.New().String() // bitta niyat — bitta kalit: urinishlardan OLDIN
+	}
+	attempt := 0
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := policy.Do(ctx, func(ctx context.Context) error {
+		attempt++
+		if c.key && c.perTry {
+			key = uuid.New().String() // XATO: har urinish — yangi niyat boʻlib qoladi
+		}
+		label := fmt.Sprintf("%d-urinish", attempt)
+		if key != "" {
+			label += " · kalit " + key[:8] // UUID'ning boshi: qaysi kalit ketdi
+		}
+		res, err := post(ctx, client, base, body, key)
+		if err != nil {
+			fmt.Printf("%s: %v\n", label, err)
+			return err
+		}
+		fmt.Printf("%s: %s\n", label, res)
+		if res.code/100 != 2 {
+			return &retry.StatusError{Code: res.code}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("buyurtma yuborilmadi: %w", err)
+	}
+	return nil
+}
+```
+
+| Строки | Код | Что делает |
+|---|---|---|
+| 1–2 | `retrying`, `policy` | `client` — HTTP-клиент, `base` — URL прокси, `body` — байты JSON, `c` — флаги; три попытки, окно 200 ms…1 s. |
+| 3–6 | `key`, `c.key`, `uuid.New` | При `-kalit` создаётся один UUID. `=` присваивает значение существующей переменной. |
+| 7–9 | `attempt`, `ctx`, `defer cancel()` | Счётчик; 10 секунд на все попытки; освобождение ресурсов context. |
+| 10–14 | `policy.Do`, `attempt++`, `c.perTry` | Замыкание выполняется при каждой попытке. `-har-safar` намеренно включает ошибку с новым ключом. |
+| 15–18 | `label`, `Sprintf`, `key[:8]` | Номер попытки; если ключ есть, в метку добавляются его первые восемь символов. |
+| 19–23 | `post`, `err`, `Printf` | Один POST; сетевую ошибку выводит на экран и возвращает политике повторов. |
+| 24–27 | `res`, `res.code/100`, `StatusError` | Печатает результат; статус вне 2xx превращает в ошибку, понятную политике повторов. |
+| 28–34 | `return nil`, `%w`, завершение | Успех завершает повторы; ошибка незавершённой операции оборачивается; иначе функция возвращает `nil`. |
+
+Внутри `post(ctx, client, base, body, key)` заголовок устанавливается так:
+
+```go
+		req.Header.Set("Idempotency-Key", strconv.Quote(key)) // "…": IETF draft'dagi shakl
+```
+
+`req` — запрос, созданный `http.NewRequestWithContext`. `Header.Set` устанавливает значение; `strconv.Quote` добавляет кавычки.
+`client.Do` отправляет запрос, `res` хранит статус и краткий текст. Байты тела при повторе тоже не меняются.
+
+| Состояние | `key` | Следующий шаг |
+|---|---|---|
+| Новое намерение | Создаётся один раз | Первый POST |
+| Таймаут этого намерения | Сохраняется | Повтор с тем же телом |
+| Другой заказ | Новое значение | Новый POST |
+
+## Ключ, отпечаток запроса и сохранённый ответ
+
+Сервер должен различать один ключ с разными телами. Для **отпечатка запроса** `Hash(raw)` вычисляет SHA-256 всего тела.
+Даже если смысл JSON тот же, другой пробел меняет байты: в этой политике это `422`.
+`user_id` берётся из сессии; клиент не выбирает владельца через тело.
+Следующая полная миграция привязывает ключ к пользователю.
+
+```sql filename="migrations/00009_idempotency_keys.sql" showLineNumbers
+-- +goose Up
+-- Idempotency-Key (GB-9.03): mijoz bitta niyatga (bitta buyurtmaga) bitta kalit beradi va qayta urinishda shu kalitni
+-- yuboradi. Server kalitni shu jadvalda eslab qoladi: birinchi soʻrov bajariladi, takrorga saqlangan javob qaytadi.
+-- Kalit foydalanuvchiga bogʻlangan (PRIMARY KEY (user_id, key)): boshqa foydalanuvchi shu kalit bilan
+-- sizning javobingizni ololmaydi (IETF draft, Security Considerations: «unique composite key»).
+-- Holatlar: jarayonda (kalit egallandi, buyurtma hali yozilmoqda) → tayyor (javob saqlandi, buyurtma bilan bitta COMMIT'da).
+-- claim — egallagan soʻrovning tasodifiy belgisi: Finish va Release faqat oʻz belgisi turgan qatorni oʻzgartiradi.
+CREATE TABLE idempotency_keys (
+    user_id       bigint      NOT NULL REFERENCES users (id),
+    key           text        NOT NULL,
+    request_hash  bytea       NOT NULL,
+    claim         text        NOT NULL,
+    status        text        NOT NULL DEFAULT 'jarayonda',
+    response_code integer,    response_body bytea,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    expires_at    timestamptz NOT NULL,
+    PRIMARY KEY (user_id, key),
+    CHECK (status IN ('jarayonda', 'tayyor')),
+    CHECK (length(key) BETWEEN 1 AND 255)
+);
+-- Tozalash (idem.Cleanup: DELETE … WHERE expires_at < now()) jadvalni oxirigacha oʻqimasin.
+CREATE INDEX idempotency_keys_expires_idx ON idempotency_keys (expires_at);
+
+-- +goose Down
+DROP TABLE idempotency_keys;
+```
+
+| Строки | Что хранится или проверяется |
+|---|---|
+| 1–7 | Направление goose и комментарии к схеме. |
+| 8–10 | Таблица; `REFERENCES` на существующего пользователя; строка ключа. |
+| 11–12 | Отпечаток в `bytea`; случайный токен получения (`claim`) этого запроса. |
+| 13–14 | `jarayonda` или `tayyor`; статус ответа и байты тела. |
+| 15–16 | Время создания и истечения в `timestamptz`; `now()` — начало транзакции. |
+| 17–20 | Уникальная пара `(user_id, key)`; два состояния; длина 1–255. |
+| 21–22 | Индекс времени истечения помогает поиску при очистке. |
+| 24–25 | При откате goose удаляет таблицу. |
+
+`NOT NULL` задаёт обязательный столбец, `DEFAULT` — начальное значение.
+`response_code` и `response_body` до завершения равны `NULL`; `CHECK` ограничивает состояния и длину.
+Ключ одного пользователя не открывает ответ другого. При добавлении endpoint в область ключа нужно включить и endpoint.
+
+Ниже полный исходный `internal/idem/idem.go`. Отсутствие повторного захвата просроченного ключа в `Begin` — намеренно оставленное задание.
+
+```go filename="internal/idem/idem.go" showLineNumbers
+// Package idem — Idempotency-Key (GB-9.03): POST soʻrovini xavfsiz qayta yuborish.
+//
+// Mijoz bitta niyatga (masalan, bitta buyurtmaga) bitta kalit yasaydi va har urinishda shu kalitni
+// Idempotency-Key sarlavhasida yuboradi (IETF httpapi draft «The Idempotency-Key HTTP Header Field»; amalda: Stripe).
+// Server kalitni idempotency_keys jadvalida eslab qoladi, ikki bosqichda:
+//
+//  1. Begin — kalitni egallash: INSERT … ON CONFLICT DO NOTHING, alohida va darhol COMMIT. Shuning uchun parallel
+//     kelgan nusxa «jarayonda» qatorni koʻradi va 409 oladi (kutib qolmaydi).
+//  2. Finish — natija (status, javob kodi va body) buyurtma bilan BITTA transaction'da yoziladi: buyurtma bor
+//     boʻlsa, uning javobi ham bor; buyurtma yozilmasa, javob ham yoʻq.
+//
+// Egasi: Begin har egallashga tasodifiy belgi (claim) beradi. Finish va Release faqat shu belgi turgan qatorni
+// oʻzgartiradi: muddati oʻtib kalit boshqa soʻrovga oʻtgan boʻlsa (vazifa, TASK.md), eski soʻrov uning qatoriga tegmaydi.
+//
+// Takroriy soʻrov: kalit va body hash'i bir xil → saqlangan javob (baytma-bayt); body boshqa → ErrMismatch (422);
+// birinchisi hali bajarilmoqda → ErrInProgress (409). Xatoda Release oʻz «jarayonda» qatorini oʻchirishga urinadi:
+// qator oʻchsa, qayta urinish yangidan boshlanadi.
+//
+// Muddat: Lease egallash transactionʻi boshidan, TTL buyurtma transactionʻi boshidan (now()) sanaladi; eski qatorlarni
+// Cleanup oʻchiradi (worker, taxminan har daqiqada); muddat oʻtishi qatorni oʻzidan oʻchirmaydi.
+package idem
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Header — soʻrov sarlavhasining nomi (IETF draft, 2-boʻlim).
+const Header = "Idempotency-Key"
+
+const (
+	// Lease — «jarayonda» kalitning muddati; tugagach qator oʻchmaydi. Qayta egallash — vazifadagi Begin
+	// (GB-9.01'dagi lease gʻoyasi). cmd/api buyurtma ishini undan qisqa muddat bilan cheklaydi (orderTimeout, 20 s);
+	// baribir kechikkan soʻrovni claim belgisi toʻxtatadi (Finish → ErrLost).
+	Lease = time.Minute
+	// TTL — buyurtma transactionʻi boshidan javob muddati (Stripe API v1: kamida 24 soatdan keyin oʻchirish mumkin).
+	TTL = 24 * time.Hour
+	// MaxKeyLen — kalitning eng koʻp uzunligi (Stripe: 255 belgigacha).
+	MaxKeyLen = 255
+)
+
+var (
+	// ErrInProgress — shu kalitli birinchi soʻrov hali bajarilmoqda (HTTP 409, IETF draft 2.7).
+	ErrInProgress = errors.New("shu kalitli soʻrov hali bajarilmoqda")
+	// ErrMismatch — kalit avval boshqa body bilan ishlatilgan (HTTP 422, IETF draft 2.7).
+	ErrMismatch = errors.New("kalit boshqa soʻrov bilan ishlatilgan")
+	// ErrBadKey — kalit boʻsh, juda uzun yoki koʻrinmas belgili (HTTP 400).
+	ErrBadKey = errors.New("idempotency kaliti notoʻgʻri")
+	// ErrLost — Finish kalitni shu soʻrovning belgisi bilan topmadi (muddati oʻtib, boshqa soʻrov egallagan):
+	// buyurtma ham yozilmasin (transaction bekor boʻladi). HTTP 409: mijoz oʻsha kalit bilan qayta soʻraydi.
+	ErrLost = errors.New("idempotency kaliti yoʻqoldi")
+)
+
+// Response — saqlangan javob: HTTP status kodi va body baytlari.
+type Response struct {
+	Code int
+	Body []byte
+}
+
+// Hash — soʻrov body'sining «barmoq izi» (fingerprint, IETF draft 2.4): SHA-256, 32 bayt.
+func Hash(body []byte) []byte {
+	sum := sha256.Sum256(body)
+	return sum[:]
+}
+
+// FromRequest — soʻrovdagi kalit. Sarlavha yoʻq boʻlsa "" (oddiy soʻrov). IETF draft'da qiymat Structured Field
+// satri: qoʻshtirnoq ichida ("8e03…"); qoʻshtirnoqlar kalitga kirmaydi. Qoʻshtirnoqsiz qiymat ham qabul qilinadi
+// (Stripe kabi API'lar shunday yuboradi): "abc" va abc — bitta kalit.
+func FromRequest(r *http.Request) (string, error) {
+	v := r.Header.Get(Header)
+	if v == "" {
+		return "", nil
+	}
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = v[1 : len(v)-1]
+	}
+	if err := CheckKey(v); err != nil {
+		return "", err
+	}
+	return v, nil
+}
+
+// CheckKey — kalit formatini tekshiradi (IETF draft, Security Considerations: kalitni formatiga qarab tekshiring):
+// 1–255 belgi, faqat koʻrinadigan ASCII, qoʻshtirnoq va teskari slesh'siz (UUID shunday).
+func CheckKey(key string) error {
+	if key == "" || len(key) > MaxKeyLen {
+		return ErrBadKey
+	}
+	for i := range len(key) {
+		if c := key[i]; c < 0x21 || c > 0x7e || c == '"' || c == '\\' {
+			return ErrBadKey
+		}
+	}
+	return nil
+}
+
+// Created — 201 javobini cmd/api'ning writeJSON'i yozadigan baytlar bilan tayyorlaydi (json.Encoder: JSON + "\n").
+// Saqlangan body va birinchi javobning body'si shuning uchun baytma-bayt bir xil.
+func Created(v any) (Response, error) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(v); err != nil {
+		return Response{}, err
+	}
+	return Response{Code: http.StatusCreated, Body: buf.Bytes()}, nil
+}
+
+// Claim — egallangan kalit: kimniki (UserID, Key) va qaysi soʻrovniki (token, idempotency_keys.claim).
+type Claim struct {
+	UserID int64
+	Key    string
+	token  string
+}
+
+// Begin kalitni egallaydi. Natija:
+//
+//	c, nil, nil      — kalit yangi: soʻrovni bajaring, keyin c.Finish yoki c.Release;
+//	_, &saved, nil   — takror: soʻrov allaqachon bajarilgan, saqlangan javobni qaytaring;
+//	ErrMismatch      — kalit boshqa body bilan ishlatilgan (422);
+//	ErrInProgress    — birinchi soʻrov hali bajarilmoqda (409).
+//
+// INSERT alohida (pool orqali, darhol COMMIT): parallel nusxa uni koʻrishi kerak.
+// VAZIFA (TASK.md): muddati oʻtgan kalit (Lease yoki TTL) hozir ham «band» — u yoʻq kalit hisoblansin.
+func Begin(ctx context.Context, pool *pgxpool.Pool, userID int64, key string, hash []byte) (Claim, *Response, error) {
+	c := Claim{UserID: userID, Key: key, token: rand.Text()} // shu soʻrovning belgisi
+	tag, err := pool.Exec(ctx, `
+		INSERT INTO idempotency_keys (user_id, key, request_hash, claim, expires_at)
+		VALUES ($1, $2, $3, $4, now() + $5::interval)
+		ON CONFLICT (user_id, key) DO NOTHING`,
+		userID, key, hash, c.token, Lease)
+	if err != nil {
+		return Claim{}, nil, err
+	}
+	if tag.RowsAffected() == 1 {
+		return c, nil, nil // kalit endi bizniki
+	}
+	saved, err := existing(ctx, pool, userID, key, hash)
+	return Claim{}, saved, err
+}
+
+// existing — kalit band: qatorni oʻqiydi va takrormi, boshqa soʻrovmi yoki hali bajarilmoqdami, aniqlaydi.
+func existing(ctx context.Context, pool *pgxpool.Pool, userID int64, key string, hash []byte) (*Response, error) {
+	var (
+		saved  []byte
+		status string
+		r      Response
+	)
+	err := pool.QueryRow(ctx, `
+		SELECT request_hash, status, coalesce(response_code, 0), response_body
+		FROM idempotency_keys
+		WHERE user_id = $1 AND key = $2`,
+		userID, key).Scan(&saved, &status, &r.Code, &r.Body)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// INSERT bilan SELECT orasida qator oʻchdi (birinchi soʻrov Release qildi): hozircha band deb javob beramiz,
+		// mijoz biroz kutib qayta yuboradi.
+		return nil, ErrInProgress
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case !bytes.Equal(saved, hash):
+		return nil, ErrMismatch
+	case status == "jarayonda":
+		return nil, ErrInProgress
+	}
+	return &r, nil
+}
+
+// Finish javobni kalitga yozadi — buyurtmaning transaction'i (tx) ichida: ikkalasi birga COMMIT boʻladi.
+// Qator shu soʻrovning belgisi bilan «jarayonda» boʻlmasa (muddati oʻtib, boshqasi egallagan), ErrLost:
+// chaqiruvchi transaction'ni bekor qiladi va buyurtma ham yozilmaydi.
+func (c Claim) Finish(ctx context.Context, tx pgx.Tx, r Response) error {
+	tag, err := tx.Exec(ctx, `
+		UPDATE idempotency_keys
+		SET status = 'tayyor', response_code = $4, response_body = $5, expires_at = now() + $6::interval
+		WHERE user_id = $1 AND key = $2 AND claim = $3 AND status = 'jarayonda'`,
+		c.UserID, c.Key, c.token, r.Code, r.Body, TTL)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrLost
+	}
+	return nil
+}
+
+// Release — xatoda shu soʻrovning «jarayonda» qatorini oʻchirishga urinadi. Qator oʻchsa, qayta
+// urinish yangidan bajariladi. «tayyor» qatorga ham, boshqa soʻrov egallagan qatorga ham tegmaydi: COMMIT xato
+// qaytarsa-yu, aslida bajarilgan boʻlsa, javob saqlanib qoladi.
+func (c Claim) Release(ctx context.Context, pool *pgxpool.Pool) error {
+	_, err := pool.Exec(ctx,
+		"DELETE FROM idempotency_keys WHERE user_id = $1 AND key = $2 AND claim = $3 AND status = 'jarayonda'",
+		c.UserID, c.Key, c.token)
+	return err
+}
+
+// Cleanup muddati oʻtgan kalitlarni oʻchiradi va nechtasi oʻchganini qaytaradi. Uni worker davriy chaqiradi.
+// Bitta DELETE: laboratoriyaga yetarli; katta jadvalda ctid subquery ichida LIMIT bilan partiyalar tanlanadi.
+func Cleanup(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	tag, err := pool.Exec(ctx, "DELETE FROM idempotency_keys WHERE expires_at < now()")
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+```
+
+| Строки | Код | Что делает |
+|---|---|---|
+| 1–20 | Комментарии `//` | Два этапа и токен получения; комментарий о сроках описывает также политику после выполнения задания. |
+| 21–35 | `package`, `import` | Пакет `idem`; библиотеки байтов, context, случайности, хеша, JSON, ошибок, HTTP, времени, pgx и пула. |
+| 37–49 | `Header`, `Lease`, `TTL`, `MaxKeyLen` | Имя заголовка; 1 минута; срок хранения 24 часа; 255 байт. Для разрешённого ASCII число байтов равно числу символов. |
+| 51–61 | `errors.New` | Четыре различимых значения ошибки: занято, другое тело, неверный формат, потеря владения. |
+| 63–67 | `Response` | Статус `int`, тело `[]byte`; это не все заголовки полного HTTP-ответа. |
+| 69–73 | `Hash` | `Sum256` возвращает массив из 32 байтов; `sum[:]` возвращает слайс всех его байтов. |
+| 75–82 | `FromRequest`, `Header.Get` | Читает заголовок; пустое значение трактует как запрос без ключа. |
+| 83–90 | `v[1:len(v)-1]`, `CheckKey` | Убирает внешние кавычки; проверяет; возвращает значение и `nil` либо пустую строку и ошибку. |
+| 92–97 | `CheckKey`, `\|\|` | Отклоняет пустое значение и длину свыше 255; `\|\|` — истинно хотя бы одно условие. |
+| 98–104 | `range len(key)`, `key[i]` | Проверяет байты; требует видимый ASCII; запрещает кавычки и обратную косую черту. `0x21`, `0x7e` — шестнадцатеричные границы. |
+| 106–114 | `Created` | Записывает значение `any` в `bytes.Buffer` как JSON с завершающим `\n`; возвращает ошибку либо `201` и байты. |
+| 116–121 | `Claim` | Пользователь, ключ и отдельный секретный токен получения на каждый захват. Поле `token` не экспортируется. |
+| 123–133 | `Begin`, `rand.Text()` | Три результата: `Claim`, указатель на сохранённый ответ, ошибка. Создаёт новый токен получения. |
+| 134–138 | `pool.Exec`, SQL | Многострочный SQL в обратных кавычках. `$1`…`$5` — параметры; `::interval` — тип интервала; `ON CONFLICT` не вставляет существующую пару. |
+| 139–147 | `err`, `RowsAffected` | Возвращает ошибку SQL; 1 строка — ключ наш; 0 строк — проверяет ответ через `existing`. |
+| 149–160 | `existing`, `QueryRow`, `Scan` | Читает сохранённые хеш, состояние, код и тело. `coalesce` заменяет `NULL` кода на 0; `&` передаёт адрес. |
+| 161–168 | `errors.Is`, `ErrNoRows` | Если строку удалили между INSERT и SELECT, выбирает путь 409; другую ошибку БД возвращает без изменения. |
+| 169–176 | `switch`, `bytes.Equal` | `!` отрицает сравнение; сначала другой хеш → 422, затем `jarayonda` → 409; иначе `&r`. |
+| 178–186 | `Finish`, `tx.Exec` | В транзакции заказа переводит строку только этого владельца в `tayyor`; сохраняет код, тело и время истечения. |
+| 187–194 | `RowsAffected() != 1` | Возвращает ошибку SQL; если строка не найдена — `ErrLost`; при успехе — `nil`. |
+| 196–204 | `Release`, `_` | Удаляет только строку `jarayonda` с этим токеном. `_` отбрасывает результат команды, ошибка возвращается. |
+| 206–214 | `Cleanup` | Удаляет просроченные строки; возвращает ошибку либо число удалённых строк. |
+
+Пустые строки разделяют группы; `{}` ограничивают блоки Go и структуры. `*Response` и `*pgxpool.Pool` — типы указателей.
+`(c Claim)` у метода — получатель по значению. Токен получения не даёт старому запросу изменить строку нового владельца.
+`jarayonda` означает «выполняется»; `tayyor` — «результат сохранён».
+
+| Существующая строка | Отпечаток запроса | Результат |
+|---|---|---|
+| Нет | Любой | Захват ключа и выполнение заказа |
+| `jarayonda` | Другой | `422`, поскольку хеш проверяется первым |
+| `jarayonda` | Тот же | `409`, `Retry-After: 1` |
+| `tayyor` | Тот же | Сохранённые статус и тело |
+| `tayyor` | Другой | `422` |
+
+Выбор `422` и `409` соответствует рекомендациям проекта. Побайтовый возврат сохранённого ответа — политика bozor.
+Проект не требует буквально повторять все HTTP-заголовки или все байты ответа.
+
+`FromRequest` — не полный парсер Structured Field. Он принимает и значение без кавычек, а пустой заголовок считает отсутствующим.
+Это послабление сервера; синтаксис проекта и правильная форма для клиента требуют кавычек.
+Валидация выполняется до захвата ключа: неверный JSON или значение поля не становится сохранённым успешным результатом.
+
+## Сохраняйте результат в транзакции заказа
+
+На первом этапе `Begin` через пул фиксируется отдельной короткой транзакцией.
+На втором `PlaceOrder` записывает заказ, остаток, `order_items`, задание чека и сохранённый ответ через один `tx`.
+
+| Точка | Что видит другой запрос | При ошибке |
+|---|---|---|
+| `Begin` завершён | `jarayonda`; ответа нет | Строка может остаться |
+| Внутри `PlaceOrder` | Предыдущее зафиксированное состояние | Изменения заказа откатываются |
+| `Finish` и `COMMIT` завершены | `tayyor`, `201`, тело; заказ существует | Следующий повтор получает ответ |
+
+Новый фрагмент из `internal/store/orders.go`:
+
+```go
+	// GB-9.03: javob kalit bilan, shu transaction'da: buyurtma bor — javobi ham bor.
+	if claim != nil {
+		resp, err := idem.Created(o)
+		if err != nil {
+			return Order{}, err
+		}
+		if err := claim.Finish(ctx, tx, resp); err != nil {
+			return Order{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Order{}, err
+	}
+```
+
+Первый `if` пропускает запрос без ключа. `Created(o)` готовит то же тело через `json.Encoder`, который использует `writeJSON`.
+Следующие два `if` возвращают ошибки JSON или `Finish`; `tx.Commit` фиксирует успех.
+`Order{}` — пустое значение при ошибке. Установленный выше `defer tx.Rollback(ctx)` откатывает транзакцию на путях ошибки.
+
+В `cmd/api/handlers.go` после валидации выполняется ветка ключа:
+
+```go
+	uid := currentUser(r).ID
+	var claim *idem.Claim // nil — kalitsiz soʻrov
+	if key != "" {
+		c, saved, err := idem.Begin(r.Context(), a.st.Pool(), uid, key, idem.Hash(raw))
+		if err != nil {
+			writeError(w, r, err) // ErrInProgress → 409, ErrMismatch → 422
+			return
+		}
+		if saved != nil {
+			writeSaved(w, saved) // takror: oʻsha kod, oʻsha baytlar
+			return
+		}
+		claim = &c
+	}
+```
+
+`uid` — ID владельца сессии; `claim` изначально `nil`. `raw` — тело, сохранённое `readBody`; затем `r.Body` восстановлено для повторного чтения.
+`a.st.Pool()` возвращает пул соединений store. `idem.Hash(raw)` вычисляет отпечаток на сервере.
+Ошибка `Begin` передаётся в `writeError`; при `saved != nil` функция `writeSaved` немедленно возвращает ответ.
+`claim = &c` передаёт новый захват в следующий `PlaceOrder`. Без ключа сохраняется прежний путь.
+`writeSaved` записывает статус и тело, восстанавливает `Location` из ID тела. У каждого запроса новый `X-Request-Id`.
+
+Для заказа установлен `context.WithTimeout(r.Context(), 20*time.Second)`: он короче минутного lease.
+`WriteTimeout` сам не отменяет обработчик. При ошибке `Release` вызывается с неотменённым context, но с пределом 2 секунды.
+Он удаляет только собственную строку `jarayonda`. Если commit на самом деле прошёл, строка `tayyor` остаётся.
+При ошибке удаления строка может остаться до следующей очистки или повторного захвата.
+
+[Stripe API v1](https://docs.stripe.com/api/idempotent_requests) после начала выполнения сохраняет статус и тело, включая `500`.
+Bozor сохраняет успешный `201`, а при ошибке пытается освободить ключ. Один заголовок не означает одинаковую политику ошибок у всех сервисов.
+
+## Проверка: таймаут и один заказ
+
+**Предскажите:** с `-kalit` первый ответ задержался в пути, но сервер уже закончил работу. Что получит вторая попытка?
+**A)** `201`, один новый заказ · **B)** `409`, один новый заказ · **C)** `201`, два новых заказа.
+
+<details>
+<summary>Ответ</summary>
+
+**A.** Ключ уже `tayyor`. B верно, только пока работа не завершена; C игнорирует проверку ключа.
+
+</details>
+
+`sed -E` заменяет восьмисимвольное начало ключа в выводе на `[redacted]`; реальные значения на странице не публикуются.
+Отправляемый серверу ключ не меняется. Порты прокси каждый раз случайны.
+
+```console
+$ go run ./cmd/mijoz -api http://127.0.0.1:18794 -kalit | sed -E 's/kalit [0-9a-f]{8}/kalit [redacted]/g'
+1-urinish · kalit [redacted]: Post "http://127.0.0.1:42513/orders": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2-urinish · kalit [redacted]: 201 Created · buyurtma 45
+```
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, status FROM orders WHERE id > 42 ORDER BY id'
+ id | status 
+----+--------
+ 43 | yangi
+ 44 | yangi
+ 45 | yangi
+(3 rows)
+```
+
+```console
+$ docker compose exec -T db psql -c 'SELECT name, stock FROM products WHERE id = 3'
+ name | stock 
+------+-------
+ choy |     5
+(1 row)
+```
+
+Добавился только заказ `45`; чай `6 → 5`. В видео получены те же ID и остаток.
+Теперь проверим сохранённое тело через curl. Возьмём данные входа из готовой fixture клиента курса в локальный файл.
+Команда не выводит данные или значение cookie. `-c` записывает файл cookie, `-o /dev/null` скрывает тело ответа, `-w` печатает только статус.
+
+```bash
+sed -n 's/^[[:space:]]*body := `\(.*\)`$/\1/p' cmd/mijoz/main.go > /tmp/gb903-docs/login.json
+key=$(cat /proc/sys/kernel/random/uuid)
+```
+
+`sed -n` записывает в файл только готовую строку JSON входа из клиента. `key` получает UUID, созданный Linux; не печатайте его.
+`--json @файл` отправляет JSON из файла.
+
+```console
+$ curl -s -o /dev/null -c /tmp/gb903-docs/jar.txt -w '%{http_code}\n' --json @/tmp/gb903-docs/login.json http://127.0.0.1:18794/login
+200
+```
+
+`200` означает успешный вход. `-b` отправляет сохранённые cookie; `-H` задаёт заголовок.
+`--json` задаёт JSON-тело и media type. Следующие две команды используют тот же `key` и совершенно одинаковое тело.
+`buyurtma` — заказ, `choy` — название товара, «чай»; деньги в тийинах: `2500000` — 25 000 сумов.
+
+```console
+$ curl -s -b /tmp/gb903-docs/jar.txt -H "Idempotency-Key: \"$key\"" --json '{"items":[{"product_id":3,"quantity":1}]}' http://127.0.0.1:18794/orders
+{"id":46,"user_id":2,"status":"yangi","items":[{"product_id":3,"quantity":1,"unit_price":2500000}],"total":2500000}
+```
+
+```console
+$ curl -s -b /tmp/gb903-docs/jar.txt -H "Idempotency-Key: \"$key\"" --json '{"items":[{"product_id":3,"quantity":1}]}' http://127.0.0.1:18794/orders
+{"id":46,"user_id":2,"status":"yangi","items":[{"product_id":3,"quantity":1,"unit_price":2500000}],"total":2500000}
+```
+
+`id: 46` одинаков в обоих ответах; `user_id` — владелец из синтетической fixture, `status` — `yangi`.
+`product_id`, `quantity`, `unit_price` внутри `items` описывают строку заказа, `total` — сумму в тийинах.
+Чтобы проверить байты непосредственно, используйте `cmp`:
+
+```console
+$ for n in 1 2; do
+  curl -s -D "/tmp/gb903-docs/headers$n" -o "/tmp/gb903-docs/body$n" \
+    -b /tmp/gb903-docs/jar.txt -H "Idempotency-Key: \"$key\"" \
+    --json '{"items":[{"product_id":3,"quantity":1}]}' http://127.0.0.1:18794/orders
+done
+cmp /tmp/gb903-docs/body1 /tmp/gb903-docs/body2 && printf 'identical body\n'
+sed -n '1p; /^Location:/p' /tmp/gb903-docs/headers1
+identical body
+HTTP/1.1 201 Created
+Location: /orders/46
+```
+
+`-D` пишет заголовки, `-o` — тело в файл. `for` получает два повторных ответа; на одинаковых файлах `cmp` завершается молча.
+Тогда `printf` выводит `identical body`. `sed` показывает только статус и `Location`; идентификаторы запросов остаются скрытыми.
+Это не означает, что все HTTP-заголовки одинаковы.
+
+**Промежуточный вопрос:** что вернётся с этим ключом и `quantity: 2`?
+**A)** Новый `201` · **B)** Прежний `46` · **C)** `422`.
+
+<details>
+<summary>Ответ</summary>
+
+**C.** Хеш другой. A считает ключ новым, B пропускает проверку тела. `idempotency-key-reused` обозначает такое неверное повторное использование.
+
+</details>
+
+Поле `request_id` удалено из вывода через `sed`; остальной JSON не изменён.
+
+```console
+$ curl -s -b /tmp/gb903-docs/jar.txt -H "Idempotency-Key: \"$key\"" --json '{"items":[{"product_id":3,"quantity":2}]}' http://127.0.0.1:18794/orders | sed -E 's/,"request_id":"[^"]*"//'
+{"type":"/problems/idempotency-key-reused","title":"Kalit boshqa soʻrovda ishlatilgan","status":422,"detail":"bu Idempotency-Key boshqa body bilan ishlatilgan: yangi buyurtmaga yangi kalit"}
+```
+
+`type` задаёт тип проблемы, `title` — краткое название, `status` — HTTP-код.
+`detail` объясняет: для другого тела нужны новое намерение и новый ключ. Новый заказ не записывается.
+
+## Новый ключ на каждую попытку снова создаёт дубликат
+
+Выделим ошибочный режим внутри `retrying`:
+
+```go
+		if c.key && c.perTry {
+			key = uuid.New().String() // XATO: har urinish — yangi niyat boʻlib qoladi
+		}
+```
+
+`&&` проверяет, что включены оба флага. Эта ветка находится внутри замыкания `Policy.Do`, поэтому каждая попытка получает другой ключ.
+**Предскажите:** первый ответ снова заканчивается таймаутом, затем повтор. Сколько новых заказов?
+**A)** 1 · **B)** 2 · **C)** 0.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Сервер считает разные ключи разными намерениями. A проверяет только наличие ключа, а не его постоянство. C не учитывает завершившуюся на сервере первую попытку.
+
+</details>
+
+```console
+$ go run ./cmd/mijoz -api http://127.0.0.1:18794 -kalit -har-safar | sed -E 's/kalit [0-9a-f]{8}/kalit [redacted]/g'
+1-urinish · kalit [redacted]: Post "http://127.0.0.1:39795/orders": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+2-urinish · kalit [redacted]: 201 Created · buyurtma 48
+```
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, status FROM orders WHERE id > 46 ORDER BY id'
+ id | status 
+----+--------
+ 47 | yangi
+ 48 | yangi
+(2 rows)
+```
+
+Ошибка незаметна по статусу: сервер возвращает `201`, но в базе есть `47` и `48`. В видео те же ID.
+Исправление: создавайте UUID перед `Policy.Do`; при повторах сохраняйте то же тело и тот же ключ.
+Поскольку начала ключей здесь скрыты, различие доказывают строки SQL.
+
+## Параллельный повтор: 409 для B
+
+`qulf.sql` блокирует строку чая до конца транзакции. `pg_sleep(3)` держит эту транзакцию открытой три секунды.
+`PlaceOrder` ждёт при обновлении остатка; ключ уже отдельно зафиксирован в состоянии `jarayonda`.
+
+```sql filename="qulf.sql" showLineNumbers
+-- GB-9.03: choy qatorini 3 soniya qulflaydi (GB-5.08: FOR UPDATE). Shu vaqt ichida POST /orders choyning qoldigʻini
+-- kamaytira olmaydi va kutadi: server «sekin». Ishlatish (409 tajribasi, README):
+--   docker compose exec -T db psql -f /lab/qulf.sql > /dev/null &
+BEGIN;
+SELECT stock FROM products WHERE id = 3 FOR UPDATE;
+SELECT pg_sleep(3);
+COMMIT;
+```
+
+1–3 — комментарии; 4 `BEGIN`; 5 `SELECT … FOR UPDATE` блокирует строку; 6 сон; 7 `COMMIT` освобождает блокировку.
+В параллельном режиме таймаут клиента равен 5 секундам, задержка прокси отключена. A начинает сразу, B — через 0.2 секунды с теми же ключом и телом.
+
+**Предскажите:** A ждёт блокировку остатка, пришёл B. Что получает B?
+**A)** `201`, ответ A · **B)** `409` · **C)** Ждёт A, затем `201`.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** B видит строку `jarayonda`. Ответ A ещё не готов, поэтому вариант A неверен. C путает это с ожиданием при вставке ключа в длинной транзакции.
+
+</details>
+
+`&` запускает psql в фоне; `$!` получает его PID, `wait` ждёт завершения.
+Вывод уходит в `/dev/null`. `sleep 1` даёт psql время получить блокировку, а не задерживает работу API.
+Если первая компиляция `go run` медленная, может понадобиться предварительная сборка или более долгая блокировка.
+
+```console
+$ docker compose exec -T db psql -f /lab/qulf.sql > /dev/null &
+lock_pid=$!
+sleep 1
+go run ./cmd/mijoz -api http://127.0.0.1:18794 -kalit -parallel
+wait "$lock_pid"
+B: 0.2 s · 409 Conflict · shu Idempotency-Key bilan soʻrov hali bajarilmoqda: biroz kutib, oʻsha kalit bilan qayta yuboring
+A: 2.0 s · 201 Created · buyurtma 49
+```
+
+`Conflict` — HTTP `409`; detail предлагает немного подождать и повторить с тем же ключом.
+Время считается от общего старта A и B: `0.2 s` в строке B — не длительность отдельного запроса B.
+**Видео: B 0.2 s, A 2.0 s; здесь: B 0.2 s, A 2.0 s.** ID заказа A в обоих запусках — `49`.
+
+Для этого типа проблемы сервер ставит `Retry-After: 1`. `Retryable` из GB-9.02 не повторяет обычный `409`.
+Клиент с ключом должен отдельно распознать `/problems/idempotency-in-progress` и повторить запрос с задержкой и тем же ключом.
+Другой `409`, например нехватка остатка, не означает такого решения.
+
+Почему `Begin` отдельно? Если вставить ключ в транзакции заказа, другое соединение не увидит незафиксированную строку.
+Его `INSERT … ON CONFLICT DO NOTHING` может ждать завершения первой транзакции из-за конкуренции в уникальном индексе.
+Это ожидание описано в [PostgreSQL INSERT](https://www.postgresql.org/docs/18/sql-insert.html#SQL-ON-CONFLICT).
+Мы повторили шаг 7 из `_video/chiqishlar.sh` курса с отдельным ключом: A спит три секунды, B начинает через 0.8 секунды.
+**Видео 2379 ms (2.4 s); здесь 2290 ms (2.29 s)**, затем `INSERT 0 0`: B не добавил строку.
+Отдельный commit делает занятое состояние видимым во время долгого заказа; короткая конкуренция INSERT всё же может немного задержать запрос.
+
+## Сроки и очистка
+
+`Lease = time.Minute` относится к захвату, `TTL = 24*time.Hour` — к сохранённому ответу.
+Прочитаем состояние и разность времён завершённых ключей, не выводя сами значения ключей.
+
+```console
+$ docker compose exec -T db psql -c 'SELECT status, response_code, expires_at - created_at AS muddat FROM idempotency_keys ORDER BY created_at LIMIT 3'
+ status | response_code |        muddat         
+--------+---------------+-----------------------
+ tayyor |           201 | 1 day 00:00:00.001744
+ tayyor |           201 | 1 day 00:00:00.001241
+ tayyor |           201 | 1 day 00:00:00.00114
+(3 rows)
+```
+
+**Видео:** первые три разности — `1 day + 0.003018 s`, `+ 0.001812 s`, `+ 0.001907 s`.
+**Здесь:** `1 day + 0.001744 s`, `+ 0.001241 s`, `+ 0.001140 s`.
+Дробная часть — не время выполнения всего заказа. PostgreSQL привязывает `now()` к началу транзакции.
+`created_at` берётся из транзакции захвата, а `now()` в `Finish` — из транзакции заказа.
+Поэтому добавочная дробь — разность этих двух начал; TTL тоже считается от начала транзакции заказа, а не от commit.
+[Функции времени Postgres](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT).
+
+[Stripe API v1](https://docs.stripe.com/api/idempotent_requests) допускает удаление ключей, которым исполнилось как минимум 24 часа.
+Это не обещание удаления ровно через 24 часа. Повторное использование уже удалённого ключа может создать новый запрос.
+Наша политика срока хранения относится к этой лаборатории; проект стандарта не требует именно 24 часов.
+
+Worker вызывает `Cleanup` внутри цикла примерно с минутным интервалом; занятая работа может задержать вызов.
+Само истечение времени строку не удаляет. Исходный `Begin` вообще не проверяет срок.
+Если сервер умер после захвата, строка останется `jarayonda`; даже через минуту до Cleanup ещё возможен `409`.
+Просроченная, но не удалённая готовая строка вернёт старый ответ либо `422` для другого тела.
+Домашнее задание добавляет повторный захват по сроку в обоих случаях.
+
+Сейчас `Cleanup` — один `DELETE`. Для большой таблицы выбирайте ограниченные партии строк; в PostgreSQL нет прямого синтаксиса `DELETE … LIMIT`.
+
+## Повтор у worker — отдельная граница
+
+Очередь GB-9.01 рассчитана на доставку как минимум один раз: задание может быть получено повторно; предел попыток не гарантирует успех.
+Если внешний сервис получил SMS, а worker не записал результат, после lease SMS может отправиться снова.
+Ключ у `POST /orders` сам по себе не защищает этот внешний эффект.
+Внешнему сервису нужен стабильно связанный с заданием ключ, и его поддержку нужно проверить.
+Границу совместной записи заказа и внешнего сообщения разбирает [GB-9.04 · Transactional outbox](/lab/youtube/gb#gb-9-04).
+
+## Частые ошибки
+
+**1. Ключ внутри попытки.** В показанном ошибочном режиме реальный результат — `47` и `48`: статуса ошибки нет, лишний заказ есть.
+Исправление — создавать ключ перед `Policy.Do`. Проверки одного наличия `Idempotency-Key` недостаточно.
+
+**2. «Минута прошла — ключ свободен».** Исходный код этому противоречит. Запустите проверку:
+
+```console
+$ go test ./internal/idem
+--- FAIL: TestBeginExpired (0.09s)
+    idem_test.go:114: Lease oʻtgan «jarayonda» kalit: Begin → 409 (ErrInProgress); kutilgan nil, nil — kalitni qaytadan egallash. Hozir jarayon oʻlsa, mijoz shu kalit bilan Cleanup'gacha 409 oladi
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/idem	0.346s
+FAIL
+```
+
+`TestBeginExpired` — упавший тест. `idem_test.go:114` — файл и строка проверки.
+Сообщение означает: просроченный ключ должен был захватиться заново, но `Begin` вернул `ErrInProgress`.
+`FAIL` и код процесса `1` обозначают ожидаемую незавершённость задания, а не сломанную установку Go.
+Длительность теста **в TASK.md 0.18 s, здесь 0.09 s**; время пакета здесь `0.346s`.
+Исправление — условный `DO UPDATE` из домашнего задания.
+
+**3. Переформатирование JSON.** С тем же ключом семантически равное тело с другими байтами тоже приводит к `422`.
+Исправление — сохранять исходные байты тела для повторов.
+
+**4. Повтор любого `409`.** Нехватка остатка и занятость ключа — разные типы проблем.
+Исправление — проверять тип проблемы, учитывать `Retry-After` и общий срок.
+
+**5. Уникальность только столбца ключа.** Это создаёт столкновения между пользователями.
+Исправление — пара с `user_id` из аутентификации; для нового endpoint расширить область ключа.
+
+## Проверьте себя
+
+**1.** Что произойдёт после таймаута первой попытки, если создавать ключ внутри `Policy.Do`?
+
+<details>
+<summary>Ответ</summary>
+
+Каждая попытка выглядит новым намерением; возможны два заказа. UUID нужно создавать до `Do`.
+
+</details>
+
+**2.** Ключ `jarayonda`, но хеш другой. **A)** 409 · **B)** 422 · **C)** 201.
+
+<details>
+<summary>Ответ</summary>
+
+**B: 422.** `existing` сначала проверяет `!bytes.Equal(saved, hash)`. Занятость — следующее условие.
+
+</details>
+
+**3.** Из GB-8.08: кто создаёт `X-Request-Id`? Как он и `Idempotency-Key` меняются при повторе?
+
+<details>
+<summary>Ответ</summary>
+
+Сервер bozor создаёт новый ID запроса для каждого запроса. Idempotency-Key создаёт клиент и сохраняет для этого намерения. ID запроса находит один обмен, а не намерение.
+
+</details>
+
+**4.** Если после `Finish` вместо `tx.Commit` происходит rollback, получит ли следующий идентичный запрос готовый ответ?
+
+<details>
+<summary>Ответ</summary>
+
+Нет. Сохранённый ответ тоже откатывается; ранее отдельно зафиксированный ключ остаётся `jarayonda`. Если Release успешно удалит его, следующая попытка захватит ключ заново.
+
+</details>
+
+## Домашнее задание
+
+🟢 **Измените:** выполните [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-9-03-idempotency/TASK.md)
+из [папки курса](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency).
+Есть одно обязательное задание: `Begin` в `internal/idem/idem.go` должен повторно захватывать просроченный ключ.
+Не меняйте `existing`, `Finish`, `Release`, `Cleanup` и тесты.
+
+- Ключа нет: прежний INSERT.
+- `expires_at < now()`: новый хеш, новый токен получения, `jarayonda`, поля ответа `NULL`, новые времена создания и истечения.
+- Срок не истёк: прежний ответ, `422` или `409` по старым правилам.
+- После смены владельца старый `Finish` получает `ErrLost`; старый `Release` не затрагивает нового владельца.
+
+Сделайте это одной командой `ON CONFLICT … DO UPDATE … WHERE`. `excluded` — предлагаемая новая строка.
+Различайте старую строку через `idempotency_keys.expires_at` и новую через `excluded.expires_at`.
+При ложном `WHERE` обновления нет и `RowsAffected()` равен 0.
+
+Проверка должна устранить показанное выше падение стартового кода:
+
+```bash
+go test ./internal/idem
+go test ./...
+```
+
+Затем сравните с [решением](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency/solution).
+Следующая независимая проверка прошла для всех пакетов решения:
+
+```console
+$ cd solution && go test ./...
+?   	github.com/abdurahmon27/bozor	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/api	4.150s
+?   	github.com/abdurahmon27/bozor/cmd/bosim	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/mijoz	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/sms	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/tekshir	0.264s
+ok  	github.com/abdurahmon27/bozor/cmd/worker	0.196s
+?   	github.com/abdurahmon27/bozor/cmd/xatolar	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/idem	0.435s
+ok  	github.com/abdurahmon27/bozor/internal/jobs	1.478s
+ok  	github.com/abdurahmon27/bozor/internal/password	(cached)
+?   	github.com/abdurahmon27/bozor/internal/pgtest	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/retry	(cached)
+?   	github.com/abdurahmon27/bozor/internal/sms	[no test files]
+?   	github.com/abdurahmon27/bozor/internal/smsfake	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/store	0.916s
+```
+
+`[no test files]` — в пакете нет тестов; `ok` — тесты прошли; `(cached)` — Go использовал предыдущий успешный результат.
+Времена не гарантированы. На этой машине `-race` не запускался: нет gcc, установлен `CGO_ENABLED=0`.
+В полной проверке стартового кода тоже упал только `TestBeginExpired`.
+
+<details>
+<summary>Ответ</summary>
+
+Решение расширяет только ветку конфликта INSERT:
+
+```sql
+ON CONFLICT (user_id, key) DO UPDATE
+SET request_hash = excluded.request_hash, claim = excluded.claim, status = 'jarayonda',
+    response_code = NULL, response_body = NULL, created_at = now(), expires_at = excluded.expires_at
+WHERE idempotency_keys.expires_at < now()
+```
+
+`request_hash` относится к новому телу. Без обновления `claim` старый владелец может испортить новый результат.
+Оба поля ответа очищаются; `created_at` обновляется; `excluded.expires_at` уже содержит `now() + Lease`.
+`WHERE` меняет только просроченную строку. Блокировка строки внутри одной SQL-команды упорядочивает параллельные захваты.
+`TestBeginExpired` проверяет сначала занятый ключ, затем старого владельца, потом TTL и поля ответа.
+
+</details>
+
+После упражнения нажмите `Ctrl+C` в терминале API. Затем удалите только созданную вами лабораторию:
+
+```bash
+docker compose down -v
+rm -- /tmp/gb903-docs/login.json /tmp/gb903-docs/jar.txt
+unset key
+```
+
+`down -v` удаляет контейнер и том выбранного выше проекта `gb903-docs`.
+Не затрагивайте другие проекты Compose. Практический следующий шаг: используйте ключ вместе с политикой сервера для POST создания заказа или платежа и проверяйте повторы.
+
+## Источники
+
+- [IETF httpapi Idempotency-Key draft-09](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-09): §2.1–2.7, §5; [статус проекта](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/).
+- [RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2).
+- [Stripe API: идемпотентные запросы](https://docs.stripe.com/api/idempotent_requests).
+- [Brandur: ключи идемпотентности в Postgres по образцу Stripe](https://brandur.org/idempotency-keys).
+- [PostgreSQL 18 INSERT / ON CONFLICT](https://www.postgresql.org/docs/18/sql-insert.html#SQL-ON-CONFLICT), [SELECT / FOR UPDATE](https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE), [Транзакции](https://www.postgresql.org/docs/18/tutorial-transactions.html), [Дата и время](https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT), [DELETE](https://www.postgresql.org/docs/18/sql-delete.html).
+- [Go uuid](https://pkg.go.dev/uuid), [strconv.Quote](https://pkg.go.dev/strconv#Quote), [bytes.Equal](https://pkg.go.dev/bytes#Equal), [sha256.Sum256](https://pkg.go.dev/crypto/sha256#Sum256), [crypto/sha256](https://pkg.go.dev/crypto/sha256), [httputil.ReverseProxy](https://pkg.go.dev/net/http/httputil#ReverseProxy), [sync.WaitGroup.Go](https://pkg.go.dev/sync#WaitGroup.Go).
+- [GB-9.03 README](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency), [cmd/mijoz](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency/cmd/mijoz), [cmd/api](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency/cmd/api), [_video](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency/_video).
+- [GB-9.02 повторы](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-02-retry), [GB-9.01 очередь заданий](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati).
+
+Результаты: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, Docker `postgres:18-alpine`, 2026-11-30.
+Go API проверены через `go doc` и исходный код этого toolchain. Числа видео процитированы из `_video/chiqishlar.txt`; остальные результаты получены повторным запуском для этой страницы.
+
+## Видео и код
+
+▶️ Видео скоро выйдет. Эта страница объясняет урок полностью, ждать видео не обязательно.
+
+💻 [Код и ответы к домашнему заданию на GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-03-idempotency)
+
+---
+
+← Предыдущий урок: [GB-9.02](/lab/youtube/gb/gb-9-02/ru) · Следующий урок: [GB-9.04](/lab/youtube/gb#gb-9-04) → · [Все уроки](/lab/youtube/gb)
+
+</div>
