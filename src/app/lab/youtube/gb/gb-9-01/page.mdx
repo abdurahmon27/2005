@@ -1,0 +1,953 @@
+---
+title: "Xotiradagi job yoʻqoladi: Postgres'da durable job va SKIP LOCKED"
+date: "2026/11/30"
+description: "Buyurtma va jobʼni bir transactionda yozing, ikki worker bilan SKIP LOCKEDni tekshiring va lease tugagach ishni qayta oling."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 66
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-01"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-01"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-01/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-01/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-01"
+---
+
+<div lang="uz">
+
+🌐 **Oʻzbekcha** · [Русский](/lab/youtube/gb/gb-9-01/ru) · [English](/lab/youtube/gb/gb-9-01/en)  
+Dars GB-9.01 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-01) · ▶️ video tez orada · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati)
+
+> Bu sahifa videodagi darsning toʻliq yozma shakli: videoni koʻrmasdan (yoki eshitmasdan) ham shu yerdan oʻrganish mumkin.
+
+## Nimani oʻrganasiz
+
+bozor buyurtmaga `201` qaytardi. Chek fonda tayyorlanayotganda API jarayoni oʻldi. Buyurtma bazada, lekin chekni kim davom ettiradi?
+
+**Bitta gʻoya:** bajarilishi kerak boʻlgan ishni buyurtma bilan bitta transaction ichida bazaga yozing. Alohida worker uni oladi; worker oʻlsa, muhlat tugagach ish qayta olinadi.
+
+Darsdan keyin siz:
+
+- xotiradagi chek SIGKILL bilan yoʻqolishini tekshirasiz;
+- buyurtma va job yozilishini birlashtirasiz;
+- ikki worker bilan `FOR UPDATE SKIP LOCKED`ni sinaysiz;
+- lease tugashini va eski `Done` xatosini tushuntirasiz.
+
+| Soʻz | Oddiy maʼnosi | Inglizcha atama |
+|---|---|---|
+| durable job | jarayon oʻlganda ham bazada qoladigan ish yozuvi | durable job |
+| job olish | tayyor qatorni qulflab, worker nomiga belgilash | claim |
+| lease | ishni qayta olish mumkin boʻladigan muhlat | lease |
+
+Yordamchilar: **jsonb** — Postgres tekshiradigan va ikkilik shaklda saqlaydigan JSON ustuni. **Worker jarayoni** — navbatdan ish oladigan alohida dastur.
+`chek` — buyurtma cheki. Bu laboratoriyada chek yuborish simulyatsiya: dastur kutadi va `chek yuborildi` deb log yozadi.
+
+## Oldin bilish kerak
+
+- [GB-8.08 · bozor v1](/lab/youtube/gb#gb-8-08), [GB-7.04 · Worker pool](/lab/youtube/gb/gb-7-04): track tayanchlari. Amaldagi kod [GB-8.07 · Zaxira va tiklash](/lab/youtube/gb/gb-8-07) snapshotidan boshlanadi.
+- [GB-8.03 · Toza toʻxtash](/lab/youtube/gb/gb-8-03), [GB-8.02 · slog](/lab/youtube/gb/gb-8-02), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01), [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04): signal, log, muhit va binary.
+- [GB-5.02 · Postgres](/lab/youtube/gb/gb-5-02), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03), [GB-5.04 · SQL soʻrovlar](/lab/youtube/gb/gb-5-04), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05), [GB-5.06 · Migratsiya](/lab/youtube/gb/gb-5-06): Compose, jadval, `GROUP BY`, pool va goose.
+- [GB-5.07 · Transaction](/lab/youtube/gb/gb-5-07), [GB-5.08 · Qator qulfi](/lab/youtube/gb/gb-5-08), [GB-5.10 · Buyurtmalar API](/lab/youtube/gb/gb-5-10): `PlaceOrder`, `tx`, `RowsAffected`, ikki psql seansi.
+- [GB-6.04 · Session](/lab/youtube/gb/gb-6-04), [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02), [GB-2.07 · any](/lab/youtube/gb/gb-2-07): `timestamptz`, JSON teg va parametr.
+- [GB-7.03 · Context](/lab/youtube/gb/gb-7-03), [GB-2.08 · Xatolar](/lab/youtube/gb/gb-2-08), [GB-2.09 · defer va recover](/lab/youtube/gb/gb-2-09), [GB-1.08 · Test](/lab/youtube/gb/gb-1-08): context toʻxtashi va tekshiruv. [GB-8.05 · CI](/lab/youtube/gb/gb-8-05), [GB-7.05 · Data race](/lab/youtube/gb/gb-7-05) takror savolida kerak.
+
+**Eslash:** GB-8.03 da `a.bg.Go` boshlagan chekdan keyin SIGTERM keldi. Nima boʻladi? **A)** muddat ichida chek kutiladi · **B)** darhol yoʻqoladi · **C)** faqat Ctrl+C kutadi.
+
+<details>
+<summary>Javob</summary>
+
+**A.** Server `Shutdown`dan keyin `waitBG`ni chaqiradi. Kutish muddati tugamasa, chek tugaydi. SIGTERM ham, Ctrl+C ham shu yoʻlga kiradi. SIGKILL ushlanmaydi.
+
+</details>
+
+**Muhit.** `go-backend-uz/lessons/gb-9-01-job-navbati` ichida ishlang. Go 1.27.4, Bash, curl, goose va Docker Compose kerak. Playground Postgres jarayonlarini ishga tushirmaydi.
+
+Quyidagi laboratoriya repo fayllarini oʻzgartirmaydi. Compose loyihasi `gb901-written-20261130`, Postgres porti `15591`, API porti `18791`.
+Videoda ular `gb901`, `5591`, `8791`. Portlar boʻsh boʻlsin; barcha terminallarda quyidagi muhitni qoʻying.
+`LAB_DIR` kurs papkasi, `LAB` vaqtinchalik natijalar papkasi. `mkdir -p` papkani tayyorlaydi, `cat` esa alohida Compose faylini yozadi.
+Bu faqat mahalliy tajriba: `trust` parolsiz ulanishni yoqadi, port faqat loopback manzilida ochiladi.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export LAB=/tmp/gb901-written-20261130 LAB_DIR="$PWD"
+export COMPOSE_PROJECT_NAME=gb901-written-20261130
+export COMPOSE_FILE="$LAB/compose.yaml"
+export DATABASE_URL=postgres://bozor@127.0.0.1:15591/bozor
+export GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DATABASE_URL" GOOSE_MIGRATION_DIR=migrations
+unset PORT HOST
+mkdir -p "$LAB"
+cat > "$COMPOSE_FILE" <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_USER: bozor
+      POSTGRES_DB: bozor
+      PGUSER: bozor
+      PGDATABASE: bozor
+    ports:
+      - '127.0.0.1:15591:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ${LAB_DIR}/navbat.sql:/lab/navbat.sql:ro
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'bozor', '-d', 'bozor']
+      interval: 1s
+      retries: 30
+volumes:
+  pgdata:
+YAML
+docker compose up -d --wait db
+```
+
+`GOTOOLCHAIN` versiyani tanlaydi; `CGO_ENABLED=0` C kompilyatorisiz quradi. `-d --wait` bazani fonda ishga tushirib, tayyorligini kutadi. `pgdata` faqat shu loyiha volumeʼi.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+```console
+$ docker compose exec -T db psql -Atc 'SHOW server_version'
+18.7
+```
+
+Go qatori versiya, tizim va arxitekturani beradi. `exec -T db` bazada psqlʼni TTYsiz ishga tushiradi; `-Atc` bitta SQL natijasini sarlavhasiz chiqaradi.
+
+## 201 bor, chek yoʻq
+
+Avval GB-8.07 dagi eski API: yettita migratsiya va uning sinov maʼlumoti. `(cd ... && ...)` faqat shu buyruq uchun papkani almashtiradi.
+`go build -o` binary'ni `LAB` ichiga yozadi. `>... 2>&1` chiqish va xatolarni logga yoʻnaltiradi; `&` jarayonni fonda boshlaydi.
+`$!` shu jarayon PID'i. API tayyor boʻlgach ikkinchi terminalga oʻting.
+
+```bash
+GOOSE_MIGRATION_DIR=../gb-8-07-zaxira-tiklash/solution/migrations goose up
+docker compose exec -T db psql -q < ../gb-8-07-zaxira-tiklash/solution/seed.sql
+(cd ../gb-8-07-zaxira-tiklash/solution && go build -o "$LAB/api-old" ./cmd/api)
+"$LAB/api-old" -port 18791 > "$LAB/old-api.log" 2>&1 &
+api_pid=$!
+```
+
+Chek odatda 2 soniya kutadi. Buyurtmadan keyin PID'ga `kill -9` yuborsangiz, nima qoladi? **A)** chek va kod 0 · **B)** buyurtma bor, chek yoʻq, kod 137 · **C)** buyurtma bor, chek yoʻq, kod 143.
+
+<details>
+<summary>Javob</summary>
+
+**B.** SIGKILL — 9-signal. Bash signal bilan tugagan jarayon uchun `128 + 9 = 137` qaytaradi. `143` — SIGTERM. SIGKILL paytida `defer` va `waitBG` ishlamaydi.
+
+</details>
+
+```console
+$ ./buyurtma.sh 18791
+POST /orders → 201
+```
+
+Ikkinchi terminaldagi buyruq kursning tayyor sinov akkauntidan bitta buyurtma beradi. Birinchi terminalda darhol:
+
+```bash
+kill -9 "$api_pid"
+wait "$api_pid"; echo "kod: $?"
+```
+
+Qayta tekshiruvda buyurtma `43`, holati `yangi`, `chek yuborildi` qatorlari soni `0` boʻldi. SIGKILL bilan tugadi; Bash kodi `137`.
+Videodagi `pkill -9 -x api` nomi `api` boʻlgan barcha jarayonlarni nishonga oladi. Bu sahifada faqat tajriba PID'ini oʻldiramiz.
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, status FROM orders ORDER BY id DESC LIMIT 1'
+ id | status 
+----+--------
+ 43 | yangi
+(1 row)
+```
+
+`DESC LIMIT 1` eng katta buyurtma ID'ini oladi. Buyurtma tasdiqlangan, ammo chek faqat jarayon xotirasida edi.
+
+| Hodisa | orders | Chek holati |
+|---|---|---|
+| COMMIT va 201 | 43 mavjud | goroutine kutyapti |
+| SIGKILL | 43 mavjud | goroutine yoʻq |
+| API qayta boshlandi | 43 mavjud | davom ettirish yozuvi yoʻq |
+
+Xotira yetishmasligi sabab jarayon oʻldirilsa yoki server oʻchsa ham xotiradagi ish xavfda. Shutdown muddatining tugashi ham ishni tashlab chiqishga olib kelishi mumkin.
+Bular SIGKILL'ning aynan oʻzi emas. Bu yerda faqat SIGKILL qayta bajarildi.
+
+## Buyurtma va job: bitta transaction
+
+Ishni tiklash uchun kerakli maʼlumot bazada qolsin: bu **durable job**. Sakkizinchi migratsiyaning toʻliq matni:
+
+```sql filename="migrations/00008_jobs.sql" showLineNumbers
+-- +goose Up
+-- Fon ishlari navbati (GB-9.01): bajarilishi kerak boʻlgan ish xotirada emas, bazada yoziladi.
+-- Holatlar: kutmoqda → ishlanmoqda (worker oldi, locked_at = lease boshi) → bajarildi | xato.
+CREATE TABLE jobs (
+    id        bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    kind      text        NOT NULL,
+    payload   jsonb       NOT NULL,
+    status    text        NOT NULL DEFAULT 'kutmoqda',
+    attempts  integer     NOT NULL DEFAULT 0,
+    run_at    timestamptz NOT NULL DEFAULT now(),
+    locked_at timestamptz,
+    locked_by text,
+    CHECK (status IN ('kutmoqda', 'ishlanmoqda', 'bajarildi', 'xato'))
+);
+-- Partial index faqat kutmoqda / ishlanmoqda holatlarini qamraydi.
+-- Jismoniy hajm oʻzgarmas emas: eski versiyalar va boʻsh joy ham qolishi mumkin.
+CREATE INDEX jobs_ready_idx ON jobs (id) WHERE status IN ('kutmoqda', 'ishlanmoqda');
+
+-- +goose Down
+DROP TABLE jobs;
+```
+
+| Ustun yoki qoida | Vazifasi |
+|---|---|
+| `id`, `kind` | baza bergan ID va ish turi: `chek` |
+| `payload jsonb` | ish maʼlumoti: `{"order_id": 44}`; JSON kalitlari tartibi, boʻsh joylar va takroriy kalitlar saqlanmaydi |
+| `status` | `kutmoqda` → `ishlanmoqda` → `bajarildi`; yakuniy xato — `xato` |
+| `attempts` | olishlar soni; muvaffaqiyatli yetkazishlar soni emas |
+| `run_at` | ishni olish mumkin boʻladigan eng erta lahza; standart `now()` |
+| `locked_at`, `locked_by` | oxirgi olish vaqti va worker nomi; dastlab `NULL` |
+| `timestamptz` | UTCʼda saqlanadigan lahza; asl vaqt zonasi saqlanmaydi |
+| `CHECK`, `DEFAULT` | toʻrtta holat cheklovi va boshlangʻich qiymatlar |
+| `jobs_ready_idx` | faqat kutilayotgan va ishlanayotgan qatorlarni qamragan partial index |
+| `goose Up`, `Down` | migratsiyani qoʻllash va qaytarish; `DROP TABLE` jadvalni oʻchiradi |
+
+`PlaceOrder`ning `COMMIT`idan oldin yangi chaqiruv bor. `o.ID` — hozir yaratilgan buyurtma:
+
+```go
+err = jobs.Enqueue(ctx, tx, "chek", jobs.Receipt{OrderID: o.ID})
+if err != nil {
+	return Order{}, err
+}
+```
+
+Bu mavjud funksiyadan parcha. `Receipt`ning `OrderID int64` maydoni `json:"order_id"` tegiga ega.
+`Enqueue` aynan `tx`ni oladi; pgx struct qiymatini jsonb uchun JSONʼga aylantiradi.
+Xato boʻlsa `return`dan keyin oldingi `defer tx.Rollback(ctx)` oʻzgarishlarni qaytaradi.
+API'dagi `a.bg.Go(sendReceipt...)` olib tashlangan. API ishni yozadi; worker keyin bajaradi.
+
+| Natija | orders | jobs |
+|---|---|---|
+| COMMIT muvaffaqiyatli | buyurtma bor | chek job'i bor |
+| transaction bekor | buyurtma yoʻq | job yoʻq |
+| COMMITdan keyin API oʻldi | buyurtma bor | job saqlanadi |
+
+Migratsiyadan keyin oldingi tajribani yangi API bilan takrorlang. Job ham yoʻqoladimi? **A)** yoʻq · **B)** ha · **C)** worker allaqachon ishlayotgan boʻlsa qoladi.
+
+<details>
+<summary>Javob</summary>
+
+**A.** `COMMIT` ikkala yozuvni tasdiqlagan. Worker hali ishga tushmagan boʻlsa ham job bazada qoladi.
+
+</details>
+
+```console
+$ goose up
+2026/11/30 11:14:25 OK   00008_jobs.sql (29.96ms)
+2026/11/30 11:14:25 goose: successfully migrated database to version: 8
+```
+
+```bash
+go build -o "$LAB/api" ./cmd/api
+go build -o "$LAB/worker" ./cmd/worker
+"$LAB/api" -port 18791 > "$LAB/api.log" 2>&1 &
+api_pid=$!
+```
+
+Yana ikkinchi terminalda buyurtma, soʻng birinchida `kill -9 "$api_pid"` va `wait`. Natija:
+
+```console
+$ ./buyurtma.sh 18791
+POST /orders → 201
+```
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, kind, payload, status, attempts FROM jobs'
+ id | kind |     payload      |  status  | attempts 
+----+------+------------------+----------+----------
+  1 | chek | {"order_id": 44} | kutmoqda |        0
+(1 row)
+```
+
+Bu bizning chiqishimiz. Video ham `order_id: 44`, job `1`ni koʻrsatadi; goose unda `5.63ms`, bizda `29.96ms`.
+Muhim natija — API oʻlgandan keyin `kutmoqda`, `attempts = 0` qatori bor. Vaqt va ID umumiy kafolat emas.
+
+## Ikki seans: band qatorni oʻtkazib yuborish
+
+Koʻp worker birinchi tayyor job'ni bir vaqtda oʻqishi mumkin. **Job olish** (claim) oʻqish, belgilash va tasdiqlashni bitta qisqa transactionga birlashtiradi.
+`FOR UPDATE` qatorni qulflaydi. `SKIP LOCKED` qulflangan qatorni kutmasdan keyingisini qidiradi. `navbat.sql`ga `-v n=200` parametrini beramiz; `-f` faylni bajaradi.
+Natijada 1 haqiqiy va 200 sinov job'i boʻladi; sinov job'lari haqiqiy buyurtma yaratmaydi.
+
+```console
+$ docker compose exec -T db psql -v n=200 -f /lab/navbat.sql
+INSERT 0 200
+```
+
+Ikki terminalda alohida psql oching. A seansida transactionni ochiq qoldiring:
+
+```bash
+docker compose exec -T db psql
+```
+
+```sql
+BEGIN;
+SELECT id FROM jobs ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
+```
+
+A `1`ni oldi. B aynan shu SQL'ni bajarsa-chi? **A)** `2` · **B)** 0 qator · **C)** A'ni kutadi.
+
+<details>
+<summary>Javob</summary>
+
+**A.** `LIMIT 1` qaytarilgan qatorlarni sanaydi. Band `1` sanalmaydi, `2` qulflanib qaytadi. `FOR UPDATE`ning oʻzi boʻlsa, B A transactioni tugashini kutardi.
+
+</details>
+
+| Bosqich | A | B |
+|---|---|---|
+| A: BEGIN va SELECT | 1 qulflangan | hali boshlanmagan |
+| B: BEGIN va SKIP LOCKED | 1 qulflangan | 2 qaytdi va qulflandi |
+| B: ROLLBACK, BEGIN, faqat FOR UPDATE | 1 qulflangan | kamida 2 s javob yoʻq |
+| A: ROLLBACK | qulf yechildi | 1 qaytdi |
+
+Bu jadvaldagi natijalar `_video/sessions.py` bilan ham qayta tekshirildi. Oxirida B'da ham `ROLLBACK` bajaring.
+`SKIP LOCKED` umumiy soʻrovda barcha mos qatorlarni bermaydi; navbatning parallel isteʼmolchilari uchun mos.
+U qator qulfiga tegishli: jadval darajasidagi qulf kutishini butunlay yoʻq qilmaydi. [Postgres SELECT](https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE).
+
+## Go: Claim va worker sikli
+
+Quyida `internal/jobs/jobs.go` toʻliq keltirilgan. Lease shartini keyingi boʻlimda tekshiramiz: hozir u tugamagan ishni qayta olmaydi.
+`ErrEmpty` — hozir tayyor qator yoʻq; bu butun jadval boʻsh degani emas.
+`Done` ataylab xato qoldirilgan: bu uy vazifasi. Izohlar takror bajarish va urinishlar chegarasini tushuntiradi.
+
+```go filename="internal/jobs/jobs.go" showLineNumbers
+// Package jobs — bozor'ning fon ishlari navbati Postgres'da (GB-9.01).
+//
+// Javobdan keyin bajarilishi kerak boʻlgan ish (masalan, buyurtma cheki) goroutine'da emas, jobs jadvalida
+// yoziladi: buyurtma bilan bitta transaction'da (Enqueue). Jarayon oʻlsa ham qator qoladi. Uni alohida jarayon —
+// worker (cmd/worker) — oladi (Claim), bajaradi va natijasini yozadi (Done yoki Fail).
+//
+// At-least-once modeli: worker ishni qilib, Done'ga ulgurmay oʻlsa, job qayta bajarilishi mumkin.
+// MaxAttempts muvaffaqiyatni kafolatlamaydi: job «xato»da qolishi mumkin. Shuning uchun ish idempotent boʻlsin
+// (GB-9.03); boshqa tizimga xabar yuborish — transactional outbox (GB-9.04).
+package jobs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Job — jobs jadvalidagi bitta ish, worker olgan paytdagi holatda.
+type Job struct {
+	ID       int64
+	Kind     string // ish turi: "chek"
+	Payload  []byte // jsonb ustuni, xom JSON: ish uchun maʼlumot
+	Attempts int    // nechanchi olish (shu olish ham kiradi): birinchi olishda 1
+}
+
+// Receipt — «chek» job'ining payload'i.
+type Receipt struct {
+	OrderID int64 `json:"order_id"`
+}
+
+// ErrEmpty — hozir tayyor job yoʻq (hammasi bajarilgan, vaqti kelmagan yoki boshqa worker'larda).
+var ErrEmpty = errors.New("tayyor job yoʻq")
+
+// ErrGaveUp — job MaxAttempts martadan koʻp olindi va hech qachon Done/Fail boʻlmadi (masalan, har safar worker'ni
+// yiqitadi: panic, xotira tugashi). Claim uni «xato» holatiga oʻtkazadi: lease orqali cheksiz aylanmasin.
+var ErrGaveUp = errors.New("job MaxAttempts'dan oshdi: «xato» holatiga oʻtkazildi")
+
+// ErrLeaseLost — lease tugagan va job boshqa worker'ga oʻtgan (yoki allaqachon belgilangan):
+// bu worker'ning natijasi yozilmaydi.
+var ErrLeaseLost = errors.New("job endi bu worker'niki emas: lease tugagan")
+
+// MaxAttempts — job koʻpi bilan shuncha marta bajariladi: Fail'dan keyin yoki lease'dan qaytgan job
+// (Claim) shundan oshsa, «xato» holatida qoladi (qoʻlda koʻriladi).
+const MaxAttempts = 5
+
+// retryDelay — xato bergan job qancha vaqtdan keyin yana olinadi. Qachon va necha marta qayta urinish
+// kerakligi (exponential backoff, jitter, retry budget) — GB-9.02.
+const retryDelay = time.Minute
+
+// Enqueue tx ichida yangi job yozadi: status «kutmoqda», run_at — hozir (jadvaldagi DEFAULT'lar).
+// tx oladi, pool emas: job uni yaratgan yozuv (buyurtma) bilan birga COMMIT boʻladi yoki birga bekor boʻladi.
+// payload JSON'ga aylantiriladi (pgx jsonb ustuni uchun json.Marshal qiladi).
+func Enqueue(ctx context.Context, tx pgx.Tx, kind string, payload any) error {
+	_, err := tx.Exec(ctx, "INSERT INTO jobs (kind, payload) VALUES ($1, $2)", kind, payload)
+	return err
+}
+
+// Claim bitta tayyor job'ni oladi va uni worker nomiga lease bilan belgilaydi.
+//
+// Tayyor: «kutmoqda» va vaqti kelgan, yoki «ishlanmoqda», lekin lease tugagan (uni olgan worker oʻlgan yoki
+// osilib qolgan). FOR UPDATE SKIP LOCKED qatorni shu transaction'ga qulflaydi; boshqasi uni kutmay, oʻtkazadi:
+// bir xil job'ni shu paytda olmaydi. COMMIT qulfni yechadi; qayta olayotgan worker oʻz lease qiymatini tekshiradi.
+// Muhlat oʻtsa, job hali bajarilayotgan boʻlsa ham qayta olinishi mumkin.
+func Claim(ctx context.Context, pool *pgxpool.Pool, worker string, lease time.Duration) (Job, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return Job{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var j Job
+	err = tx.QueryRow(ctx, `
+		SELECT id, kind, payload FROM jobs
+		WHERE (status = 'kutmoqda' AND run_at <= now())
+		   OR (status = 'ishlanmoqda' AND locked_at < now() - $1::interval)
+		ORDER BY id LIMIT 1
+		FOR UPDATE SKIP LOCKED`, lease).Scan(&j.ID, &j.Kind, &j.Payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Job{}, ErrEmpty
+	}
+	if err != nil {
+		return Job{}, err
+	}
+	err = tx.QueryRow(ctx, `
+		UPDATE jobs
+		SET status = 'ishlanmoqda', locked_at = now(), locked_by = $2, attempts = attempts + 1
+		WHERE id = $1
+		RETURNING attempts`, j.ID, worker).Scan(&j.Attempts)
+	if err != nil {
+		return Job{}, err
+	}
+	if j.Attempts > MaxAttempts {
+		// Lease'dan qayta-qayta qaytgan job: oldingi olishlar Done ham, Fail ham qilmagan (worker oʻlgan).
+		if _, err := tx.Exec(ctx, "UPDATE jobs SET status = 'xato', locked_at = NULL WHERE id = $1", j.ID); err != nil {
+			return Job{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Job{}, err
+		}
+		return Job{}, fmt.Errorf("job %d: %w", j.ID, ErrGaveUp)
+	}
+	return j, tx.Commit(ctx)
+}
+
+// Done job'ni «bajarildi» deb belgilaydi.
+func Done(ctx context.Context, pool *pgxpool.Pool, j Job) error {
+	_, err := pool.Exec(ctx, "UPDATE jobs SET status = 'bajarildi' WHERE id = $1", j.ID)
+	return err
+}
+
+// Fail — ish xato bilan tugadi: job retryDelay'dan keyin yana olinadi, MaxAttempts'dan keyin «xato» boʻlib qoladi.
+// Faqat job hali shu olishniki boʻlsa (status «ishlanmoqda», attempts oʻsha): aks holda ErrLeaseLost.
+func Fail(ctx context.Context, pool *pgxpool.Pool, j Job) error {
+	tag, err := pool.Exec(ctx, `
+		UPDATE jobs
+		SET status = CASE WHEN attempts >= $3 THEN 'xato' ELSE 'kutmoqda' END,
+		    run_at = now() + $4::interval, locked_at = NULL
+		WHERE id = $1 AND status = 'ishlanmoqda' AND attempts = $2`,
+		j.ID, j.Attempts, MaxAttempts, retryDelay)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+```
+
+| Qator | Nima qiladi |
+|---|---|
+| 1–10, 22, 30, 35–67 | paket, turlar, xatolar va funksiyalar haqidagi izohlar; `//` bajarilmaydi |
+| 11–20 | `package jobs`; context, xatolar, vaqt, formatlash va pgx importlari |
+| 23–33 | `Job` — olingan yozuv; `Payload []byte` — xom JSON; `Receipt` — bitta buyurtma ID'i |
+| 36, 40, 44 | `errors.New` bilan solishtirish mumkin boʻlgan xatolar: tayyor qator yoʻq, limit oshdi, olish eskirdi |
+| 48, 52 | eng koʻpi 5 bajarish urinishlari; xatodan keyin 1 daqiqa kutish |
+| 57–60 | `Enqueue` transaction ichida INSERT qiladi; `_` natija tegini tashlaydi, `err` qaytadi |
+| 68–75 | `Claim` worker nomi va `time.Duration` oladi; `Begin` xatosi qaytadi; `defer Rollback` xato yoʻllarini yopadi; `j` natijani saqlaydi |
+| 76–87 | raw stringdagi SQL tayyor yoki lease'i oʻtgan qatorni qulflaydi; `Scan(&...)` maydonlarni toʻldiradi; `ErrNoRows` → `ErrEmpty`; boshqa xatolar qaytadi |
+| 88–95 | ayni transaction qatorni `ishlanmoqda` qiladi; `$1` — ID, `$2` — worker; `RETURNING` oshgan `attempts`ni `j`ga yozadi |
+| 96–105 | oltinchi olishda ish bajarilmaydi: `xato`, `locked_at = NULL`, COMMIT va `ErrGaveUp`; `%w` xatoni oʻraydi |
+| 106–107 | job va COMMIT xatosi qaytadi; qulf transaction tugaganda yechiladi |
+| 109–113 | boshlangʻich `Done` faqat ID bilan `bajarildi` yozadi; olish kimniki ekanini tekshirmaydi |
+| 115–123 | `Fail` faqat oʻsha `attempts` va `ishlanmoqda` uchun ishlaydi; `CASE` 5-urinishda `xato`, aks holda `kutmoqda`; `run_at` keyinga suriladi |
+| 124–131 | baza xatosi qaytadi; `RowsAffected() == 0` boʻlsa `ErrLeaseLost`, aks holda `nil` |
+
+Boʻsh qatorlar faqat guruhlash uchun. `*pgxpool.Pool` pool'ga pointer; `&j.ID` qiymat yoziladigan manzil.
+`Job{}` xatoda boʻsh natija. `:=`, `if`, `return`, `defer` va metodlar avvalgi darslardan tanish.
+Olish transactioni tugagach ish uning tashqarisida bajariladi. COMMIT qator qulfini yechadi; lease muddati tugaguncha status qayta olishga yoʻl bermaydi.
+`ORDER BY id` eng kichik mos ID'ni tanlaydi; parallel tugash tartibi yoki qatʼiy FIFO kafolati yoʻq.
+
+Workerʼning asosiy sikli — mavjud fayldan parcha:
+
+```go
+func (w *worker) loop(ctx context.Context) {
+	for ctx.Err() == nil {
+		j, err := jobs.Claim(ctx, w.pool, w.name, w.lease)
+		if err != nil {
+			w.idle(ctx, err) // ErrEmpty: tayyor job yoʻq; boshqa xato — log'ga
+			continue
+		}
+		w.process(j)
+	}
+}
+```
+
+`w` — `pool`, `name`, `lease`, `work` va `log` saqlaydigan worker struct'ining pointeri.
+Sikl `ctx.Err() == nil` ekan, `Claim` chaqiradi. Xatoda `idle` bir soniya yoki context toʻxtashigacha kutadi; baza xatosini logga yozadi.
+`continue` keyingi aylanishga oʻtadi. `process` job'ni bajarib, muvaffaqiyatda `Done`, xatoda `Fail` chaqiradi.
+Natija uchun alohida, 5 soniyalik context ishlatiladi. Birinchi Ctrl+C yangi ish olishni toʻxtatadi; boshlangan ish tugaydi.
+
+Ikki terminalda ishga tushiring. `-nom` nomni, `-ish 50ms` simulyatsiya vaqtini beradi. Standart lease — 30 soniya.
+
+```bash
+"$LAB/worker" -nom A -ish 50ms
+```
+
+```bash
+"$LAB/worker" -nom B -ish 50ms
+```
+
+Navbat tugagach ikkisini Ctrl+C bilan toʻxtating. `attempts` qanday boʻladi? **A)** hammasi 1 · **B)** hammasi 2 · **C)** hammasi 0.
+
+<details>
+<summary>Javob</summary>
+
+**A.** Bu tajribada ish lease'dan ancha qisqa va worker oʻlmaydi. Har job bitta muvaffaqiyatli olishdan oʻtadi. Ikki worker har job'ni ikki marta olmaydi.
+
+</details>
+
+```console
+$ docker compose exec -T db psql -c 'SELECT locked_by, status, attempts, count(*) FROM jobs GROUP BY locked_by, status, attempts ORDER BY locked_by'
+ locked_by |  status   | attempts | count 
+-----------+-----------+----------+-------
+ A         | bajarildi |        1 |   101
+ B         | bajarildi |        1 |   100
+(2 rows)
+```
+
+Bizda A 101, B 100; videoda A 100, B 101. Bizning vaqt `5.43 s`, videoniki `5.5 s`.
+Har ikki logdagi chek qatorlari tegishli sonlarga teng. Muhim shart: 201 job bajarilgan, har birida `attempts = 1`.
+Taqsimot va vaqt scheduler hamda baza tezligiga bogʻliq; ular qatʼiy kutilma emas.
+
+## Qulfsiz SELECT: jim xato
+
+Endi notoʻgʻri versiya: `FOR UPDATE SKIP LOCKED` olib tashlanadi. Quyidagi parcha `Claim`ning oʻsha SQL'i; qayta olish sharti oʻzgarmagan:
+
+```go
+err = tx.QueryRow(ctx, `
+	SELECT id, kind, payload FROM jobs
+	WHERE (status = 'kutmoqda' AND run_at <= now())
+	   OR (status = 'ishlanmoqda' AND locked_at < now() - $1::interval)
+	ORDER BY id LIMIT 1`, lease).Scan(&j.ID, &j.Kind, &j.Payload)
+```
+
+`SELECT` ikkala worker'ga eski `kutmoqda` qatorini berishi mumkin. Keyingi `UPDATE WHERE id = $1` statusni tekshirmaydi.
+B'ning UPDATEʼi A'ning COMMIT'ini kutib, keyin yana shu ID'ni yangilaydi. Transactionning oʻzi bu poygani toʻsmaydi.
+
+Tajriba faqat nusxada bajariladi. `cp -a` papkani koʻchiradi; `sed -i` nusxadagi SQL qatoridan qulf soʻzlarini oʻchiradi.
+Asl `internal/jobs/jobs.go`ga tegmang. Avval ikki toʻgʻri worker toʻxtagan boʻlsin.
+
+```bash
+mkdir -p "$LAB/naive"
+cp -a "$LAB_DIR/." "$LAB/naive/"
+sed -i '/FOR UPDATE SKIP LOCKED`, lease)/s/FOR UPDATE SKIP LOCKED//' "$LAB/naive/internal/jobs/jobs.go"
+(cd "$LAB/naive" && go build -o "$LAB/worker-naive" ./cmd/worker)
+```
+
+```console
+$ docker compose exec -T db psql -c 'TRUNCATE jobs'
+TRUNCATE TABLE
+```
+
+```console
+$ docker compose exec -T db psql -v n=200 -f /lab/navbat.sql
+INSERT 0 200
+```
+
+200 job, ikki worker: qancha job ikki marta olinishi mumkin? **A)** 0 · **B)** doim 1–2 · **C)** oʻnlab yoki yuzlab, har safar boshqa.
+
+<details>
+<summary>Javob</summary>
+
+**C.** Ikkala SELECT bir xil tayyor ID'ni oʻqishi mumkin. Bu aniq son haqidagi kafolat emas; bajarilish tartibi natijani oʻzgartiradi.
+
+</details>
+
+Har birini alohida terminalda boshlang va navbat tugagach Ctrl+C bosing:
+
+```bash
+"$LAB/worker-naive" -nom NA -ish 50ms
+```
+
+```bash
+"$LAB/worker-naive" -nom NB -ish 50ms
+```
+
+```console
+$ docker compose exec -T db psql -c 'SELECT locked_by, status, attempts, count(*) FROM jobs GROUP BY locked_by, status, attempts ORDER BY locked_by, attempts'
+ locked_by |  status   | attempts | count 
+-----------+-----------+----------+-------
+ NA        | bajarildi |        1 |    75
+ NB        | bajarildi |        1 |    75
+ NB        | bajarildi |        2 |    50
+(3 rows)
+```
+
+Bizning birinchi tekshiruv: 50 job ikki marta, jami 250 chek logi. Videoda 192 job ikki marta va 392 chek.
+Yana olti tekshiruvimiz: `116, 199, 10, 126, 115, 156`. Videodagi olti son — `60, 110, 122, 194, 160, 160` — arxivdan iqtibos.
+Demak videoning 60–194 oraligʻi umumiy chegara emas. Sonni emas, takroriy olish mavjudligini tekshiring.
+`locked_by` faqat oxirgi worker'ni saqlaydi; oldingi olishlar roʻyxati emas.
+Tuzatish: asl `FOR UPDATE SKIP LOCKED`li binary'ga qayting. Bitta worker testi bu xatoni ochmasligi mumkin.
+
+## Worker oʻldi: lease tugagach qayta olish
+
+Job `ishlanmoqda`da qolsa, faqat `kutmoqda` qidiradigan SELECT uni qayta olmaydi.
+**Lease** — olishdan keyingi muhlat. Bizning `Claim` shu shartni ham tekshiradi:
+
+```sql
+WHERE (status = 'kutmoqda' AND run_at <= now())
+   OR (status = 'ishlanmoqda' AND locked_at < now() - $1::interval)
+```
+
+`OR` ikkita tayyorlik yoʻlidan birini tanlaydi. `$1` — olishga urinayotgan worker'ning `lease` qiymati.
+Pgx `time.Duration`ni Postgres `interval`iga kodlaydi; `::interval` SQL turini aniq belgilaydi.
+`now()` — Postgres transactioni boshlangan vaqt; hisob worker soatiga tayanmaydi.
+
+Barcha worker bir xil lease ishlatsin. Bu sxema lease davomiyligini qatorga yozmaydi: boshqa lease bilan kelgan worker boshqacha muddat hisoblaydi.
+`<` qatʼiy taqqoslash; aynan 10.000 s chegarada emas, undan keyingi soʻrovda qayta olinadi. Boʻsh navbat bir soniyalik polling bilan tekshiriladi.
+
+Oldingi worker'larni toʻxtating va jadvalni boʻshating. B'ni birinchi terminalda boshlang; `$!`ni shu terminalda saqlang:
+
+```console
+$ docker compose exec -T db psql -c 'TRUNCATE jobs'
+TRUNCATE TABLE
+```
+
+```bash
+"$LAB/worker" -nom B -lease 10s > "$LAB/B.log" 2>&1 &
+worker_pid=$!
+```
+
+Ikkinchi terminalda bitta job qoʻshing. `B.log`da `job olindi` chiqqach, 2 soniyalik chek tugashidan oldin birinchi terminaldagi PID'ni oʻldiring.
+
+```console
+$ docker compose exec -T db psql -v n=1 -f /lab/navbat.sql
+INSERT 0 1
+```
+
+```bash
+kill -9 "$worker_pid"
+wait "$worker_pid"; echo "kod: $?"
+```
+
+```console
+$ docker compose exec -T db psql -c 'SELECT id, status, attempts, locked_by FROM jobs'
+  id  |   status    | attempts | locked_by 
+------+-------------+----------+-----------
+ 1602 | ishlanmoqda |        1 | B
+(1 row)
+```
+
+Bizda job `1602`; videoda `402`. Biz yettita, video bitta 200-job tajribasini bajargan; `TRUNCATE jobs` identity hisoblagichini qaytarmaydi.
+A'ni ham 10 soniyalik lease bilan boshlang. Qachon oladi? **A)** darhol · **B)** B olganidan 10 soniyadan oshgach, polling paytida · **C)** hech qachon.
+
+<details>
+<summary>Javob</summary>
+
+**B.** Oʻlimning oʻzi qatorni oʻzgartirmaydi. `locked_at` va lease sharti tayyorlikni qaytaradi; A'ning ishga tushgan vaqti hisob boshi emas.
+
+</details>
+
+```bash
+"$LAB/worker" -nom A -lease 10s > "$LAB/A.log" 2>&1 &
+worker_a_pid=$!
+```
+
+A chek yozib, bazada job bajarilganini koʻrgach, shu terminalda toʻxtating:
+
+```bash
+kill -INT "$worker_a_pid"
+wait "$worker_a_pid"
+```
+
+Quyida vaqtlar bizning qayta ishga tushirish loglaridan; ular qisqartirilgan iqtibos emas:
+
+```console
+$ cat "$LAB/B.log"
+{"time":"2026-11-30T11:15:35.617493307+05:00","level":"INFO","msg":"worker ishga tushdi","worker":"B","lease":"10s"}
+{"time":"2026-11-30T11:15:36.622385012+05:00","level":"INFO","msg":"job olindi","worker":"B","job":1602,"kind":"chek","attempts":1}
+```
+
+```console
+$ cat "$LAB/A.log"
+{"time":"2026-11-30T11:15:37.022017593+05:00","level":"INFO","msg":"worker ishga tushdi","worker":"A","lease":"10s"}
+{"time":"2026-11-30T11:15:47.036017204+05:00","level":"INFO","msg":"job olindi","worker":"A","job":1602,"kind":"chek","attempts":2}
+{"time":"2026-11-30T11:15:49.036173164+05:00","level":"INFO","msg":"chek yuborildi","worker":"A","job":1602,"order_id":1,"attempts":2}
+{"time":"2026-11-30T11:15:49.070281018+05:00","level":"INFO","msg":"worker toʻxtadi","worker":"A"}
+```
+
+B `11:15:36.622`da oldi; A `11:15:47.036`da qayta oldi: taxminan `10.414 s`.
+Videodagi `11:07:41 → 11:07:51` soniyagacha qisqartirilgan iqtibos; bu aynan `10.000 s` oʻlchovi emas.
+`attempts = 2` — ikkinchi olish. B chek yozmagan, A yozgan. `kill -INT` Ctrl+C bilan bir xil SIGINT yuboradi.
+
+| Holat | status | attempts | Egasi |
+|---|---|---:|---|
+| B oldi | ishlanmoqda | 1 | B |
+| B oʻldi | ishlanmoqda | 1 | B |
+| lease tugagach A oldi | ishlanmoqda | 2 | A |
+| A tugatdi | bajarildi | 2 | A |
+
+## Kamida bir marta: takroriy natijaga tayyor boʻling
+
+B chekni yuborib, `Done`dan oldin oʻlsa-chi? Bazada hali `ishlanmoqda`; lease tugagach A yana yuborishi mumkin.
+Bu **kamida bir marta** (at-least-once) qayta yetkazish modeli: takrorlar mumkin, aynan bir marta kafolati yoʻq.
+
+| Qadam | Tashqi natija | Bazadagi holat |
+|---|---|---|
+| B chekni yubordi | bir chek | ishlanmoqda |
+| B Done'dan oldin oʻldi | bir chek | ishlanmoqda |
+| lease tugadi, A yubordi | ikki chek boʻlishi mumkin | keyin bajarildi |
+
+Muhim chegara: bu kod har job albatta muvaffaqiyatli tugashini kafolatlamaydi.
+Worker va baza qayta ishlashi, urinishlar qolishi va ish bajarilishi mumkin boʻlishi kerak.
+`Fail` beshinchi xatoda `xato`ga oʻtkazadi. Ketma-ket oʻlgan worker'lardan keyin oltinchi `Claim` ishni bajarmasdan `ErrGaveUp` qaytaradi.
+Job yozuvi yoʻqolmaydi, lekin avtomatik qayta urinish tugaydi; `xato`ni kuzatish va hal qilish kerak.
+
+**Oraliq savol:** lease 10 s, ish odatda 2 s, bu safar 15 s davom etdi. **A)** boshqasi albatta kutadi · **B)** ikkinchi worker qayta olib, chekni takrorlashi mumkin · **C)** Postgres xato beradi.
+
+<details>
+<summary>Javob</summary>
+
+**B.** Lease 10 soniyadan oshganda job qayta olishga tayyor. Boshqa worker mavjud boʻlsa, keyingi pollingda olishi mumkin; bu aynan oʻninchi soniyada majburiy hodisa emas.
+`-ish 2s`li laboratoriya oʻzi 15 s kutmaydi: bu uzoq tashqi ish haqidagi farazli savol. Lease odatdagi ishdan ancha uzun boʻlsin.
+
+</details>
+
+Ikki marta bajarish natijani buzmasligi — **idempotency**. Bu [GB-9.03 · Idempotency key](/lab/youtube/gb#gb-9-03) mavzusi.
+[GB-9.04 · Transactional outbox](/lab/youtube/gb#gb-9-04) maʼlumot bilan xabar yozuvini bir transactionda saqlashni davom ettiradi; u ham takroriy yetkazishga toʻsqinlik qilmaydi.
+
+## Chuqurroq (ixtiyoriy): navbatning amaliy chegaralari
+
+- `bajarildi` qatorlari qoladi. Saqlash siyosatiga koʻra oʻchiring yoki arxivlang. Partial index faqat bajarilmagan holatlarni qamraydi; bu fizik hajm hech qachon oʻsmaydi degani emas. Yangilanishlar eski versiyalar va boʻsh joy qoldiradi.
+- Worker boʻsh navbatni har soniyada soʻraydi. `LISTEN`/`NOTIFY` yangi ishga uygʻotishi mumkin; qayta tekshirish baribir kerak.
+- Ish davomida transactionni ochiq qoldirish ham mumkin. Worker ulanishi yoʻqolgani aniqlangach transaction qaytariladi va qulf yechiladi. Bu darhol aniqlanish kafolati emas; uzoq transaction ulanishni band qiladi va VACUUM ishiga xalaqit beradi.
+- Lease'ni ish davomida yangilash heartbeat deyiladi. Bu kodda heartbeat yoʻq. Tayyor Go navbati, masalan River, qoʻshimcha boshqaruv beradi.
+- `handle` oʻz `panic`ini `recover` bilan xatoga aylantiradi; `Fail` qayta urinishni bir daqiqaga suradi. SIGKILL ushlanmaydi. [GB-9.02 · Retry](/lab/youtube/gb#gb-9-02) kutish va urinish siyosatini rivojlantiradi.
+
+## Koʻp uchraydigan xatolar
+
+**Qulfsiz oʻqib, keyin UPDATE qilish.** Yuqoridagi qulfsiz SELECT boʻlimida 200 job uchun 250 chek chiqdi. Baza xato bermaydi.
+`SELECT`ga `FOR UPDATE SKIP LOCKED`ni qaytaring va belgilashni oʻsha transactionda bajaring.
+
+**Jobʼni COMMITdan keyin yozish.** Ikki yozuv orasida API oʻlsa, chek yozuvi yoʻq. `Enqueue`ga buyurtmaning `tx` qiymatini bering.
+
+**Lease'ni ishga teng yoki qisqa tanlash.** Dasturning haqiqiy xatosini oldindan taxmin qiling: **A)** ishga tushadi · **B)** rad etadi · **C)** lease'ni oʻzi uzaytiradi.
+
+<details>
+<summary>Javob</summary>
+
+**B.** `run` ishga tushishdan oldin `lease <= work` shartini tekshiradi. Bu faqat berilgan davomiyliklarni tekshiradi, haqiqiy tashqi ishning maksimumini emas.
+
+</details>
+
+```console
+$ "$LAB/worker" -nom C -lease 2s -ish 2s
+xato: lease (2s) ish vaqtidan (2s) uzun boʻlishi kerak
+```
+
+Xato manzili — `cmd/worker/main.go`, `run` funksiyasi. Bu compiler xabari emas, dastur tekshiruvi; shuning uchun `file:line:column` yoʻq.
+Matni: lease ish vaqtidan uzun boʻlishi kerak. Masalan, oldin ishlatgan `-lease 10s` odatdagi 2 soniyalik simulyatsiyani oʻtkazadi.
+
+**Eski worker'ning Done'i.** A'ning `attempts = 1`, B'niki `2`. Faqat `WHERE id = $1` A'ga B'ning ishini bajarilgan deb belgilashga ruxsat beradi.
+Bu jim xato keyingi vazifaning haqiqiy testi bilan ochiladi. `attempts` tekshiruvi jadvalni himoya qiladi; allaqachon yuborilgan chekni qaytarmaydi.
+
+## Oʻzingizni tekshiring
+
+1. API SIGKILL'dan keyin chek ishini qayerdan tiklaymiz?
+
+<details>
+<summary>Javob</summary>
+
+Buyurtma bilan bitta transactionda tasdiqlangan `jobs` qatoridan. Qayta olish uchun worker va baza ishlashi kerak.
+
+</details>
+
+2. A 1-job'ni qulfladi. B `FOR UPDATE` bilan, ammo `SKIP LOCKED`siz oʻqidi. **A)** darhol 2 · **B)** transaction tugashini kutadi · **C)** odatiy SELECT kabi oʻqiydi.
+
+<details>
+<summary>Javob</summary>
+
+**B.** Zid qator qulfi transaction oxirigacha kutadi. Butun chek ishining tugashi emas, qulf ushlab turgan transactionning tugashi muhim.
+
+</details>
+
+3. `j.Attempts = 1`, bazada `attempts = 2`. Tuzatilgan Done nechta qator oʻzgartiradi? **A)** 1 · **B)** 0 · **C)** 2.
+
+<details>
+<summary>Javob</summary>
+
+**B.** `attempts = $2` mos kelmaydi. `RowsAffected() == 0` → `ErrLeaseLost`; B'ning qatori oʻzgarmaydi.
+
+</details>
+
+4. GB-8.05: `go test -race` nimani topadi? SQL'dagi takroriy olishni ham kafolatli topadimi?
+
+<details>
+<summary>Javob</summary>
+
+Ishlagan koddagi data raceʼni: bir xotiraga muvofiqlashtirilmagan murojaatlar, kamida bittasi yozish. SQL'dagi mantiqiy poygani kafolatli topmaydi.
+Bu sahifada `CGO_ENABLED=0`; `-race` qayta bajarilmadi, savol avvalgi darsni eslatadi.
+
+</details>
+
+## Uy vazifasi
+
+🟡 **Done eski olishni qabul qilmasin.** README'dagi yagona vazifa; daraja bu sahifa uchun belgilandi.
+[Kurs papkasi](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati) va [TASK.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati/TASK.md): faqat `internal/jobs/jobs.go`dagi `Done`ni oʻzgartiring.
+`Claim`, `Enqueue`, `Fail` va testlarni oʻzgartirmang.
+
+- Hali shu olishniki: `status = 'ishlanmoqda'` va `attempts = j.Attempts` → `bajarildi`, `nil`.
+- Boshqasi olgan yoki bajarilgan → yozuv oʻzgarmaydi, `ErrLeaseLost`.
+
+Postgres ishlayotganida tekshiring. Boshlangʻich kod oʻtadimi? **A)** ha · **B)** `TestDoneLeaseLost` yiqiladi · **C)** test tashlab ketiladi.
+
+<details>
+<summary>Javob</summary>
+
+**B.** Test haqiqiy Postgres'da A'ning lease'ini oʻtkazib, job'ni B'ga beradi. A'ning eski Done'i B'ning qatorini oʻzgartirayotganini ushlaydi.
+
+</details>
+
+```console
+$ go test ./internal/jobs
+--- FAIL: TestDoneLeaseLost (0.08s)
+    jobs_test.go:228: A'ning lease'i tugagan, job B'da: Done(A) = <nil>; kutilgan jobs.ErrLeaseLost.
+        Done faqat job hali shu olishniki boʻlsa yozsin: WHERE'ga status = 'ishlanmoqda' va attempts = $2 (TASK.md)
+    jobs_test.go:232: Done(A)'dan keyin job: status "bajarildi", locked_by "B"; kutilgan «ishlanmoqda», «B» — B hali ishlayapti
+    jobs_test.go:241: ikkinchi Done(B) = <nil>; kutilgan ErrLeaseLost: bajarilgan job'ni qayta belgilab boʻlmaydi
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/jobs	0.953s
+FAIL
+```
+
+`jobs_test.go:228` — A'ning Done'i `nil` qaytardi; kutilgani `ErrLeaseLost`.
+232-qator — B ishlayotganda status notoʻgʻri `bajarildi` boʻldi. 241-qator — tugagan job'ga ikkinchi Done ham qabul qilindi.
+Bu kutilgan boshlangʻich xato. Test vaqtlarining oʻzgarishi muhim emas.
+
+[Javob papkasi](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati/solution), [Done javobi](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati/solution/internal/jobs/jobs.go):
+
+<details>
+<summary>Javob</summary>
+
+`WHERE`ga status va attempts qoʻshing. Exec xatosini avval qaytaring; soʻng `RowsAffected()` nol boʻlsa `ErrLeaseLost` qaytaring.
+Bu olish belgisi (fencing token) tekshiruvi. Lease muddati oʻtib, job hali qayta olinmagan boʻlsa, shu yechim Done'ni qabul qiladi.
+Unda `locked_at` yoki vaqt chegarasi tekshirilmaydi. Kafolat — yangi olishni eski natijadan himoyalash.
+
+</details>
+
+<details>
+<summary>Yechim kodi</summary>
+
+```go
+func Done(ctx context.Context, pool *pgxpool.Pool, j Job) error {
+	tag, err := pool.Exec(ctx, `
+		UPDATE jobs SET status = 'bajarildi'
+		WHERE id = $1 AND status = 'ishlanmoqda' AND attempts = $2`, j.ID, j.Attempts)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+```
+
+</details>
+
+Javobni alohida tekshirish: quyidagi `cd solution` faqat shu buyruq papkasini almashtiradi. Bu chiqish bizning javob tekshiruvimizdan:
+
+```console
+$ (cd solution && go test ./internal/jobs)
+ok  	github.com/abdurahmon27/bozor/internal/jobs	0.995s
+```
+
+Soʻng oʻz yechimingizda `go test ./...` bajaring. Qayta tekshiruvda boshlangʻich papka faqat vazifa testida yiqildi; `solution`ning barcha testlari oʻtdi.
+`go vet ./...` ikkala papkada ham hech narsa chiqarmadi. Har test `internal/pgtest` orqali oʻz sxemasini yaratib, keyin oʻchiradi.
+
+Ish tugagach faqat shu loyiha resurslarini tozalang:
+
+```console
+$ go vet ./...
+```
+
+```bash
+docker compose down -v
+```
+
+## Manbalar
+
+- [Postgres 18: qator tanlash va SKIP LOCKED](https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE)
+
+- [Qator qulfi va transaction oxiri](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-ROWS)
+
+- [Read Committed: kutish va qayta tekshirish](https://www.postgresql.org/docs/18/transaction-iso.html#XACT-READ-COMMITTED)
+
+- [jsonb saqlash qoidalari](https://www.postgresql.org/docs/18/datatype-json.html)
+
+- [Jadval, DEFAULT va CHECK](https://www.postgresql.org/docs/18/sql-createtable.html)
+
+- [Transaction atomarligi](https://www.postgresql.org/docs/18/tutorial-transactions.html)
+
+- [Vaqt va interval](https://www.postgresql.org/docs/18/functions-datetime.html)
+
+- [Partial index](https://www.postgresql.org/docs/18/indexes-partial.html)
+
+- [NOTIFY](https://www.postgresql.org/docs/18/sql-notify.html)
+
+- [psql parametrlari](https://www.postgresql.org/docs/18/app-psql.html)
+
+- [Signallar: SIGKILL](https://man7.org/linux/man-pages/man7/signal.7.html)
+
+- [pkill parametrlari](https://man7.org/linux/man-pages/man1/pkill.1.html)
+
+- [Bash chiqish kodi](https://www.gnu.org/software/bash/manual/bash.html#Exit-Status)
+
+- [Bash: $? va $!](https://www.gnu.org/software/bash/manual/bash.html#Special-Parameters)
+
+- [Go: main qaytishi](https://go.dev/ref/spec#Program_execution)
+
+- [http.Server.Shutdown](https://pkg.go.dev/net/http#Server.Shutdown)
+
+- [Context.Err](https://pkg.go.dev/context#Context)
+
+- [pgx: JSON kodlash](https://pkg.go.dev/github.com/jackc/pgx/v5/pgtype#hdr-JSON_Support)
+
+- [Go data race tekshiruvi](https://go.dev/doc/articles/race_detector)
+
+- [Transactional outbox modeli](https://microservices.io/patterns/data/transactional-outbox.html)
+
+- [River hujjatlari](https://riverqueue.com/docs)
+
+- [Eski chek: GB-8.03](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-03-graceful-shutdown)
+
+- [Toʻliq kod va qayd etilgan video chiqishlari](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati)
+
+- [Arxivdagi olti xato tajribasi](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati/_video/xato-urinishlar.txt)
+
+README qoʻshimcha oʻqish sifatida Martin Kleppmann, *Designing Data-Intensive Applications*, 11-bobni ham keltiradi.
+
+Natijalar: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, Postgres `18.7` (`postgres:18-alpine`), 2026-11-30. Video sonlari iqtibos sifatida alohida belgilangan.
+
+## Video va kod
+
+▶️ Video tez orada chiqadi. Bu sahifa darsni toʻliq oʻrgatadi, videoni kutish shart emas.
+
+💻 [Kod va uy vazifasi javoblari GitHub'da](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-01-job-navbati)
+
+---
+
+← Oldingi dars: [GB-8.08](/lab/youtube/gb#gb-8-08) · Keyingi dars: [GB-9.02](/lab/youtube/gb#gb-9-02) → · [Barcha darslar](/lab/youtube/gb)
+
+</div>

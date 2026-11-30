@@ -1,0 +1,828 @@
+---
+title: "Docker: a multi-stage image for a Go service"
+date: "2026/11/30"
+description: "Build a small Go API image running without root; verify layer caching, distroless, Compose with Postgres, and graceful shutdown."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-8-04/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-8-04"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-8-04/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-8-04/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-8-04"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-8-04) · [Русский](/lab/youtube/gb/gb-8-04/ru) · **English**  
+Lesson GB-8.04 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-8-04) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-04-docker)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Why does the bozor API image take 1.1 GB? How do we remove the compiler and caches that the server does not need?
+
+**One idea:** an image stores its files in immutable layers. Separating building from running leaves only the binary and the selected base image's files in the final image.
+A module cache layer downloaded before copying the code stays cached when the code changes.
+
+After this lesson, you will be able to:
+
+- check what Dockerfile instructions and `.dockerignore` do;
+- measure a multi-stage image and choose between distroless and scratch;
+- run the API with Postgres through Compose, verify non-root execution, and let a slow request finish;
+- implement `/api health` and test the healthcheck.
+
+| Word | Plain meaning | English term |
+|---|---|---|
+| Dockerfile and layer | image build instructions and a stored filesystem change | Dockerfile, layer |
+| multi-stage build | build in one stage, run in another | multi-stage build |
+| Compose service | a service described by its image, environment, network, and check | Compose service |
+
+Helper commands: `ldd` shows a binary's dynamic dependencies; `time` measures a command's duration.
+
+## Before you start
+
+- [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03/en): `shutdownTimeout`, `SIGTERM`, `Shutdown`, and the temporary slow `/health`.
+- [GB-5.02 · Postgres in Docker Compose](/lab/youtube/gb/gb-5-02/en): image, container, port, volume, `services`, YAML, and `pg_isready`.
+- [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/en), [GB-8.02 · slog](/lab/youtube/gb/gb-8-02/en): `.env`, `HOST`, `PORT`, `DATABASE_URL`, flag precedence, and JSON logs.
+- [GB-1.01 · First binary](/lab/youtube/gb/gb-1-01/en), [GB-2.06 · Packages and modules](/lab/youtube/gb/gb-2-06/en), [GB-3.03 · Checking modules](/lab/youtube/gb/gb-3-03/en): `go build`, `go.mod`, `go.sum`, and `go vet`.
+- [GB-4.02 · HTTP client](/lab/youtube/gb/gb-4-02/en), [GB-4.04 · HTTP server](/lab/youtube/gb/gb-4-04/en), [GB-5.05 · pgxpool](/lab/youtube/gb/gb-5-05/en): `/health`, `curl`, client timeouts, and the server's startup `Ping`.
+- [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en), [GB-2.08 · Errors](/lab/youtube/gb/gb-2-08/en), [GB-2.09 · defer and panic](/lab/youtube/gb/gb-2-09/en): `-run`, returning errors, `defer`, and stack traces.
+
+The [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-04-docker) has its own `go.mod`. Go Playground is insufficient: you need Docker Engine, Compose, Bash, and curl.
+Run commands in a **separate copy** of that folder. `cd` changes the working folder.
+
+Here the image repository is `gb804-docs-1130a`, and the Compose project is `gb804docs1130a`. Change `name` in your copied `compose.yaml` accordingly.
+Use host ports `25584` and `28784`: `127.0.0.1:25584:5432` and `127.0.0.1:28784:8765`, respectively.
+The video uses project `gb804` and ports `5584` and `8784`; container ports stay the same.
+If these names or ports are occupied, choose your own. Remove only your project's resources.
+
+The host has no C compiler. This setting applies to host Go commands; Docker's `golang:1.27` image contains gcc:
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+**Recall GB-8.03:** why is `shutdownTimeout = 8s` shorter than Docker's `10s`?
+**A)** Postgres requires it · **B)** Docker sends `SIGKILL` after the deadline if the process is still running · **C)** it is Go's default
+
+<details>
+<summary>Answer</summary>
+
+**B.** The program needs time to finish requests and close resources. If it exits earlier, Docker does not wait the full ten seconds.
+
+</details>
+
+## A simple Dockerfile: what stays in the image?
+
+Packaging a program as an image requires build instructions. A **Dockerfile** records those instructions.
+Here is the complete `Dockerfile.oddiy`:
+
+```dockerfile filename="Dockerfile.oddiy" showLineNumbers
+FROM golang:1.27
+WORKDIR /src
+COPY . .
+RUN go build -o /api ./cmd/api
+CMD ["/api"]
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1 | `FROM golang:1.27` | selects a base image containing Go; `1.27` is its tag |
+| 2 | `WORKDIR /src` | sets the working folder inside the image for subsequent commands |
+| 3 | `COPY . .` | copies files from the supplied folder into `/src` |
+| 4 | `RUN go build -o /api ./cmd/api` | compiles the API into the `/api` binary during the build |
+| 5 | `CMD ["/api"]` | sets the container's default command; the brackets select exec form without a shell |
+
+This form of `RUN` executes through `/bin/sh -c` during building. `CMD` is used when the container starts.
+The final `.` supplies a folder to Docker: the **build context**. Ordinary `COPY` reads it; later, `COPY --from` also reads another stage.
+`-t` sets the name and tag; `-f` selects the Dockerfile. `--progress=plain` prints BuildKit's build steps as separate lines.
+**BuildKit** is Docker's build system. `#8` is the step number, `[4/4]` its position in the stage, and `DONE` reports duration.
+
+**Predict:** what stays in a single-stage image?
+**A)** only `/api` · **B)** the Go base, source, modules, build cache, and `/api` · **C)** nothing
+
+<details>
+<summary>Answer</summary>
+
+**B.** Creating `/api` does not remove previous files. The `golang` base also contains Debian, the Go compiler, and gcc.
+
+</details>
+
+For this first build, put aside `.dockerignore` in the copy and leave only `PORT=8765` in `.env`. The next section checks the copying.
+
+```bash
+docker build --progress=plain -t gb804-docs-1130a:oddiy -f Dockerfile.oddiy .
+```
+
+The video's `RUN go build` took **12.8 s**; this page's rerun took **180.7 s**. These measure that step, not the entire build.
+Use `docker images` for size and `docker history` for contents. `DISK USAGE` is unpacked disk size, not a compressed registry download.
+`CREATED BY` identifies the action; `SIZE` shows its size. `--format` selects these fields; `\t` separates them with a tab. `head -n 4` takes the first four lines. In the image table, `ID` identifies the image; `CONTENT SIZE` and `EXTRA` are additional columns. They do not measure download size in this run. This output was rerun:
+
+```console
+$ docker images gb804-docs-1130a
+IMAGE                         ID             DISK USAGE   CONTENT SIZE   EXTRA
+gb804-docs-1130a:distroless   1856f2b1d26b       13.9MB             0B
+gb804-docs-1130a:oddiy        d0d25aa6a1c2        1.1GB             0B
+gb804-docs-1130a:scratch      d074f24ebf35       11.5MB             0B
+```
+
+```console
+$ docker history --format '{{.CreatedBy}}\t{{.Size}}' gb804-docs-1130a:oddiy | head -n 4
+CMD ["/api"]	0B
+RUN /bin/sh -c go build -o /api ./cmd/api # …	218MB
+COPY . . # buildkit	278kB
+WORKDIR /src	0B
+```
+
+A **layer** stores an immutable filesystem change. Each Dockerfile instruction does not necessarily create a separate nonempty filesystem layer.
+For example, `CMD`, `USER`, and `ENTRYPOINT` set configuration; history can show `0B` for them.
+
+| State | What the image retains |
+|---|---|
+| after `FROM` | base image files |
+| after `COPY` | base + source files |
+| after `RUN go build` | everything above + binary + modules + build cache |
+
+The video's `go build` layer was **218 MB**. Our layer size appears above; the build environment still dominates the complete image.
+
+## `.gitignore` does not protect the image
+
+First put aside `.dockerignore` in your working copy. For the demonstration, create `.env` containing just one harmless line instead of real configuration:
+
+```bash
+printf 'PORT=8765\n' > .env
+```
+
+Run the simple build above while `.dockerignore` is absent.
+**Predict:** `.env` is in `.gitignore`. Does `COPY . .` include it?
+**A)** no · **B)** yes, at `/src/.env` · **C)** the build fails
+
+<details>
+<summary>Answer</summary>
+
+**B.** Docker does not read `.gitignore`. A confuses Git exclusion rules with Docker’s. Nothing here causes C.
+
+</details>
+
+```console
+$ docker run --rm gb804-docs-1130a:oddiy cat /src/.env
+PORT=8765
+```
+
+`docker run --rm` creates a temporary container and removes it when it exits. Here, `cat` after the image name replaces `CMD`.
+The video also printed a connection secret from that file. We do not reproduce it: we reran the copying demonstration with this harmless file.
+A **registry** stores images. Anyone who can obtain the image can obtain its files; access to a private registry depends on permissions.
+
+The fix is the course's **`.dockerignore`**. Restore it to the copy first. It excludes paths from the build context:
+
+```console
+$ cat .dockerignore
+.env
+.git
+/api
+```
+
+`.env` and `.git` refer to root paths; `/api` is the binary built on the host. Nested `.env` files require `**/.env`.
+Restore the file and rebuild. `-q` reduces build output to the image identifier; `&&` runs the next command only if the first succeeds:
+
+```console
+$ docker build -q -t gb804-docs-1130a:oddiy -f Dockerfile.oddiy . && docker run --rm gb804-docs-1130a:oddiy cat /src/.env
+sha256:0bb5c4862e250bfde76baff28d34426c3b32433b810040d79d7ef7347d70a0f6
+cat: /src/.env: No such file or directory
+```
+
+`No such file or directory` means `/src/.env` is now absent.
+Deleting a secret in a later step does not remove it from an earlier layer. Exclude it from the context; replace any exposed secret.
+
+## Put the module layer before the code
+
+The simple Dockerfile ties copying code to downloading modules. Add one comment:
+
+```bash
+echo '// kesh sinovi' >> cmd/api/handlers.go
+docker build --progress=plain -t gb804-docs-1130a:oddiy -f Dockerfile.oddiy .
+```
+
+`>>` appends the comment to the end of file. That command prints nothing.
+Changing `COPY . .` made the following `RUN go build` download the modules again.
+The video measured **13.2 s**; the rerun measured **270.3 s**. Both runs downloaded nine modules.
+
+Separate the work with a **multi-stage build**.
+Each `FROM` starts a stage from a new base. Here is the complete course `Dockerfile`:
+
+```dockerfile filename="Dockerfile" showLineNumbers
+# 1-bosqich: yigʻish. Go kompilyatori faqat shu bosqichda.
+FROM golang:1.27 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /api ./cmd/api
+
+# 2-bosqich: ishga tushirish. Faqat binary; root emas.
+FROM gcr.io/distroless/static-debian13:nonroot
+COPY --from=build /api /api
+USER nonroot:nonroot
+ENTRYPOINT ["/api"]
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1, 9 | `# …` | comments describing the stages |
+| 2 | `FROM … AS build` | names the first stage `build` |
+| 3 | `WORKDIR /src` | chooses the build working folder |
+| 4 | `COPY go.mod go.sum ./` | copies only the module description and checksums |
+| 5 | `RUN go mod download` | downloads modules in a separate step |
+| 6 | `COPY . .` | then copies the source code |
+| 7 | `RUN CGO_ENABLED=0 go build …` | builds `/api` with the flags in the next section |
+| 8 | blank line | separates the stages for readability |
+| 10 | `FROM …static-debian13:nonroot` | starts a runtime base without the Go compiler |
+| 11 | `COPY --from=build /api /api` | takes only the binary from the first stage |
+| 12 | `USER nonroot:nonroot` | selects a non-root user and group |
+| 13 | `ENTRYPOINT ["/api"]` | selects the executable directly, without a shell |
+
+Caching follows the stage's dependency chain: a changed parent state, instruction, or input file invalidates subsequent steps.
+`COPY` checks file contents and relevant metadata; changing only the modification time does not invalidate it.
+
+**Predict:** what if we add another comment only to `handlers.go`?
+**A)** modules download again · **B)** modules cached, build reruns · **C)** everything cached
+
+<details>
+<summary>Answer</summary>
+
+**B.** `go.mod` and `go.sum` did not change. A assumes an unnecessary download; C ignores the source change.
+
+</details>
+
+```bash
+docker build -q -t gb804-docs-1130a:distroless .
+echo '// kesh sinovi' >> cmd/api/handlers.go && docker build --progress=plain -t gb804-docs-1130a:distroless .
+```
+
+In the rerun, `RUN go mod download` reports **`CACHED`**, while `RUN … go build` took **10.0 s**.
+The same build step took **10.0 s** in the video. Naive rebuild / multi-stage rebuild is **1.32×** in the video and **27.03×** here.
+One attempt failed during a module download; the rerun figure is the successful retry. Timing depends on the machine and network. The important evidence is that modules were not downloaded again; this is no universal speedup factor.
+
+| Change | Module step | Code compilation |
+|---|---|---|
+| nothing | cached | cached |
+| only `handlers.go` | cached | rerun |
+| `go.mod` or `go.sum` | rerun | rerun |
+
+This is layer caching; Go's package build cache is separate. We distinguish it in the optional section.
+
+## Build flags and the runtime base
+
+Before reducing the image, understand the binary. **cgo** lets Go call C code.
+`CGO_ENABLED=0` disables it; for this API, that produces a binary without a libc dependency.
+`-trimpath` removes local directory prefixes from recorded source paths; it is not a filter that removes every secret.
+`-ldflags` passes flags to the linker, which produces the final binary.
+`-s` removes the symbol table and debug information; it also implies `-w`. `-w` removes DWARF debugging information, so the explicit `-w` in the demonstrated command is redundant.
+Function, file, and line information remains in panic stack traces; it is separate from DWARF.
+
+Build the same source twice on the host:
+
+```bash
+go build -o /tmp/gb804-docs-20261130/run/a-oddiy ./cmd/api
+go build -trimpath -ldflags="-s -w" -o /tmp/gb804-docs-20261130/run/a-kichik ./cmd/api
+```
+
+| Measurement | Video | Rerun |
+|---|---|---|
+| plain binary | 16 748 019 B | 16 747 387 B |
+| `-trimpath -s -w` | 11 485 344 B | 11 485 344 B |
+| plain / stripped | 1.46× | 1.46× |
+
+The next `FROM` selects **distroless**. `gcr.io` is the registry, `static-debian13` the image name, and `nonroot` the tag.
+This variant has no shell or package manager. It supplies certificates, a user file, and time zones for programs that do not need libc.
+`COPY --from=build` takes only `/api`: the Go compiler and its caches do not enter the final image.
+**Non-root** means the process does not run as root. `nonroot:nonroot` selects user:group; this image's UID and GID are `65532`.
+The `nonroot` tag already selects that user; `USER` makes the intention explicit. This is rule 2 in OWASP's Docker guide.
+
+`ENTRYPOINT ["/api"]` uses exec form. For example, `docker run IMAGE -port 9000` becomes `/api -port 9000`.
+If you use this flag, the healthcheck must probe the same port using `/api health -port 9000`.
+
+**Predict:** what contributes to the final image size?
+**A)** only binary bytes · **B)** runtime base + binary · **C)** all Go caches
+
+<details>
+<summary>Answer</summary>
+
+**B.** Copying only the binary does not remove the base image’s own files. C confuses the build stage with the final stage.
+
+</details>
+
+```console
+$ docker history --format '{{.CreatedBy}}\t{{.Size}}' gb804-docs-1130a:distroless | grep -E 'ENTRYPOINT|USER|COPY|cacerts|passwd|tzdata'
+ENTRYPOINT ["/api"]	0B
+USER nonroot:nonroot	0B
+COPY /api /api # buildkit	11.5MB
+bazel build //common:cacerts_debian13_amd64_…	258kB
+bazel build //common:passwd	149B
+bazel build @trixie//tzdata-legacy/amd64:dat…	824kB
+bazel build @trixie//tzdata/amd64:data_statu…	757kB
+```
+
+Here `grep -E` selects the listed instructions and base layers; `|` passes output to the next command.
+In history, `cacerts` means trusted HTTPS CA certificates, `passwd` means users, and `tzdata` means time zones.
+`bazel build` identifies the base image's build system; `trixie` is Debian 13's name. Those entries come from the base, not your Dockerfile.
+
+We also measured image sizes in bytes, in this order: naive, distroless, scratch. The ratio uses these values before rounding.
+
+```console
+$ docker image inspect --format '{{.Size}}' gb804-docs-1130a:oddiy gb804-docs-1130a:distroless gb804-docs-1130a:scratch
+1104302475
+13859926
+11485344
+```
+
+| Image | Video | Rerun |
+|---|---|---|
+| naive | 1.1 GB | 1.10 GB |
+| distroless | 13.9 MB | 13.9 MB |
+| scratch | 11.5 MB | 11.5 MB |
+| naive / distroless | about 79× | 79.7× |
+
+Video values are **quoted** from the recording; the rerun column contains our measurements. Tags can change, and sizes are rounded.
+The important result is avoiding distribution of the compiler; this does not measure a corresponding RAM reduction.
+
+## Scratch and the user name
+
+**Scratch** is an empty base. It has no CA certificates, `/etc/passwd`, time zones, or shell.
+`boshqa/Dockerfile.scratch-xato` changes the second base to `scratch` while retaining `USER nonroot:nonroot`.
+
+**Predict:** what happens?
+**A)** works and is smaller · **B)** user not found · **C)** `/api` not found
+
+<details>
+<summary>Answer</summary>
+
+**B.** Resolving the name to a UID requires `/etc/passwd`. The binary exists, but container setup fails before executing it, so C is wrong.
+
+</details>
+
+```console
+$ docker build -q -t gb804-docs-1130a:scratch -f boshqa/Dockerfile.scratch-xato . && docker run --rm gb804-docs-1130a:scratch
+sha256:4e029c5d6d85a274af536c9f5c81bb80cad1154ce24bf020d4de8658342756fe
+docker: Error response from daemon: unable to find user nonroot: no matching entries in passwd file
+
+Run 'docker run --help' for more information
+```
+
+`unable to find user` means name lookup failed; `no matching entries in passwd file` identifies the missing passwd entry.
+Use the numeric user from `boshqa/Dockerfile.scratch`. Here `grep -E` selects lines starting with `FROM` or `USER`:
+
+```console
+$ grep -E '^(FROM|USER)' boshqa/Dockerfile.scratch
+FROM golang:1.27 AS build
+FROM scratch
+USER 65532:65532
+```
+
+A numeric UID requires no name lookup. Certificates and time zones are still absent: supply them manually when needed, or use `time/tzdata`.
+For bozor, ready certificates and time zones are more useful than saving about 2 MB. We choose distroless.
+You can check scratch binary execution with `-h` without a database; the actual API needs database configuration.
+
+## Compose: API and Postgres together
+
+Now connect the image to the database. `compose.yaml` already has service `db`; `api` is new.
+This fragment uses our copy's API port. Supply the connection value through your local environment as in GB-8.01 without publishing it:
+
+```yaml
+  api:
+    build: .
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+    ports:
+      - "127.0.0.1:28784:8765"
+    depends_on:
+      db:
+        condition: service_healthy
+    stop_grace_period: 10s
+```
+
+This fragment requires a complete `DATABASE_URL`. Prepare the URL in your environment using the database user, local password, and database name; the API needs host `db` and port `5432`. The course file constructs it from `POSTGRES_PASSWORD` using `${VAR:-standart}`.
+We do not display its value here. `:-` supplies a default when the variable is unset or empty; `:?` reports an error instead.
+Compose reads the shell environment before `.env`; this substitution is called **interpolation**.
+
+| Key | Effect |
+|---|---|
+| `build: .` | builds an image using the context's `Dockerfile` |
+| `environment` | supplies the value to the API process environment |
+| `db:5432` in the URL | database in the Compose network, not a host port |
+| `127.0.0.1:28784:8765` | connects a localhost-only host port to the API's `8765` port |
+| `depends_on` + `service_healthy` | sets the startup condition: the database healthcheck must succeed |
+| `stop_grace_period: 10s` | gives a still-running process time after the stop signal |
+
+Inside a container, `localhost` means that container itself. The API's internal URL therefore uses `db:5432`; host tests use `127.0.0.1:25584`.
+Leave `HOST` empty so the server listens on all container addresses. `HOST=127.0.0.1` prevents connections through the published host port.
+The `pgdata` volume stores database files; `seed.sql` is mounted as one read-only file. Mounting the whole folder could also expose `.env`.
+
+The database check from the course file:
+
+```yaml
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      start_period: 30s
+      start_interval: 1s
+      interval: 10s
+```
+
+`CMD` in `test` runs the check without a shell. `-U` selects the user, `-d` the database; exit code `0` means Postgres accepts connections.
+It does not establish that application migrations are ready. The `/health` demonstration needs no tables.
+`start_period` is an initial period in which failures do not count; an early successful check can already mark the container healthy.
+`start_interval` is `1s` until the first success or the end of `start_period`; then `interval` is `10s`. This does not require a 30-second wait.
+`depends_on` controls startup order; it does not guarantee continuous database availability afterward.
+
+For the slow request, restore GB-8.03's two temporary lines in your copy of `cmd/api/handlers.go`. This is a modified fragment, not the original course function:
+
+```go
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	d, _ := time.ParseDuration(r.FormValue("sekin")) // namoyish uchun, vaqtincha
+	time.Sleep(d)
+	fmt.Fprintln(w, "ok")
+}
+```
+
+`sekin` means slow; `time.ParseDuration` turns `3s` into a duration, and `time.Sleep` waits that long.
+The demo's `_` discards the parse error; an invalid or absent parameter gives zero delay here.
+The original `fmt.Fprintln` writes `ok` and a newline to the response; the Go imports already exist in the file.
+
+**Predict:** the API has no healthcheck yet. What does `--wait` wait for?
+**A)** every table · **B)** healthy DB and running API · **C)** a mandatory HTTP 200 from the API
+
+<details>
+<summary>Answer</summary>
+
+**B.** It waits for healthy services with a healthcheck and running services without one. The command does not check A or C.
+
+</details>
+
+```bash
+docker compose up -d --build --wait
+```
+
+```console
+$ curl -s localhost:28784/health
+ok
+```
+
+`up` creates containers; `-d` runs containers in the background; `--build` invokes building without discarding valid cache.
+At startup, the DB became `Healthy` and the API `Started`. The separate curl above verified HTTP operation.
+Now inspect the process:
+
+```console
+$ docker compose top api
+SERVICE  #   UID    PID     PPID    C   STIME  TTY  TIME      CMD
+api      1   65532  388772  388728  12  10:29  ?    00:00:00  /api
+```
+
+`UID` is the user ID; `CMD` is the program. This rootful Docker run reports `65532` and `/api`.
+The host PID can be large; inside the container, the first process, PID 1, is `/api` itself.
+Exec form sends the stop signal directly to that program.
+
+## Graceful shutdown during a slow request
+
+**Predict:** start a three-second request in terminal two; one second later, run `docker compose stop api` in terminal one.
+**A)** `ok`, waits roughly the remaining 2 seconds · **B)** immediate disconnect · **C)** `ok`, always waits 10 seconds
+
+<details>
+<summary>Answer</summary>
+
+**A.** `SIGTERM` begins rejecting new connections and waiting for existing work. Ten seconds is a maximum, not a required delay.
+
+</details>
+
+Terminal two:
+
+```console
+$ curl -sS 'localhost:28784/health?sekin=3s'
+ok
+```
+
+Terminal one, one second after starting the request. This `time` output comes from Bash:
+
+```console
+$ time docker compose stop api
+ Container gb804docs1130a-api-1 Stopping
+ Container gb804docs1130a-api-1 Stopped
+
+real	0m2.474s
+user	0m0.052s
+sys	0m0.033s
+```
+
+`real` is elapsed time; `user` and `sys` are CPU time for the client commands. The video measured **2.609 s**; the rerun measured **2.474 s**.
+Docker first sends `SIGTERM`; it sends `SIGKILL` only if the process fails to exit before the deadline.
+The server's `8s` deadline is shorter than the container's `10s`. The log message order was verified again:
+
+| Step | Server state |
+|---|---|
+| `toʻxtash boshlandi` | stops accepting new connections |
+| `soʻrov`, status `200` | the existing `/health` finishes |
+| `toʻxtadi` | active work has ended; the process exits cleanly |
+
+Messages stay in Uzbek because they are the program's log text. `toʻxtash boshlandi` means shutdown began, `soʻrov` means request, and `toʻxtadi` means stopped.
+The container exit code was **0**. Remove the temporary `ParseDuration` and `Sleep` lines after the experiment.
+
+## Going deeper (optional): layer cache and Go build cache
+
+A cached `go mod download` retains module sources. A new `RUN go build` after a code change does not automatically inherit the previous successful `RUN`'s package cache.
+A **cache mount** supplies a cache directory during building and keeps it between builds.
+Change only the compilation line in the complete Dockerfile above. This additional variant is not a file in the course root:
+
+```dockerfile
+RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /api ./cmd/api
+```
+
+`target` selects Go's build cache directory. We saved and ran this variant as `/tmp/gb804-docs-20261130/run/Dockerfile.kesh`.
+Build that variant once to populate its cache, then add one comment to `handlers.go` and rebuild.
+Compared with the main build, it saves repeated package compilation rather than module downloads.
+The video's additional measurement was **0.6–1.2 s**; our repeated build step took **0.5 s**. Our ordinary multi-stage step / mounted-cache step ratio was **20×**.
+The cache is not included in the image. A different machine or new builder without that cache will not have the same result.
+
+```bash
+docker build --progress=plain -t gb804-docs-1130a:kesh -f /tmp/gb804-docs-20261130/run/Dockerfile.kesh . 2>&1 | grep -E 'go build|DONE [0-9.]+s$' | tail -n 4
+```
+
+`2>&1` merges the standard error stream into standard output; `grep -E` retains build and completion lines, and `tail -n 4` keeps the last four.
+Such a pipeline can hide the build's exit code; verify success separately.
+
+## Common mistakes
+
+**1. Put a cgo-linked binary into distroless static.** `boshqa/Dockerfile.cgo` removes `CGO_ENABLED=0` from the build line:
+
+```dockerfile
+RUN go build -trimpath -ldflags="-s -w" -o /api ./cmd/api
+```
+
+```console
+$ docker build -q -t gb804-docs-1130a:cgo -f boshqa/Dockerfile.cgo . && docker run --rm gb804-docs-1130a:cgo
+sha256:35196b688b539f4b2aa5fff172f88f33308eaca6c873fe62dd1ee6e9ef7d0549
+exec /api: no such file or directory
+```
+
+`exec /api: no such file or directory` means a required file was not found when executing `/api`. Here the binary exists, but its dynamic loader is absent.
+This is a Docker execution error, not a compile error. `--target build` retains the first stage instead of the final image.
+Inspect it with `ldd /api` inside that stage:
+
+```console
+$ docker build -q --target build -t gb804-docs-1130a:cgo-build -f boshqa/Dockerfile.cgo . && docker run --rm gb804-docs-1130a:cgo-build ldd /api
+sha256:5a1b410e72b0c341951b1c3a6fa7395b605f22b335ff1c830e1cee5de3b6dd58
+	linux-vdso.so.1 (0x000072e3c5d6c000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000072e3c5b6d000)
+	/lib64/ld-linux-x86-64.so.2 (0x000072e3c5d6e000)
+```
+
+`libc.so.6` is the C library; `ld-linux-x86-64.so.2` is the dynamic loader. `linux-vdso` is virtual support supplied by the kernel, not an ordinary file to copy.
+The addresses in parentheses vary across runs. These dependencies appeared when this API was built with cgo inside `golang`.
+There is no rule that every Go program without an explicit `CGO_ENABLED=0` must be dynamic: code, build settings, and environment matter.
+**Fix:** build this API with `CGO_ENABLED=0`. If libc is required, select a compatible runtime base; copying arbitrary libraries into static is not a solution.
+
+**2. Shell form in distroless.** The broken line is `ENTRYPOINT /api`. Docker turns it into `/bin/sh -c /api`:
+
+```console
+$ docker build -q -t gb804-docs-1130a:shell -f boshqa/Dockerfile.shell . && docker run --rm gb804-docs-1130a:shell
+sha256:a1abf9d8553cdc14de50d8aff1b91377a83c4beeac98e59229d74727002b10ff
+docker: Error response from daemon: failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: exec: "/bin/sh": stat /bin/sh: no such file or directory
+
+Run 'docker run --help' for more information
+```
+
+`stat /bin/sh: no such file or directory` identifies the missing shell file. **Fix:** `ENTRYPOINT ["/api"]`.
+
+**3. Use `.gitignore` instead of `.dockerignore`.** The `.env` experiment built successfully but included the file in the image.
+**Fix:** exclude it from the context and copy only the binary into the final stage. Replace any previously exposed secret.
+
+**4. Keep `USER nonroot` in scratch.** The real error in “Scratch and the user name” occurs before the program starts.
+**Fix:** use numeric UID:GID or a base containing a user file.
+
+**5. Treat `depends_on` as a continuous readiness check.** It orders startup. bozor performs a database `Ping` at startup.
+If the database fails later, the current `/health` can still return `ok`: it only checks HTTP.
+Adding an API healthcheck does not change this limitation; checking database readiness is a separate task.
+
+**6. Delete `.env` and run `docker compose down -v` without understanding it.** Deleting `.env` does not clean an earlier image layer.
+`down -v` also removes the project's named volume: the lab data is lost.
+The following cleanup applies only to the separate project selected at the start:
+
+```bash
+docker compose down -v --rmi local
+```
+
+`--rmi local` also removes this project's images without a custom tag. Separately remove the `gb804-docs-1130a:*` tags you created.
+Leave other projects' images and volumes alone.
+
+## Check yourself
+
+**1.** Why copy `go.mod` and `go.sum` before the code?
+
+<details>
+<summary>Answer</summary>
+
+The module step has inputs that change infrequently. A code-only change keeps `go mod download` cached; Go compilation caching needs a separate mount.
+
+</details>
+
+**2.** Why did this API fail in distroless static without `CGO_ENABLED=0`?
+
+<details>
+<summary>Answer</summary>
+
+Inside Docker, cgo was enabled and the binary required libc and its dynamic loader. Static lacks both. A host without gcc can produce a different result.
+
+</details>
+
+**3. Predict:** which command is stored for an image with `ENTRYPOINT /api`?
+**A)** `[/api]` · **B)** `[/bin/sh -c /api]` · **C)** `[/bin/bash /api]`
+
+<details>
+<summary>Answer</summary>
+
+**B.** Shell form adds `/bin/sh -c`. This `inspect` prints the image configuration's `Entrypoint` field:
+
+```console
+$ docker inspect -f '{{.Config.Entrypoint}}' gb804-docs-1130a:shell
+[/bin/sh -c /api]
+```
+
+A describes exec form. C's bash was not selected; distroless does not even contain sh.
+
+</details>
+
+**4. GB-8.01:** why avoid passing `DATABASE_URL` as a command-line flag?
+
+<details>
+<summary>Answer</summary>
+
+It can contain a connection secret. The command line may be visible through `ps` to users who can inspect the process; exact access depends on system permissions. Environment variables are not inherently a secret vault either.
+
+</details>
+
+**5.** Does `USER 65532:65532` also add certificates and time zones to scratch?
+
+<details>
+<summary>Answer</summary>
+
+No. It selects the process user and group numerically. Supply any required files separately.
+
+</details>
+
+## Homework
+
+See the [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-04-docker), [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-04-docker/TASK.md), and [answers](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-04-docker/solution).
+
+- 🟢 **Required, steps 1–3:** implement `healthCheck(url string) error` in `cmd/api/health.go`. 200 → `nil`; other status → error containing the code; connection or timeout failure → error.
+  Apply `healthTimeout = 2 * time.Second` and close the response body. Add API healthcheck `["CMD", "/api", "health"]` in `compose.yaml`.
+- 🟡 **Optional, step 4:** rewrite Dockerfile and `.dockerignore` from memory in your working copy. Keep two stages, the module-cache ordering, build flags, copying only the binary, a non-root user, and exec form.
+
+`healthURL` and `main` are supplied. The URL is `http://127.0.0.1:PORT/health`; precedence is `-port` > `PORT` > `8765`.
+Do not change the tests. The required check runs without Postgres or Docker:
+
+```bash
+go test ./cmd/api -run Health
+go test ./cmd/api -run Dockerfile
+```
+
+The starter currently fails `TestHealthOK`, `TestHealthStatus`, and `TestHealthCompose`. We also reran the first failure separately:
+
+```console
+$ go test ./cmd/api -run '^TestHealthOK$'
+--- FAIL: TestHealthOK (0.00s)
+    health_test.go:23: server 200 «ok» qaytardi, healthCheck esa xato berdi: healthCheck hali yozilmagan
+          kutilgan nil (TASK.md, 1-qadam)
+FAIL
+FAIL	github.com/abdurahmon27/bozor/cmd/api	0.088s
+FAIL
+```
+
+`health_test.go:23` identifies the assertion line. The message says the server returned 200 but healthCheck returned an error: the stub still rejects success.
+`TestHealthStatus` expects `503` in the error text; `TestHealthCompose` expects the check command in YAML.
+Try it yourself before opening the answer.
+
+<details>
+<summary>Answer</summary>
+
+```go filename="solution/cmd/api/health.go" showLineNumbers
+package main
+
+// Konteyner ichidagi tekshiruv (GB-8.04). compose.yaml'dagi healthcheck konteyner ichida buyruq ishga tushiradi va
+// uning chiqish kodiga qaraydi: 0 — sogʻlom, boshqasi — yoʻq. Distroless image'da shell, curl, wget yoʻq, shuning uchun
+// buyruq — binary'ning oʻzi: «/api health». U shu konteynerdagi serverning GET /health'ini soʻraydi (GB-4.02: client).
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"time"
+)
+
+// healthTimeout — tekshiruv soʻrovining eng koʻp vaqti. Testlar uni qisqartiradi.
+var healthTimeout = 2 * time.Second
+
+// healthURL — shu konteynerdagi serverning /health manzili: 127.0.0.1 va port. Port serverdagidek aniqlanadi
+// (config.go): -port flag'i > PORT muhit oʻzgaruvchisi > 8765. Server «-port 9000» bilan ishlasa, tekshiruv ham
+// «api health -port 9000» boʻladi. Notoʻgʻri flag'da ham standart manzil qaytadi: xatoni keyingi soʻrov koʻrsatadi.
+func healthURL(args []string) string {
+	fs := flag.NewFlagSet("health", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	port := fs.String("port", envOr("PORT", "8765"), "HTTP port (muhitda: PORT)")
+	_ = fs.Parse(args)
+	return "http://" + net.JoinHostPort("127.0.0.1", *port) + "/health"
+}
+
+// healthCheck — url'ga GET yuboradi. Javob 200 boʻlsa nil; boshqa status, ulanish xatosi yoki healthTimeout'dan
+// uzoq kutish — xato. Standart client'da Timeout yoʻq (GB-4.02): osilib qolgan server tekshiruvni ham osiltirardi.
+func healthCheck(url string) error {
+	client := &http.Client{Timeout: healthTimeout}
+	resp, err := client.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("status %d, kutilgan 200", resp.StatusCode)
+	}
+	return nil
+}
+```
+
+This is not a standalone program: the file builds with `config.go` and `main.go` in the API package.
+The changed lines and supplied helper:
+
+| Line | What it does |
+|---|---|
+| 1 | `package main` selects the executable API package |
+| 3–5, 16, 19–21, 30–31 | nonexecuting comments |
+| 7–14 | `flag` handles flags, `fmt` creates the error, `io` discards output, `net` builds addresses, `net/http` supplies the client, and `time` supplies the duration |
+| 17 | shared `healthTimeout` is 2 seconds; tests shorten it |
+| 22–23 | separate flag set for `args []string`; errors do not exit the process |
+| 24 | sends parser output to `io.Discard` |
+| 25 | gets the default port from `envOr`; `String` returns a `*string` for the port |
+| 26 | `Parse` reads arguments; `_` discards its error |
+| 27–28 | reads `*port`, builds the probe URL with `JoinHostPort`; `+` joins strings |
+| 32–33 | `healthCheck` returns an error; `&http.Client` takes the address, and `Timeout` limits the whole HTTP exchange |
+| 34–37 | `Get` returns response and error; request errors propagate immediately |
+| 38 | `defer` closes the body when the function returns |
+| 39–41 | a non-200 status produces an error containing the code through `%d` |
+| 42–43 | success returns `nil`; closing brace |
+
+Blank lines separate the code. Check `resp.StatusCode` separately: HTTP 503 is not itself a transport error for `Get`.
+Add this to Compose's `api`:
+
+```yaml
+    healthcheck:
+      test: ["CMD", "/api", "health"]
+      start_period: 10s
+      start_interval: 1s
+      interval: 10s
+```
+
+The complete answer's `solution/compose.yaml` contains this. `/api health` is another process connecting to the server in the same container.
+After rebuilding, probe exit code 0 means healthy and 1 means a failed probe. A single failure need not immediately mark it unhealthy: consecutive failures are counted.
+Answer tests in a copy without the temporary delay:
+
+```console
+$ go test ./cmd/api -run Health
+ok  	github.com/abdurahmon27/bozor/cmd/api	0.276s
+```
+
+The healthcheck interval is `10s`; the client timeout is `2s`. It measures HTTP listener operation, not database readiness.
+The 🟡 answer is the complete Dockerfile and `.dockerignore` above; verified with `go test ./cmd/api -run Dockerfile`.
+For the full answer suite, start your separate Postgres and supply the host-appropriate `DATABASE_URL` through the environment; `go test ./...` and `go vet ./...` also passed.
+
+</details>
+
+## Sources
+
+- [Docker: multi-stage builds](https://docs.docker.com/build/building/multi-stage/) · [Dockerfile reference](https://docs.docker.com/reference/dockerfile/) · [USER](https://docs.docker.com/reference/dockerfile/#user) · [image layers](https://docs.docker.com/get-started/docker-concepts/building-images/understanding-image-layers/).
+- [Build cache](https://docs.docker.com/build/cache/) · [cache invalidation](https://docs.docker.com/build/cache/invalidation/) · [cache mounts](https://docs.docker.com/build/cache/optimize/#use-cache-mounts) · [build context / .dockerignore](https://docs.docker.com/build/concepts/context/#dockerignore-files).
+- [docker buildx build](https://docs.docker.com/reference/cli/docker/buildx/build/) · [container run](https://docs.docker.com/reference/cli/docker/container/run/) · [container stop](https://docs.docker.com/reference/cli/docker/container/stop/).
+- [Compose services](https://docs.docker.com/reference/compose-file/services/) · [stop_grace_period](https://docs.docker.com/reference/compose-file/services/#stop_grace_period) · [healthcheck](https://docs.docker.com/reference/compose-file/services/#healthcheck) · [startup order](https://docs.docker.com/compose/how-tos/startup-order/).
+- [Compose networking](https://docs.docker.com/compose/how-tos/networking/) · [variable interpolation](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/) · [compose up](https://docs.docker.com/reference/cli/docker/compose/up/) · [compose top](https://docs.docker.com/reference/cli/docker/compose/top/) · [compose stop](https://docs.docker.com/reference/cli/docker/compose/stop/).
+- [Distroless README](https://github.com/GoogleContainerTools/distroless/blob/main/README.md) · [static / base contents](https://github.com/GoogleContainerTools/distroless/blob/main/base/README.md) · [golang image](https://hub.docker.com/_/golang).
+- Go: [cgo](https://pkg.go.dev/cmd/cgo) · [net: name resolution](https://pkg.go.dev/net#hdr-Name_Resolution) · [build flags](https://pkg.go.dev/cmd/go#hdr-Compile_packages_and_dependencies) · [linker flags](https://pkg.go.dev/cmd/link) · [time/tzdata](https://pkg.go.dev/time/tzdata) · [http.Client](https://pkg.go.dev/net/http#Client).
+- [Linux vDSO](https://man7.org/linux/man-pages/man7/vdso.7.html).
+- [OWASP Docker Security, RULE #2](https://cheatsheetseries.owasp.org/cheatsheets/Docker_Security_Cheat_Sheet.html) · [Bash: time](https://www.gnu.org/software/bash/manual/bash.html#Pipelines).
+- [README](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-04-docker/README.md) · [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-04-docker/TASK.md) · [video measurements](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-04-docker/_video/chiqishlar.txt).
+
+Reruns: `go1.27.4 linux/amd64`, Docker Engine `29.8.1`, Compose `5.4.0`, 2026-11-30. Host Go uses `CGO_ENABLED=0`.
+The deliberately broken Docker cgo variant uses its own gcc. Video figures are identified as quotes from the 2026-11-28 recording.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-04-docker)
+
+---
+
+← Previous lesson: [GB-8.03](/lab/youtube/gb/gb-8-03/en) · Next lesson: [GB-8.05](/lab/youtube/gb/gb-8-05/en) → · [All lessons](/lab/youtube/gb)
+
+</div>

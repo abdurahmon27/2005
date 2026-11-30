@@ -1,0 +1,841 @@
+---
+title: "VPS'ga deploy: systemd yoki Docker, Caddy va HTTPS"
+date: "2026/11/30"
+description: "Lokal Debian konteynerida SSH, Caddy HTTPS, migratsiya, health check va rollback; Go API uchun readiness tekshiruvi."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 63
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-8-06"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-8-06"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-8-06/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-8-06/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-8-06"
+---
+
+<div lang="uz">
+
+🌐 **Oʻzbekcha** · [Русский](/lab/youtube/gb/gb-8-06/ru) · [English](/lab/youtube/gb/gb-8-06/en)  
+Dars GB-8.06 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-8-06) · ▶️ video tez orada · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-06-vps-deploy)
+
+> Bu sahifa videodagi darsning toʻliq yozma shakli: videoni koʻrmasdan (yoki eshitmasdan) ham shu yerdan oʻrganish mumkin.
+
+## Nimani oʻrganasiz
+
+Bozor noutbukda ishlaydi, CI yashil. Serverga chiqarilgan yangi versiya ishga tushmasa, avvalgi versiyani qanday qaytarasiz?
+
+**Bitta gʻoya:** deploy — tekshiriladigan almashtirish. Avval migratsiya ishlaydi, keyin yangi API tekshiriladi; muvaffaqiyatdagina uning tegi saqlanadi. Xatoda eski image qaytariladi.
+
+Dars oxirida siz:
+
+- SSH kalit bilan lokal serverga kirasiz va root kirishini yopasiz;
+- Go API'ni Caddy ortida HTTPS bilan ishlatasiz;
+- migratsiya, health check va rollback tartibini tekshirasiz;
+- `/health` bazani ham tekshiradigan readiness vazifasini bajarasiz.
+
+| Soʻz | Oddiy maʼnosi | Inglizcha |
+|---|---|---|
+| SSH kalit | server imzoni ochiq kalit bilan tekshiradi | SSH key |
+| reverse proxy | soʻrovni ichki API'ga uzatadigan server | reverse proxy |
+| tekshiriladigan deploy | yangi versiyani tekshirish va zarur boʻlsa qaytarish | deployment, rollback |
+
+**Postgres roli** ulanishning huquqlarini belgilaydi. `version` — javob bergan binary'ga yigʻish vaqtida yozilgan versiya.
+
+## Oldin bilish kerak
+
+- [GB-8.05 · CI](/lab/youtube/gb/gb-8-05), [GB-8.04 · Docker](/lab/youtube/gb/gb-8-04): image, compose, health check, chiqish kodi.
+- [GB-5.06 · Migratsiya](/lab/youtube/gb/gb-5-06), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03), [GB-5.02 · Postgres](/lab/youtube/gb/gb-5-02): goose, `Ping`, parametrli soʻrovlar va compose.
+- [GB-8.01 · Sozlama](/lab/youtube/gb/gb-8-01), [GB-8.02 · Log](/lab/youtube/gb/gb-8-02), [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03): `.env`, `loggerFrom`, SIGTERM.
+- [GB-4.03 · Handler](/lab/youtube/gb/gb-4-03), [GB-4.04 · HTTP server](/lab/youtube/gb/gb-4-04), [GB-4.05 · Route](/lab/youtube/gb/gb-4-05): `/health`, status va `http.Handler`.
+- [GB-2.07 · Interface](/lab/youtube/gb/gb-2-07), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03), [GB-6.02 · Xatolar](/lab/youtube/gb/gb-6-02): `pinger`, muddat va mijozdan yashiriladigan xato.
+- [GB-3.02 · Fayllar](/lab/youtube/gb/gb-3-02), [GB-1.08 · Test](/lab/youtube/gb/gb-1-08): fayl ruxsatlari va `go test -run`.
+
+Kod [dars papkasida](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-06-vps-deploy). Oʻz `go.mod`'i bor; Playground bu laboratoriyani ishlatmaydi. Docker, SSH, SCP, git va curl kerak. Ichki Docker uchun lab konteyneri `--privileged` ishlaydi. Buyruqlar Linux'dagi alohida nusxada bajariladi.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+Eslash: CI'da oddiy `go test` qadami `1` kodi bilan tugadi. Keyingi odatiy qadamlar nima boʻladi?
+
+**A)** bajariladi · **B)** bajarilmaydi, job qizil · **C)** avtomatik qayta urinadi
+
+<details>
+<summary>Javob</summary>
+
+**B.** Maxsus `if: always()` yoki `continue-on-error` boʻlmasa, xato keyingi odatiy qadamlarni toʻxtatadi. Deploy ham xato kodini yoʻqotmasligi kerak.
+
+</details>
+
+## Lokal VPS va SSH kalit
+
+**Bu dars faqat lokal laboratoriya.** VPS — ijaradagi virtual server; bu yerda uning oʻrnida Debian 13 konteyneri ishlaydi. Haqiqiy server, bulut hisobi yoki DNS yozuvi yaratilmaydi. `bozor.test` — [sinov uchun ajratilgan domen](https://www.rfc-editor.org/rfc/rfc6761#section-6.2). IP [TEST-NET-3](https://www.rfc-editor.org/rfc/rfc5737) oraligʻidan; bu manzilga yoʻlni lokal Docker tarmogʻi beradi.
+
+Videoda `203.0.113.10` ishlatilgan. Men qayta tekshirishda `203.0.113.86` va `gb806-written-vps` prefiksini tanladim. Quyidagi buyruqlar shu manzil bilan. Boshqa konteynerlarga tegmang; avval tarmoq oraligʻi va nomlar boʻshligini tekshiring.
+
+Dars papkasidan vaqtinchalik nusxa oling: `/tmp/gb806-written-20261130/bozor`. `solution/`, `_video/` va yaratilgan kalitlarni nusxaga qoʻshmang. Shu nusxada `lab/vps.sh` ichidagi barcha `gb806-vps` nomlarini `gb806-written-vps`ga almashtiring. `lab/vps.sh` va `lab/ssh_config`dagi `203.0.113.10` oʻrniga `203.0.113.86` yozing. Bu faqat resurslarni ajratadi; darsning asl fayllari oʻzgarmaydi.
+
+SSH — serverga shifrlangan ulanish. `ssh-keygen` juft kalit yaratadi: maxfiy kalit mijozda qoladi, `.pub` serverga oʻtadi. `-t` kalit turini, `-f` faylni belgilaydi. `-N ''` kalit parolini boʻsh qoldiradi; bu faqat tashlab yuboriladigan lab uchun. `-C ''` shaxsiy izohni qoʻshmaydi.
+
+```bash
+ssh-keygen -q -t ed25519 -f lab/deploy_key -N '' -C ''
+./lab/vps.sh
+```
+
+`lab/vps.sh` ichida systemd, SSH server va Docker bor konteynerni yaratadi. Ochiq kalit root'ning `authorized_keys` fayliga yoziladi. Kalit mazmunini sahifaga yoki gitga chiqarmang.
+
+| Bosqich | Mijoz | Server |
+|---|---|---|
+| Tayyorlash | maxfiy va ochiq kalit | `authorized_keys`da ochiq kalit |
+| Ulanish | sessiyaga tegishli maʼlumotni imzolaydi | imzoni ochiq kalit bilan tekshiradi |
+| Tarmoq | ochiq kalit va imzo uzatilishi mumkin | maxfiy kalit va parol uzatilmaydi |
+
+Bu [SSH publickey qoidasi](https://www.rfc-editor.org/rfc/rfc4252#section-7). Serverning oʻz kaliti alohida: u qaysi serverga ulanganingizni tekshiradi.
+
+Nusxadagi `lab/ssh_config`:
+
+```text
+Host vps
+    HostName 203.0.113.86
+    User deploy
+    IdentityFile lab/deploy_key
+    UserKnownHostsFile lab/known_hosts
+    StrictHostKeyChecking accept-new
+```
+
+`Host` — qisqa nom; `HostName` — manzil; `User` — foydalanuvchi. `IdentityFile` — maxfiy kalit, `UserKnownHostsFile` — tanilgan server kalitlari fayli. `accept-new` yangi server kalitini saqlaydi, oʻzgarganini rad etadi. Birinchi kalitni oʻzi tasdiqlamaydi; haqiqiy serverda fingerprint'ni provayder konsoli bilan solishtirish kerak. `-F` shu sozlama faylini tanlaydi; shaxsiy SSH sozlamalari oʻzgarmaydi.
+
+```console
+$ ssh -F lab/ssh_config root@vps hostname
+Warning: Permanently added '203.0.113.86' (ED25519) to the list of known hosts.
+bozor-vps
+```
+
+## Serverni bir marta tayyorlash
+
+`deploy/server-tayyor.sh` root sifatida bir marta ishlaydi. `deploy` foydalanuvchisini yaratadi; uning `.ssh` papkasi `700`, `authorized_keys` fayli `600` boʻladi. `install -d` papka yaratadi; `install -m` faylni berilgan ruxsat bilan koʻchiradi, `-o` va `-g` egasini belgilaydi.
+
+Videodagi asosiy qatorlar:
+
+```bash
+useradd -m -s /bin/bash -G docker deploy
+printf 'PermitRootLogin no\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/bozor.conf
+sshd -t
+systemctl reload ssh
+umask 077
+printf 'POSTGRES_PASSWORD=%s\nAPP_PASSWORD=%s\nTAG=\n' "$(openssl rand -hex 16)" "$(openssl rand -hex 16)" > /opt/bozor/.env
+chown deploy:deploy /opt/bozor/.env
+```
+
+Bu fragment; toʻliq skriptni pastdagi buyruq bajaradi. `useradd -m` uy papkasini, `-s` shell'ni, `-G docker` qoʻshimcha guruhni belgilaydi. Docker guruhi [amalda root huquqini beradi](https://docs.docker.com/engine/security/#docker-daemon-attack-surface).
+
+Shell `printf`i `\n` bilan ikki sozlama qatorini yozadi. `sshd -t` tekshiradi; muvaffaqiyatdan keyin `reload` ochiq sessiyalarni uzmasdan sozlamani yangilaydi. Bu labda root va parol bilan kirish rad etiladi. Debian samarali sozlamasida `KbdInteractiveAuthentication no` ham bor; `sshd -T` kalit usuli yoqilganini, qolgan usullar oʻchirilganini tasdiqladi. Boshqa serverda samarali sozlamalarni tekshirish kerak: ikki qatorning oʻzi barcha SSH usullarini cheklamaydi.
+
+`umask 077` yangi `.env`ni `600` qiladi. `openssl rand -hex 16` 16 tasodifiy baytni 32 hex belgida chiqaradi. `$(…)` natijani `%s` oʻrniga qoʻyadi. Parollar faqat lokal serverda yaratiladi; qiymatlarini koʻrsatmaymiz. `POSTGRES_PASSWORD` bazani yaratish va migratsiya uchun, `APP_PASSWORD` API uchun. `TAG=` hozircha boʻsh. `chown` fayl egasini `deploy` qiladi.
+
+```console
+$ ssh -F lab/ssh_config root@vps sh < deploy/server-tayyor.sh
+$ ssh -F lab/ssh_config vps id
+uid=1000(deploy) gid=1000(deploy) groups=1000(deploy),996(docker)
+```
+
+Birinchi buyruq hech narsa chiqarmadi. `<` skriptni serverdagi `sh` kirishiga beradi. `id`dagi `uid` va `gid` foydalanuvchi va guruh raqamlari; guruh raqamlari boshqa tizimda farq qilishi mumkin.
+
+Kalit oʻsha. Endi root boʻlib kirish natijasi qanday?
+
+**A)** kiradi · **B)** rad etiladi · **C)** parol soʻraydi
+
+<details>
+<summary>Javob</summary>
+
+**B.** `PermitRootLogin no` rad etadi. A kalitni ruxsat siyosatidan ustun qoʻyadi; C esa yopilgan parol usulini kutadi.
+
+</details>
+
+```console
+$ ssh -F lab/ssh_config root@vps hostname
+root@203.0.113.86: Permission denied (publickey).
+$ ssh -F lab/ssh_config vps hostname
+bozor-vps
+```
+
+## systemd yoki Docker va Caddy
+
+Binary'ni systemd boshqarishi mumkin. `deploy/bozor.service` — ishga tushirilmagan namuna: `User=bozor`, `EnvironmentFile=/etc/bozor/bozor.env`, `ExecStart=/opt/bozor/api`, `Restart=on-failure`. `[Unit]` bogʻliqliklarni, `[Service]` jarayonni, `[Install]` avtomatik yoqilish guruhini belgilaydi. `After` tartib beradi; baza tayyorligini tekshirmaydi. Postgres va Caddy alohida oʻrnatiladi.
+
+Bu dars **compose** yoʻlini ishlatadi: GB-8.04 Dockerfile'i, bitta server compose fayli va qaytarish uchun saqlangan eski image. `deploy.sh` image'ni lokal qayta quradi. Demak CI ishlatgan Dockerfile bir xil, ammo CI yaratgan aynan oʻsha image artefakti uzatilmayapti.
+
+Serverga koʻchiriladigan toʻliq compose:
+
+```yaml filename="deploy/compose.yaml" showLineNumbers
+# Serverdagi bozor (GB-8.06): /opt/bozor/compose.yaml. Laboratoriyadagi compose.yaml'dan farqi:
+#   - image serverda qurilmaydi: noutbukda qurilgan bozor:<commit> yuklanadi (deploy.sh), TAG — qaysi biri;
+#   - ilova (api) oddiy rol bozor_app bilan ulanadi; migratsiyani alohida migrate servisi egasi (bozor) bilan qiladi;
+#   - db va api'da ports yoʻq: tashqaridan faqat Caddy (80, 443) koʻrinadi;
+#   - restart: unless-stopped — server qayta yuklanganda konteynerlar oʻzi koʻtariladi.
+# Qiymatlar (parollar, TAG) shu papkadagi .env'dan: u faqat serverda, 0600, gitda yoʻq.
+# TAG'da :? yoʻq ataylab: birinchi deploy'dan oldin TAG boʻsh, lekin «docker compose exec db …» (app-rol.sql qoʻlda,
+# GB-8.07'dagi zaxira.sh) baribir ishlashi kerak. Boʻsh TAG bilan faqat api/migrate ishga tushmaydi (image «bozor:»).
+name: bozor
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: bozor
+      PGUSER: bozor
+      PGDATABASE: bozor
+      APP_PASSWORD: ${APP_PASSWORD:?} # faqat app-rol.sql uchun (\getenv): bozor_app roli shu parol bilan yaratiladi
+    volumes:
+      - pgdata:/var/lib/postgresql
+      # Postgres image initdb.d'dagi SQL'ni baza BIRINCHI marta yaratilganda bajaradi (volume boʻsh boʻlsa).
+      - ./app-rol.sql:/docker-entrypoint-initdb.d/app-rol.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      start_period: 30s
+      start_interval: 1s
+      interval: 10s
+    restart: unless-stopped
+
+  migrate:
+    image: bozor:${TAG}
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://bozor:${POSTGRES_PASSWORD:?}@db:5432/bozor
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    image: bozor:${TAG}
+    environment:
+      DATABASE_URL: postgres://bozor_app:${APP_PASSWORD:?}@db:5432/bozor
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 10s # jarayon chiqmasa, SIGTERM'dan keyin SIGKILL'gacha; shutdownTimeout (8 s) undan qisqa (GB-8.03, GB-8.04)
+    healthcheck:
+      test: ["CMD", "/api", "health"]
+      start_period: 10s
+      start_interval: 1s
+      interval: 10s
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data # sertifikatlar va kalitlar: konteyner almashsa ham saqlanadi
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  caddydata:
+```
+
+`name: bozor` sababli konteynerlar `bozor-api-1` kabi nomlanadi. `db` maʼlumotni `pgdata`da saqlaydi. Postgres 18 uchun mount `/var/lib/postgresql`; `app-rol.sql:ro` faqat oʻqishga ulanadi. `pg_isready` bazaning ulanish qabul qilishini tekshiradi. `start_period` boshlangʻich imtiyoz davri, `start_interval` shu davrdagi tekshiruv oraligʻi, `interval` keyingi oraliq.
+
+`migrate` yangi image'dagi `migrate` buyrugʻini egasi `bozor` bilan bajaradi. `depends_on: service_healthy` bazani kutadi. `api` esa `bozor_app` bilan ulanadi; `stop_grace_period: 10s` yumshoq toʻxtashga vaqt beradi. `/api health` konteyner ichida HTTP tekshiruvini bajaradi.
+
+`${APP_PASSWORD:?}` va `${POSTGRES_PASSWORD:?}` boʻsh qiymatni rad etadi. `${TAG}`da `:?` yoʻq: birinchi deploy oldidan ham `exec db` ishlashi kerak. Ammo boʻsh TAG bilan `api` va `migrate`ni ishga tushirish mumkin emas.
+
+`restart: unless-stopped` xizmatni qayta ishga tushiradi, lekin ataylab toʻxtatilgan konteyner oʻchiq qoladi. `caddy` tashqariga TCP 80 va 443'ni chiqaradi; `db` va `api`da `ports` yoʻq. `caddydata` sertifikatlarni saqlaydi.
+
+Caddy kiruvchi TLS ulanishni tugatadi; API'ga ichki HTTP yuboradi:
+
+```text
+curl → HTTPS :443 → Caddy → HTTP api:8765 → Postgres db:5432
+```
+
+```text filename="deploy/Caddyfile" showLineNumbers
+# Caddy (GB-8.06): bozor.test uchun HTTPS, soʻrovlar api konteyneriga.
+# Laboratoriyada domen haqiqiy emas, Let's Encrypt unga sertifikat bera olmaydi: «tls internal» — Caddy'ning
+# oʻz lokal CA'si imzolaydi. Haqiqiy VPS'da: domen nomi yoziladi, tls qatori oʻchiriladi, Caddy sertifikatni
+# Let's Encrypt'dan oʻzi oladi va yangilaydi (shart: DNS A yozuvi server IP'siga, 80 va 443 internetdan ochiq).
+bozor.test {
+	tls internal
+	reverse_proxy api:8765
+	# HSTS: brauzer bu domenga keyingi bir yil faqat HTTPS bilan keladi (browser.go'dagi vaʼda, GB-6.07).
+	header Strict-Transport-Security "max-age=31536000"
+}
+```
+
+`bozor.test` blokidagi `tls internal` — Caddy'ning **lokal sertifikat markazi (CA)**. CA sertifikatlarni imzolovchi tizim; uning maxfiy kalitini eksport qilmaymiz. `reverse_proxy api:8765` ichki manzilni tanlaydi. `header` HSTS'ni bir yilga belgilaydi: ishonchli HTTPS'dan bu sarlavhani olgan brauzer keyingi ulanishlarda HTTPS talab qiladi.
+
+**Haqiqiy VPS uchun farq — tushuntirish, bu yerda bajarilmaydi.** Oʻzingizga tegishli domenning DNS **A yozuvi** serverning ochiq IPv4 manziliga qarashi kerak. IPv6 ishlatilsa, AAAA ham toʻgʻri boʻlsin. 80 va 443 internetdan Caddy'ga yetib borsin. Haqiqiy domen nomi yozilib, `tls internal` olib tashlansa, [Caddy Automatic HTTPS](https://caddyserver.com/docs/automatic-https) ommaviy CA orqali sertifikat olish va yangilashni boshqaradi. Let's Encrypt shunday CA'lardan biri; odatiy sozlamada Caddy boshqa issuer'ga ham oʻtishi mumkin. HTTP-01 tekshiruvi 80, TLS-ALPN-01 esa 443 portidan foydalanadi. Bu labda DNS yozuvi yaratilmaydi va Let's Encrypt ishlatilmaydi.
+
+## Ilova va migratsiya uchun ikki rol
+
+GB-5.02'dan qolgan `POSTGRES_USER=bozor` laboratoriyada superuser yaratadi. API bu huquqqa muhtoj emas. `deploy/app-rol.sql` oddiy rol beradi:
+
+```sql filename="deploy/app-rol.sql" showLineNumbers
+-- Ilova uchun oddiy rol (GB-8.06). Server bazasi birinchi marta yaratilganda Postgres image uni oʻzi bajaradi
+-- (deploy/compose.yaml: /docker-entrypoint-initdb.d/). Mavjud bazada qoʻlda, bir marta:
+--   docker compose exec -T db psql -v ON_ERROR_STOP=1 < app-rol.sql
+-- bozor — jadvallar egasi: migratsiyalar shu rol bilan (migrate servisi). bozor_app — ilova: faqat qatorlarni
+-- oʻqish va yozish. Ilovada xato yoki SQL injection boʻlsa ham u jadval oʻchira, sxemani oʻzgartira olmaydi.
+\getenv parol APP_PASSWORD
+CREATE ROLE bozor_app LOGIN PASSWORD :'parol';
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO bozor_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE bozor IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO bozor_app;
+```
+
+`\getenv` — psql buyrugʻi: muhitdagi `APP_PASSWORD`ni `parol` nomli psql qiymatiga oladi. `:'parol'` SQL matn qiymati sifatida xavfsiz qoʻshtirnoqlanadi. `CREATE ROLE … LOGIN` ulanish rolini yaratadi. `GRANT … ON ALL TABLES` mavjud jadvallarga ruxsat beradi. `ALTER DEFAULT PRIVILEGES FOR ROLE bozor` keyin `bozor` yaratadigan jadvallarga ham shu ruxsatni beradi.
+
+Postgres image'i bu faylni `/docker-entrypoint-initdb.d/`dan **faqat boʻsh bazani yaratganda** bajaradi. Mavjud bazada README'dagi bir martalik psql qadami kerak; faylni qoʻyishning oʻzi yetmaydi.
+
+| Jarayon | Rol | Ruxsat |
+|---|---|---|
+| API | `bozor_app` | SELECT, INSERT, UPDATE, DELETE |
+| Migratsiya | `bozor` | sxemani yaratish va oʻzgartirish |
+
+Eng kam huquq SQL injection oqibatini kamaytiradi, uni tuzatmaydi. `bozor_app` qatorlarni, jumladan `users.role` va migratsiya jadvalini oʻzgartira oladi. Parametrli soʻrovlar va zarur boʻlsa jadval/ustun boʻyicha torroq GRANT kerak. Haqiqiy tizimda migratsiya egasi ham superuser boʻlmasligi kerak.
+
+## Migratsiya almashtirishdan oldin
+
+Distroless image'da goose CLI yoʻq. `main.go`dagi `migrate` argumenti besh daqiqalik context bilan quyidagi funksiyani chaqiradi. Migratsiya SQL fayllari binary ichida, `go:embed` orqali saqlangan.
+
+```go filename="cmd/api/migrate.go" showLineNumbers
+package main
+
+// «api migrate» (GB-8.06): migratsiyalar serverda, deploy paytida, yangi versiya ishga tushishidan OLDIN.
+// Migratsiya fayllari binary ichida (go:embed, migrate.go): serverga faqat image boradi, goose buyrugʻi kerak emas.
+// Baza manzili DATABASE_URL'dan, lekin serverdagi compose.yaml'da migrate servisi uchun u boshqa rol: jadvallar egasi
+// (bozor). Ilovaning oʻzi (api servisi) oddiy rol bilan ishlaydi: u jadval yarata ham, oʻchira ham olmaydi.
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/abdurahmon27/bozor"
+	_ "github.com/jackc/pgx/v5/stdlib" // database/sql uchun "pgx" drayveri (goose database/sql bilan ishlaydi)
+	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
+)
+
+// migrate — hali qoʻllanmagan migratsiyalarni tartib bilan qoʻllaydi. Postgres sessiya qulfi (advisory lock):
+// bir vaqtda ikkinchi «api migrate» ishga tushsa, u birinchisi tugashini kutadi (goose standarti: har 5 s'da
+// urinadi, ~5 daqiqadan keyin xato bilan voz kechadi). Har migratsiya oʻz tranzaksiyasida
+// (goose standarti): xato bergan migratsiya hech narsani oʻzgartirmaydi, keyingilari ishlamaydi.
+func migrate(ctx context.Context) error {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		return errors.New("DATABASE_URL qoʻyilmagan: migratsiya qaysi bazaga?")
+	}
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	locker, err := lock.NewPostgresSessionLocker()
+	if err != nil {
+		return err
+	}
+	p, err := bozor.NewProvider(db, goose.WithSessionLocker(locker))
+	if err != nil {
+		return err
+	}
+	results, err := p.Up(ctx)
+	for _, r := range results {
+		fmt.Printf("migratsiya %s: %s\n", r.Source.Path, r.Duration.Round(time.Millisecond))
+	}
+	if err != nil {
+		return err
+	}
+	v, err := p.GetDBVersion(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Println("migratsiya versiyasi:", v)
+	return nil
+}
+```
+
+| Qatorlar | Nima qiladi |
+|---|---|
+| 1–6 | `package main` va funksiyaning maqsadi haqidagi izohlar |
+| 8–20 | importlar; `_` pgx drayverini roʻyxatdan oʻtkazish uchun, nomini ishlatmasdan import qiladi |
+| 22–26 | funksiya izohi va `context.Context`dan `error` qaytaradigan imzo |
+| 27–30 | muhitdan baza manzilini oladi; boʻsh boʻlsa aniq xato qaytaradi |
+| 31–35 | `sql.Open` baza tutqichini yaratadi; `defer` chiqishda yopadi; bu hali `Ping` emas |
+| 36–39 | Postgres sessiya qulfini yaratadi; xatoni qaytaradi |
+| 40–43 | `NewProvider` SQL fayllari, baza va qulfni birlashtiradi |
+| 44–47 | `Up(ctx)` qoʻllanmagan migratsiyalarni bajaradi; fayl va yaxlitlangan vaqtni chiqaradi |
+| 48–50 | migratsiya xatosini qaytaradi |
+| 51–56 | joriy versiyani oʻqiydi, chiqaradi va muvaffaqiyatda `nil` qaytaradi |
+| 57 | funksiya tugaydi |
+
+Qulf ikki migratsiya jarayonini ketma-ket bajaradi; butun deploy skriptini qulflamaydi. Goose odatda har migratsiyani alohida tranzaksiyada bajaradi. Uchinchi migratsiya yiqilsa, avval muvaffaqiyatli tugagan ikkitasi qoladi.
+
+## Health check tegni saqlashni hal qiladi
+
+```bash filename="deploy/yangilash.sh" showLineNumbers
+#!/bin/sh
+# yangilash.sh <tag> — serverda (GB-8.06): migratsiya → almashtirish → health check → kerak boʻlsa rollback.
+# deploy.sh uni SSH orqali chaqiradi. .env'dagi TAG — hozir ishlayotgan versiya; u faqat muvaffaqiyatdan keyin yangilanadi.
+set -eu
+cd /opt/bozor
+case $1 in *[!0-9a-f]* | '') echo "teg notoʻgʻri: $1" >&2; exit 2 ;; esac # faqat commit SHA (sed'ga ham xavfsiz)
+TAG=$1 docker compose run --rm migrate
+if TAG=$1 docker compose up -d --wait --wait-timeout 30 api caddy; then
+	sed -i "s/^TAG=.*/TAG=$1/" .env
+	echo "deploy: $1 ishlayapti"
+else
+	echo "deploy: $1 sogʻlom emas, rollback"
+	docker compose logs --tail 1 api
+	docker compose up -d --wait api
+	exit 1
+fi
+```
+
+`yangilash` — yangilash amali. `set -u` eʼlon qilinmagan qiymatni rad etadi. `set -e` odatiy xato buyruqda chiqadi; `if` shartidagi xato esa `else`ga oʻtadi. `cd /opt/bozor` serverdagi ish papkasini tanlaydi. `$1` yangi teg, `case` faqat boʻsh boʻlmagan hex matnni qabul qiladi.
+
+`TAG=$1` faqat shu buyruq muhiti uchun qiymat beradi; shell muhiti `.env`dan ustun. `run --rm migrate` yangi image bilan migratsiyani bajaradi va tugagan bir martalik konteynerni oʻchiradi. Xato boʻlsa API hali almashtirilmagan; oldingi migratsiyalar esa qoʻllanib ulgurgan boʻlishi mumkin.
+
+`up -d --wait --wait-timeout 30 api caddy` xizmatlarni fonda boshlaydi va running/healthy holatini kutadi. API uchun `/api health` ishlaydi. Bu **API almashtirilganidan keyingi** tekshiruv.
+
+`sed -i` faylni joyida oʻzgartiradi: `^TAG=.*` TAG qatorining hammasiga mos keladi. Sogʻlom boʻlsa yangi TAG yoziladi. Xatoda `logs --tail 1` sababni koʻrsatadi; TAG bermasdan `up` `.env`dagi eski image'ni qaytaradi. `exit 1` rollback muvaffaqiyatli boʻlsa ham deploy xato ekanini bildiradi.
+
+| Holat | `.env`dagi TAG | API | Baza |
+|---|---|---|---|
+| Boshlanish | eski | eski | eski sxema |
+| Migratsiyadan keyin | eski | eski | yangi sxema |
+| Yangi API sogʻlom | yangi | yangi | yangi sxema |
+| Yangi API yiqildi | eski | eski qaytariladi | yangi sxema qoladi |
+
+Rollback bazani qaytarmaydi. Qoʻshiladigan ustun ham eski kod va mavjud qatorlar bilan mos boʻlishi kerak. Eski kod undan foydalanmay qoʻygachgina ustunni oʻchirish mumkin; shunchaki «keyingi deploy» yetarli shart emas.
+
+## Image yetkazish va birinchi deploy
+
+```bash filename="deploy.sh" showLineNumbers
+#!/bin/bash
+# deploy.sh — noutbukda (GB-8.06): image qurish → serverga yuborish → serverda yangilash.sh.
+# Versiya — hozirgi git commit'i. Serverga SSH: lab/ssh_config (haqiqiy serverda bu blok ~/.ssh/config'da turadi).
+set -euo pipefail
+# Commit qilinmagan oʻzgarish boʻlsa, image teg (commit) bilan mos kelmaydi: deploy qilinmaydi.
+status=$(git status --porcelain --untracked-files=all)
+[ -z "$status" ] || { echo "commit qilinmagan oʻzgarish bor" >&2; exit 1; }
+tag=$(git rev-parse --short HEAD)
+docker build -q --build-arg VERSION="$tag" -t "bozor:$tag" .
+docker save "bozor:$tag" | ssh -F lab/ssh_config vps docker load
+ssh -F lab/ssh_config vps /opt/bozor/yangilash.sh "$tag"
+```
+
+`git status --porcelain --untracked-files=all` tracked oʻzgarishlar va untracked fayllarni sanaydi. Natija `status`ga yoziladi; `[ -z "$status" ]` faqat boʻsh natijani qabul qiladi. Aks holda `||` xabar chiqarib, `1` bilan chiqadi. Ignore qilingan lab kalitlari va `.env` hisobga kirmaydi.
+
+`git rev-parse --short HEAD` qisqa commit SHA'ni `tag`ga yozadi. `docker build -q` image ID'sini chiqaradi; `-t` teg beradi. `--build-arg VERSION` Dockerfile'dagi `ARG VERSION`ga boradi. Yigʻish qatori:
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /api ./cmd/api
+```
+
+Bu Dockerfile ichidagi `RUN` buyrugʻi; host terminaliga alohida koʻchirmang. `-trimpath` yoʻllarni, `-s -w` debug maʼlumotlarini chiqaradi. Go linker'ining `-X` flagi `var version = "dev"` oʻrniga tegni yozadi. `.dockerignore` `lab/`, `deploy/`, `.env` va `.git`ni build kontekstidan chiqaradi.
+
+`docker save` image'ni oqimga yozadi; `|` uni SSH orqali `docker load`ga beradi. Bu skript Bash va `set -euo pipefail` bilan ishlaydi: SSH muvaffaqiyatli boʻlsa ham, `docker save` xatosi quvurni xato qiladi va yangilash boshlanmaydi. `yangilash.sh`dagi kabi, `-e` tekshirilayotgan buyruqlarda istisnolarga ega; u har qanday birinchi xatoda chiqish kafolati emas. Oxirgi SSH buyrugʻi serverdagi `yangilash.sh`ni chaqiradi.
+
+Nusxa hali alohida git repo boʻlmasa, uni yarating va barcha dars fayllarini birinchi commit'ga kiriting. Git shaxsingizni sahifaga yoki chiqishga qoʻshmang. Keyin server fayllarini koʻchiring va deploy'ni log'ga yozing:
+
+```bash
+git init -q
+git add -A
+git commit -qm 'bozor: serverga tayyor'
+```
+
+```bash
+scp -q -F lab/ssh_config deploy/compose.yaml deploy/Caddyfile deploy/app-rol.sql deploy/yangilash.sh vps:/opt/bozor/
+./deploy.sh > ../deploy-ok.log 2>&1
+```
+
+`scp` fayllarni shifrlangan ulanish bilan koʻchiradi; `-q` progressni yashiradi. `2>&1` xato chiqishini ham log'ga birlashtiradi. Boʻsh bazada nechta migratsiya kutasiz?
+
+**A)** 0 · **B)** 7 · **C)** har restart'da yana 7
+
+<details>
+<summary>Javob</summary>
+
+**B.** Papkada yettita migratsiya bor. Goose bazadagi versiyani saqlaydi; keyingi safar faqat yangi migratsiyalarni qoʻllaydi.
+
+</details>
+
+```console
+$ grep -E '^(Loaded image:|migratsiya |deploy:)' ../deploy-ok.log
+Loaded image: bozor:c9f2bd0
+migratsiya 00001_products.sql: 4ms
+migratsiya 00002_orders.sql: 7ms
+migratsiya 00003_orders_status.sql: 1ms
+migratsiya 00004_users.sql: 3ms
+migratsiya 00005_sessions.sql: 5ms
+migratsiya 00006_orders_owner.sql: 3ms
+migratsiya 00007_users_role.sql: 2ms
+migratsiya versiyasi: 7
+deploy: c9f2bd0 ishlayapti
+```
+
+`grep -E` faqat koʻrsatilgan qatorlarni tanladi; bu toʻliq log emas. `migratsiya` — migration, `ishlayapti` — working. Videodagi muvaffaqiyatli teg `5ff81d5`; mening qayta ishlatishimda `c9f2bd0`. SHA va millisekundlar kafolatlangan qiymatlar emas.
+
+## HTTPS: lokal CAʼga ishonch
+
+`--resolve` curl uchun domen:port:IP mosligini beradi; DNS yozmaydi. HTTP nomi va TLS tekshiradigan domen `bozor.test` boʻlib qoladi. Lokal CA hali tanilmagan. Natija qanday?
+
+**A)** darhol `ok` · **B)** sertifikat xatosi · **C)** DNS yozuvi yaratiladi
+
+<details>
+<summary>Javob</summary>
+
+**B.** Manzilni topish va sertifikatga ishonish alohida tekshiruvlar. A ishonchni taxmin qiladi; C `--resolve`ning faqat shu curl uchun tegishli ekanini unutadi.
+
+</details>
+
+```console
+$ curl -sS --resolve bozor.test:443:203.0.113.86 https://bozor.test/health 2>&1 | head -1
+curl: (60) SSL certificate verification failed: certificate signer not trusted. (CAfile: none CRLfile: none)
+```
+
+`head -1` faqat birinchi xato qatorini koʻrsatdi. Kod `60` — sertifikat tekshiruvi oʻtmadi. `CAfile` va `CRLfile` diagnostika maydonlari; `none` sababni aniqlaydigan yagona dalil emas. Bu yerda muammo — Caddy lokal CA'siga ishonch yoʻqligi. OpenSSL bilan qurilgan curl xuddi shu vaziyatni boshqa matn bilan berishi mumkin.
+
+Caddy'ning **ochiq ildiz sertifikatini** SSH orqali oling; CA maxfiy kalitini olmang. `--cacert` shu buyruq uchun ishonchni belgilaydi:
+
+```console
+$ ssh -F lab/ssh_config vps docker exec bozor-caddy-1 cat /data/caddy/pki/authorities/local/root.crt > lab/caddy-root.crt
+$ curl -sS --resolve bozor.test:443:203.0.113.86 --cacert lab/caddy-root.crt https://bozor.test/health
+ok c9f2bd0
+```
+
+Sertifikatni olish hech narsa chiqarmadi: `>` faylga yozdi. `ok`dan keyingi qiymat ishlayotgan versiya. `-k` tekshiruvni butunlay oʻchiradi; ishonchni toʻgʻri sozlash oʻrnini bosmaydi. `caddydata`ni saqlang: server sertifikatlari va CA maʼlumoti unda.
+
+## Rol va portlarni tekshirish
+
+`bozor_app` `orders` jadvalini DROP qila oladimi?
+
+**A)** ha, DELETE huquqi bor · **B)** yoʻq, jadval egasi emas · **C)** HTTPS boʻlsa mumkin
+
+<details>
+<summary>Javob</summary>
+
+**B.** DELETE qatorlarni oʻchiradi, DROP esa jadvalni. HTTPS baza huquqini oʻzgartirmaydi. Umumiy qoida: jadval egasi, sxema egasi yoki superuser DROP qila oladi.
+
+</details>
+
+```console
+$ ssh -F lab/ssh_config vps "cd /opt/bozor && docker compose exec -T db psql -U bozor_app -c 'DROP TABLE orders'"
+ERROR:  must be owner of table orders
+```
+
+`-T` pseudo-terminal ajratmaydi; `-U` baza rolini, `-c` SQL buyrugʻini tanlaydi. `must be owner` — «egasi boʻlishi kerak». Bu SQL xatosida Go fayl:qator manzili yoʻq.
+
+`ss -tln`: `-t` TCP, `-l` tinglovchilar, `-n` raqamli portlar. Faqat shu lokal VPS ichida bajarilgan chiqish:
+
+```console
+$ ssh -F lab/ssh_config vps 'ss -tln'
+State  Recv-Q Send-Q Local Address:Port  Peer Address:Port
+LISTEN 0      4096         0.0.0.0:443        0.0.0.0:*   
+LISTEN 0      128          0.0.0.0:22         0.0.0.0:*   
+LISTEN 0      4096         0.0.0.0:80         0.0.0.0:*   
+LISTEN 0      4096      127.0.0.11:46669      0.0.0.0:*   
+LISTEN 0      4096            [::]:443           [::]:*   
+LISTEN 0      128             [::]:22            [::]:*   
+LISTEN 0      4096            [::]:80            [::]:*
+```
+
+`Recv-Q` joriy navbatni, `Send-Q` tinglovchining navbat chegarasini bildiradi. `0.0.0.0` barcha IPv4 manzillar, `[::]` IPv6 manzillaridir. `Peer …:*` tinglovchida aniq peer yoʻqligini bildiradi; kirishga ruxsat beruvchi qoida emas. `127.0.0.11` — lab Docker DNS tinglovchisi, porti har safar farq qilishi mumkin.
+
+Internetdagi serverda firewall odatda SSH, HTTP va HTTPS kirishini cheklab boshqaradi. Bu lab host'ining firewall'i oʻzgartirilmadi. [Docker ports ufw'ni chetlab oʻtishi mumkin](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw); bazada va API'da `ports` yoʻqligi muhim.
+
+## Buzuq versiya va rollback
+
+Jamoadosh yangi `SMS_TOKEN` sozlamasini talab qiladigan oʻzgarish qoʻshdi. Serverda bu qiymat yoʻq. Hech qanday haqiqiy token yoki SMS xizmati kerak emas. Lokal nusxada nosozlikni yaratish uchun `config.go`ga tekshiruv qoʻshing va commit qiling:
+
+```bash
+sed -i '/if len(errs) > 0 {/i\
+	if os.Getenv("SMS_TOKEN") == "" {\
+		errs = append(errs, errors.New("SMS_TOKEN qoʻyilmagan"))\
+	}' cmd/api/config.go
+git add cmd/api/config.go
+git commit -qm 'chek SMS bilan'
+```
+
+`sed` xatolar tekshiruvidan oldin uch qator Go kodini kiritadi. `os.Getenv` boʻsh boʻlsa `errors.New` xatosi `errs`ga qoʻshiladi. Mavjud `errors.Join` tufayli server HTTP portini ochmasdan chiqadi. `chek SMS bilan` — chekni SMS bilan yuborish haqidagi commit nomi.
+
+```console
+$ git log --oneline -2
+4d998df chek SMS bilan
+c9f2bd0 bozor: serverga tayyor
+```
+
+Deploy tugagach `/health` nima qaytaradi? Oldingi sogʻlom versiya mavjud.
+
+**A)** doimiy 502 · **B)** `ok c9f2bd0` · **C)** `ok 4d998df`
+
+<details>
+<summary>Javob</summary>
+
+**B**, rollback muvaffaqiyatli boʻlsa. A vaqtinchalik uzilishni yakuniy holat bilan adashtiradi; C ishga tushmagan versiyani sogʻlom deb hisoblaydi.
+
+</details>
+
+Ikkinchi terminalda status kodlarini yozing; `Ctrl+C` bilan toʻxtating. `-o /dev/null` bodyni tashlaydi, `-w` statusni yozadi, `--max-time 2` bitta soʻrovni chegaralaydi. `sleep 0.2` soʻrovdan **keyin** kutadi; haqiqiy davr soʻrov vaqti bilan uzunroq.
+
+```bash
+while :; do curl -s --resolve bozor.test:443:203.0.113.86 --cacert lab/caddy-root.crt -o /dev/null -w '%{http_code}\n' --max-time 2 https://bozor.test/health; sleep 0.2; done > lab/kodlar.txt
+```
+
+Asosiy terminalda Bash `time` bilan bajaring. Bu buyruq `1` kodi bilan tugashi kutiladi; keyingi `grep` saqlangan logni oʻqiydi.
+
+```bash
+{ time ./deploy.sh; } > ../deploy-bad.log 2>&1
+```
+
+```console
+$ grep -E '^(Loaded image:|migratsiya versiyasi:|container .*unhealthy|deploy:|api-1|real)' ../deploy-bad.log
+Loaded image: bozor:4d998df
+migratsiya versiyasi: 7
+container bozor-api-1 is unhealthy
+deploy: 4d998df sogʻlom emas, rollback
+api-1  | xato: SMS_TOKEN qoʻyilmagan
+real	0m14.199s
+$ curl -sS --resolve bozor.test:443:203.0.113.86 --cacert lab/caddy-root.crt https://bozor.test/health
+ok c9f2bd0
+$ uniq -c lab/kodlar.txt
+     49 200
+      5 502
+      7 200
+```
+
+`sogʻlom emas` — unhealthy, `qoʻyilmagan` — not configured. `uniq -c` **ketma-ket** bir xil qatorlarni sanaydi. 502 — Caddy API'ga ulana olmadi. API bitta nusxa: `up` eskisini toʻxtatib, yangisini yaratadi. Rollback uzilish boʻlmasligini kafolatlamaydi.
+
+| Oʻlchov | Videodan iqtibos, qayta ishlatilgan qiymat emas | Mening qayta ishlatishim |
+|---|---|---|
+| Eski / yangi SHA | `5ff81d5` / `1f3b76f` | `c9f2bd0` / `4d998df` |
+| Buzuq deploy vaqti | `16.089 s` | `14.199 s` |
+| Ketma-ket statuslar | `55 × 200`, `5 × 502`, `11 × 200` | `49 × 200`, `5 × 502`, `7 × 200` |
+
+Bular yuklama va build keshiga bogʻliq oʻlchovlar. `--wait-timeout 30` aniq 30 soniya kutish degani emas; xato oldinroq aniqlansa, buyruq oldinroq qaytadi. Uzilishsiz almashtirish uchun ikki nusxa va proxy orqali almashish kerak; bu [GB-12.05](/lab/youtube/gb#gb-12-05) mavzusi.
+
+## Koʻp uchraydigan xatolar
+
+1. **«Rollback bazani ham qaytaradi».** Yuqoridagi jadvalda yangi sxema qolgan. Tuzatish: eski va yangi kodga mos migratsiya yozing; ustunni foydalanish tugamaguncha oʻchirmang.
+2. **«HTTPS xatosini `-k` bilan tuzataman».** Yuqoridagi haqiqiy `curl: (60)` ishonchsiz CA'ni koʻrsatdi. Tuzatish: lokal labda SSH orqali olingan `root.crt` va `--cacert`.
+3. **«Birinchi deploy ham eski versiyaga qaytadi».** Birinchi safar `TAG=` boʻsh; qaytadigan image yoʻq. Rollbackdagi `bozor:` notoʻgʻri image nomidir. Logni oʻqib, birinchi muvaffaqiyatli deploy sababini tuzating.
+4. **«Oddiy baza roli maʼlumotni oʻchira olmaydi».** DROP rad etildi, lekin DELETE ruxsat etilgan. Parametrli soʻrovlar va torroq huquqlar kerak.
+5. **«`ok` — baza ham ishlayapti».** Hozirgi handler baza bilan gaplashmaydi. Baza ishga tushishdan oldin oʻchsa, `run`dagi `Ping` serverni toʻxtatadi. Ishlayotgan serverdan keyin baza uzilsa esa `/health` hali `ok` deydi. Uy vazifasi shu jim xatoni tuzatadi.
+
+## Oʻzingizni tekshiring
+
+1. Yangi versiya saqlanishini kim hal qiladi?
+
+<details>
+<summary>Javob</summary>
+
+API health check natijasi, compose `--wait` orqali. Sogʻlom boʻlsagina `.env`dagi TAG yangilanadi. Bu barcha funksiyalar toʻgʻri ishlashining isboti emas.
+
+</details>
+
+2. Migratsiya eski kod soʻraydigan ustunni oʻchirdi. Rollback natijasi? **A)** ustun qaytadi · **B)** eski kod xato beradi · **C)** compose ustunni yaratadi
+
+<details>
+<summary>Javob</summary>
+
+**B.** Script hech qanday Down migratsiyasini bajarmaydi. Eski kod migratsiya vaqtidanoq yangi sxemada ishlaydi.
+
+</details>
+
+3. Ilova nega `bozor_app` bilan ulanadi?
+
+<details>
+<summary>Javob</summary>
+
+Sxemani oʻzgartirish huquqini ilovadan olib tashlash uchun. Qatorlarni oʻzgartirish huquqi qoladi; xavfsizlik faqat rol bilan tugamaydi.
+
+</details>
+
+4. GB-8.03: compose almashtirayotgan eski konteyner qaysi signalni oladi?
+
+<details>
+<summary>Javob</summary>
+
+SIGTERM. Jarayon 10 soniyada chiqmasa SIGKILL; oʻzi vaqtida chiqsa SIGKILL kerak boʻlmaydi. Ilovaning shutdown muddati 8 soniya.
+
+</details>
+
+## Uy vazifasi
+
+🟢 **Asosiy vazifa — readiness.** Bu qismdagi testlarni asl dars papkasida bajaring; deploy nusxasidagi nosoz sozlamani vazifaga aralashtirmang. [Dars papkasi va TASK.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-06-vps-deploy) ichida `cmd/api/ready.go`ni oʻzgartiring. Liveness jarayon javob bera olishini, readiness esa bu nusxa ish soʻrovlarini bajara olishini tekshiradi. Hozirgi fayl:
+
+```go filename="cmd/api/ready.go" showLineNumbers
+package main
+
+// GET /health (GB-8.06). Deploy'da yangi versiya saqlanadimi yoki rollback — shu javobga qarab hal boʻladi:
+// compose healthcheck «/api health»ni ishga tushiradi, u esa shu konteynerdagi /health'ni soʻraydi (GB-8.04).
+//
+//	liveness   jarayon tirikmi? — javob bera olsa, ha (healthHandler: har doim «ok»)
+//	readiness  soʻrovlarni bajara oladimi? — bazasiz bozor hech narsa bajarolmaydi: Postgres ham javob berishi kerak
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+// pinger — bazaga ulanish bormi? *store.Store (va *pgxpool.Pool) shu metodga ega. Testlar oʻz pinger'ini beradi.
+type pinger interface {
+	Ping(ctx context.Context) error
+}
+
+// readyTimeout — /health bazani eng koʻp shuncha kutadi. Testlar uni qisqartiradi.
+var readyTimeout = time.Second
+
+// readyHandler — GET /health: readiness. Vazifa: TASK.md — hozir u bazaga qaramaydi, faqat «ok» (liveness).
+func readyHandler(db pinger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok", version)
+	})
+}
+```
+
+| Qatorlar | Nima qiladi |
+|---|---|
+| 1–7 | paket va liveness/readiness izohi |
+| 9–14 | context, javob matni, HTTP va vaqt paketlari |
+| 16–19 | `pinger` interfeysi: faqat `Ping(context.Context) error` kerak |
+| 21–22 | tekshiruv muddati `time.Second` |
+| 24–29 | handler yaratadi; hozir `db`ni ishlatmay, `ok` va versiyani yozadi |
+
+1. `db.Ping(ctx)` `nil` qaytarsa: 200 va avvalgidek `ok <version>`.
+2. Xato boʻlsa: 503, body'da `ok` ham, baza xatosi ham boʻlmasin. Sababni `loggerFrom(r.Context()).Error` bilan log'ga yozing.
+3. `context.WithTimeout(r.Context(), readyTimeout)` va `defer cancel()` ishlating. Osilgan baza soʻrovni cheksiz kutdirmasin.
+4. `cmd/api/ready_test.go`ni oʻzgartirmang. Testlar muddatni 200 ms qiladi; Postgres va Docker kerak emas.
+
+Hozir baza xato bersa handler nima qiladi? **A)** 200 · **B)** 503 · **C)** muddatni kutadi
+
+<details>
+<summary>Javob</summary>
+
+**A.** `db` hali ishlatilmaydi. B va C vazifa tugagandan keyingi xatti-harakatlar.
+
+</details>
+
+```console
+$ go test ./cmd/api -run Ready
+--- FAIL: TestReadyDBDown (0.00s)
+    ready_test.go:51: baza ishlamayapti, /health esa 200 «ok dev» qaytardi: kutilgan 503 Service Unavailable — deploy buzuq versiyani sogʻlom deb oʻylamasin (TASK.md, 1-qadam)
+--- FAIL: TestReadyTimeout (0.00s)
+    ready_test.go:74: baza javob bermayapti: /health 0s kutdi va 200 qaytardi; kutilgan readyTimeout (200ms) atrofida 503 — Ping'ga context.WithTimeout(r.Context(), readyTimeout) bering (TASK.md, 2-qadam)
+--- FAIL: TestReadyMux (0.00s)
+    ready_test.go:89: newMux: baza yoʻq, GET /health esa 200 «ok dev»: kutilgan 503 (newMux readyHandler(st)ni ishlatadi; TASK.md, 1-qadam)
+FAIL
+FAIL	github.com/abdurahmon27/bozor/cmd/api	0.047s
+FAIL
+```
+
+Bu boshlangʻich kodning haqiqiy xatolari: `ready_test.go:51` statusni, `:74` muddatni, `:89` haqiqiy route'ni tekshiradi. Uchalasida ham muammo — baza tekshirilmagan holda 200. Tuzatgach shu buyruq yashil boʻlsin.
+
+🟡 **Qoʻshimcha, avtomatik test tekshirmaydi:** lokal lab yoʻlini kalitdan rollback'gacha takrorlang. Keyin readiness javobini deploy qilib, lokal serverdagi bazani toʻxtating. `/health` 503 berishini va keyingi Docker health check'larda API unhealthy boʻlishini tekshiring. Bu aynan 10 soniyada boʻlishi shart emas: tekshiruv oraligʻi, retries va muddat taʼsir qiladi. Bazani yana yoqing.
+
+Butun papka uchun README tartibi: lokal Postgres'ni `docker compose up -d --wait db` bilan yoqing, keyin `go test ./...`. Docker umumiy boʻlsa alohida compose loyiha nomi va boʻsh host porti ishlating. Men toʻliq testlarni alohida `gb806-written-tests` loyihasida, `55986` portida bajardim: boshlangʻich kodda uch Ready xatosi, yechimda hammasi oʻtdi.
+
+[Javob fayli](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-8-06-vps-deploy/solution/cmd/api/ready.go):
+
+<details>
+<summary>Yechim va izoh</summary>
+
+```go filename="solution/cmd/api/ready.go" showLineNumbers
+package main
+
+// GET /health (GB-8.06). Deploy'da yangi versiya saqlanadimi yoki rollback — shu javobga qarab hal boʻladi:
+// compose healthcheck «/api health»ni ishga tushiradi, u esa shu konteynerdagi /health'ni soʻraydi (GB-8.04).
+//
+//	liveness   jarayon tirikmi? — javob bera olsa, ha (healthHandler: har doim «ok»)
+//	readiness  soʻrovlarni bajara oladimi? — bazasiz bozor hech narsa bajarolmaydi: Postgres ham javob berishi kerak
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+// pinger — bazaga ulanish bormi? *store.Store (va *pgxpool.Pool) shu metodga ega. Testlar oʻz pinger'ini beradi.
+type pinger interface {
+	Ping(ctx context.Context) error
+}
+
+// readyTimeout — /health bazani eng koʻp shuncha kutadi. Testlar uni qisqartiradi.
+var readyTimeout = time.Second
+
+// readyHandler — GET /health: readiness. Baza readyTimeout ichida javob bermasa — 503 Service Unavailable:
+// compose healthcheck uni «sogʻlom emas» deb biladi, deploy esa rollback qiladi. Xatoning oʻzi log'ga, mijozga —
+// umumiy matn (GB-6.02): ulanish xatosida foydalanuvchi nomi, host va port boʻladi.
+func readyHandler(db pinger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
+		defer cancel()
+		if err := db.Ping(ctx); err != nil {
+			loggerFrom(r.Context()).Error("health: baza javob bermadi", "err", err)
+			http.Error(w, "baza javob bermayapti", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, "ok", version)
+	})
+}
+```
+
+Yangi qatorlar: `WithTimeout` mijoz context'idan muddatli context va `cancel` yaratadi. `defer cancel()` resurslarni boʻshatadi. `if err := db.Ping(ctx)` xatoni shu blokda saqlaydi. `Error` sababni log'ga yozadi. `http.Error` umumiy matn va 503 yozadi; `return` keyingi `ok`ni toʻxtatadi. Muvaffaqiyatli yoʻl oʻzgarmaydi.
+
+Store.Ping ulanishlar pool'i orqali Postgres'ga yetadi. Interfeys tufayli test haqiqiy baza oʻrniga `pingFunc` beradi. Context muddati haydovchi kutayotgan ishni bekor qilishga yetib borishi kerak; muddat qoʻshish funksiyani oʻzi majburan toʻxtatmaydi.
+
+```console
+$ go test ./cmd/api -run Ready -count=1
+ok  	github.com/abdurahmon27/bozor/cmd/api	0.247s
+```
+
+Bu chiqish `solution/` ichida olingan; `-count=1` test keshini chetlab oʻtadi.
+
+</details>
+
+**Tozalash:** oʻzingiz yaratgan labda `./lab/vps.sh down` ishlating. Bu nusxada u faqat `gb806-written-vps` konteyneri, uning ikki volume'i va tarmogʻini oʻchiradi. Host'dagi aynan `bozor:c9f2bd0`, `bozor:4d998df`, readiness tegi `bozor:a13b785` va `gb806-written-vps:lab` teglarini oʻchirdim; siz oʻz teglaringizni yozing. Umumiy `bozor` image'larini yoppasiga oʻchirmang. Yaratilgan `lab/deploy_key`, `.pub`, `known_hosts` va `caddy-root.crt`ni ham oʻchiring. Test Postgres'ini faqat oʻz loyiha nomi bilan `down -v` qiling.
+
+## Manbalar
+
+- [Caddy: Automatic HTTPS](https://caddyserver.com/docs/automatic-https), [Local HTTPS](https://caddyserver.com/docs/automatic-https#local-https), [reverse_proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy), [tls](https://caddyserver.com/docs/caddyfile/directives/tls), [Caddy Docker image](https://hub.docker.com/_/caddy).
+- [Let's Encrypt: challenge types](https://letsencrypt.org/docs/challenge-types/).
+- [OpenSSH: ssh-keygen](https://man.openbsd.org/ssh-keygen), [ssh_config](https://man.openbsd.org/ssh_config), [accept-new](https://man.openbsd.org/ssh_config#StrictHostKeyChecking), [sshd_config](https://man.openbsd.org/sshd_config), [PermitRootLogin](https://man.openbsd.org/sshd_config#PermitRootLogin), [host keys](https://man.openbsd.org/ssh#VERIFYING_HOST_KEYS), [RFC 4252 §7](https://www.rfc-editor.org/rfc/rfc4252#section-7).
+- [Docker: compose up](https://docs.docker.com/reference/cli/docker/compose/up/), [compose run](https://docs.docker.com/reference/cli/docker/compose/run/), [interpolation](https://docs.docker.com/reference/compose-file/interpolation/), [restart](https://docs.docker.com/reference/compose-file/services/#restart), [environment precedence](https://docs.docker.com/compose/how-tos/environment-variables/envvars-precedence/), [ufw](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw), [security](https://docs.docker.com/engine/security/), [Docker group](https://docs.docker.com/engine/security/#docker-daemon-attack-surface), [Debian installation](https://docs.docker.com/engine/install/debian/).
+- [PostgreSQL 18: CREATE ROLE](https://www.postgresql.org/docs/18/sql-createrole.html), [GRANT](https://www.postgresql.org/docs/18/sql-grant.html), [ALTER DEFAULT PRIVILEGES](https://www.postgresql.org/docs/18/sql-alterdefaultprivileges.html), [DROP TABLE](https://www.postgresql.org/docs/18/sql-droptable.html), [psql](https://www.postgresql.org/docs/18/app-psql.html), [Postgres Docker image](https://hub.docker.com/_/postgres).
+- [goose: Provider and WithSessionLocker](https://pkg.go.dev/github.com/pressly/goose/v3#WithSessionLocker), [session lock](https://pkg.go.dev/github.com/pressly/goose/v3/lock), [goose migrations](https://pressly.github.io/goose/).
+- [Go linker: -X](https://pkg.go.dev/cmd/link), [pgxpool.Ping](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool#Pool.Ping).
+- [curl: manpage](https://curl.se/docs/manpage.html), [--resolve](https://curl.se/docs/manpage.html#--resolve), [certificate verification](https://curl.se/docs/sslcerts.html).
+- [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html), [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
+- [OWASP: least privilege](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html#least-privilege), [GitHub: workflow steps](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax).
+- [RFC 5737: TEST-NET](https://www.rfc-editor.org/rfc/rfc5737), [RFC 6761: .test](https://www.rfc-editor.org/rfc/rfc6761), [RFC 6797: HSTS](https://www.rfc-editor.org/rfc/rfc6797).
+
+Natijalar: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-11-30. Host: Docker 29.8.1, OpenSSH 10.5p1, curl 8.22.0 (GnuTLS); lokal Debian 13 ichida `postgres:18-alpine` va `caddy:2`. Systemd varianti ishga tushirilmadi; videodan olingan sonlar jadvalda alohida iqtibos sifatida belgilangan.
+
+## Video va kod
+
+▶️ Video tez orada chiqadi. Bu sahifa darsni toʻliq oʻrgatadi, videoni kutish shart emas.
+
+💻 [Kod va uy vazifasi javoblari GitHub'da](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-8-06-vps-deploy)
+
+---
+
+← Oldingi dars: [GB-8.05](/lab/youtube/gb/gb-8-05) · Keyingi dars: [GB-8.07](/lab/youtube/gb/gb-8-07) → · [Barcha darslar](/lab/youtube/gb)
+
+</div>
