@@ -1,0 +1,1077 @@
+---
+title: "Amortized cost: how append and a hash table grow"
+date: "2026/12/03"
+description: "Build LeetCode 706 with growing buckets, distinguish amortized from expected cost, and inspect append and map growth in Go 1.27.4."
+tag: "youtube, dsa, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-04/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-04"
+    ru: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-04/ru"
+    en: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-04/en"
+    x-default: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-04"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/dsa/dsa-a-04) · [Русский](/lab/youtube/dsa/dsa-a-04/ru) · **English**  
+Lesson DSA-A.04 · [DSA + LeetCode (Go'da)](/lab/youtube/dsa#dsa-a-04) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-04-design-hashmap)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+The video inserts `2²⁰ = 1,048,576` keys into our table. It reports about 180 ns per `Put` on average, yet about 38 ms for the slowest insertion. How can both numbers describe an O(1) operation?
+
+**One idea:** geometric growth bounds total resizing work over a sequence. Hash distribution is a separate assumption: our complete `Put` has expected amortized O(1) cost.
+
+After this lesson, you can:
+
+- implement LeetCode 706 with growing buckets and count relocated entries;
+- distinguish a bound on a sequence from an expectation over a random hash seed;
+- explain the actual `append` capacity sequence and Go map growth from versioned source;
+- add shrinking without repeatedly growing and shrinking at the same boundary.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| **growing hash table** | entries are redistributed when the number of buckets changes | growing hash table |
+| **amortized cost** | a total-cost bound spread over operations, including expensive operations | amortized cost |
+| **expected cost** | an average over the randomness of the hash function | expected cost |
+
+The opening times are saved video measurements. Fresh results below are shown alongside them; nanoseconds are not a complexity guarantee.
+
+## Before you start
+
+- [DSA-A.03 · Big O and doubling](/lab/youtube/dsa/dsa-a-03/en), [DSA-A.02 · Benchmarks](/lab/youtube/dsa/dsa-a-02/en), [DSA-A.01 · Memory and cache](/lab/youtube/dsa/dsa-a-01/en): ratios, `b.Loop`, `benchstat`, memory costs.
+- [DSA-B.01 · Hashing and Swiss table](/lab/youtube/dsa/dsa-b-01/en), [DSA-A.07 · Oracle and stress test](/lab/youtube/dsa/dsa-a-07/en), [DSA-B.05 · Prefix sum](/lab/youtube/dsa/dsa-b-05/en): hashing, independent checks, `Constructor` plus methods.
+- [GB-1.01 · Go programs](/lab/youtube/gb/gb-1-01/en), [GB-1.02 · Types](/lab/youtube/gb/gb-1-02/en), [GB-1.03 · Integers](/lab/youtube/gb/gb-1-03/en), [GB-1.05 · Conditions](/lab/youtube/gb/gb-1-05/en), [GB-1.06 · Loops](/lab/youtube/gb/gb-1-06/en), [GB-1.07 · Functions](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en).
+- [GB-2.01 · Slices](/lab/youtube/gb/gb-2-01/en), [GB-2.02 · Maps](/lab/youtube/gb/gb-2-02/en), [GB-2.03 · Structs](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Methods](/lab/youtube/gb/gb-2-05/en), [GB-3.04 · Generics](/lab/youtube/gb/gb-3-04/en).
+
+Run in the [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-04-design-hashmap), `lessons/dsa-a-04-design-hashmap`. It is a multi-file module with its own `go.mod`; use the folder rather than a single-file Go Playground. `cd solution` later selects the separate answer module.
+
+```bash
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4 GOMAXPROCS=1
+export PATH="$(go env GOPATH)/bin:$PATH"
+```
+
+`CGO_ENABLED=0` avoids requiring a C compiler. `GOTOOLCHAIN` selects the measured version. `GOMAXPROCS=1` limits parallel Go execution. `PATH` includes the `benchstat` binary from DSA-A.02, version `golang.org/x/perf v0.0.0-20261117185222-4febdb082b2c`.
+
+Executable examples were re-run pinned to Linux CPU 6 (`taskset -c 6`), an i5-12450H performance core, sibling CPU 7. No other userspace process was pinned there at inspection. Unpinned render and agent processes still competed for it. All console blocks use the environment variables above; the ordinary command is printed without its affinity wrapper.
+
+**Recall, DSA-B.05:** building `NumArray` over n values and answering q `SumRange` queries costs what? **A)** O(nq) · **B)** O(n+q) · **C)** O(q).
+
+<details>
+<summary>Answer</summary>
+
+**B.** Build the prefix once in O(n); each query reads two boundaries in O(1). A rebuilds or scans per query; C forgets preparation. An expensive one-time operation can serve many cheap operations.
+
+</details>
+
+## 706: contract and choice of representation
+
+Here is [LeetCode 706 · Design HashMap](https://leetcode.com/problems/design-hashmap/) in our own words. Store product ID → remaining stock without the built-in `map`. `Constructor` returns an empty `MyHashMap`. `Put(key,value)` inserts or replaces a value; `Get(key)` returns it or `-1`; `Remove(key)` deletes an existing entry and does nothing if absent.
+
+The large timing runs and attack keys deliberately exceed the original call limit and key range. They are our systems extension on a 64-bit platform.
+
+Our example: `Put(1037,7)`, then `Put(1037,5)` makes `Get(1037)` return 5. `Get(9999)` returns `-1`. Updating must not increase the entry count.
+
+The original permits keys and values from 0 through 10⁶, and at most 10⁴ method calls. A direct-address `[1_000_001]int` uses 8,000,008 bytes on linux/amd64, about 8 MB. It also needs an absence marker or separate presence data: zero is a valid value. This is a valid alternative for this dense key range.
+
+For sparse, wide product IDs and unknown entry counts, grow a hash table instead. Our implementation uses `int`, 64 bits on this machine; it is not a portable declaration of `int64`. External requests may choose keys, so the hash must not rely on benign key patterns. These are the signals recorded in [JADVAL.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-04-design-hashmap/JADVAL.md).
+
+## Start with an independent oracle
+
+`entry` is a pair of `int` fields, `key` and `val`, in that order. The slow oracle keeps all entries in one slice:
+
+```go filename="oracle.go" showLineNumbers
+package main
+
+// pairMap — sekin, lekin toʻgʻriligi koʻrinib turgan oracle (DSA-A.07): hamma yozuv bitta
+// slice'da, har amal uni boshidan oxirigacha koʻradi. MyHashMap bilan faqat entry turini
+// boʻlishadi, kodini emas.
+type pairMap struct {
+	items []entry
+}
+
+func (p *pairMap) Put(key int, value int) {
+	for i := range p.items {
+		if p.items[i].key == key {
+			p.items[i].val = value
+			return
+		}
+	}
+	p.items = append(p.items, entry{key, value})
+}
+
+func (p *pairMap) Get(key int) int {
+	for _, e := range p.items {
+		if e.key == key {
+			return e.val
+		}
+	}
+	return -1
+}
+
+func (p *pairMap) Remove(key int) {
+	for i, e := range p.items {
+		if e.key == key {
+			p.items = append(p.items[:i], p.items[i+1:]...)
+			return
+		}
+	}
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1, 3–8 | `package main`, `pairMap`, `items []entry` | joins the executable package; comments describe the independent reference and its storage |
+| 10–16 | `Put`, index loop, equality, assignment, `return` | scans for a key; updates the stored element and stops when found |
+| 17–18 | `append`, `entry{key,value}` | adds a missing pair; stores the returned slice header |
+| 20–27 | `Get`, `_, e`, `return -1` | ignores the index; returns the matching value, otherwise the missing marker |
+| 29–36 | `Remove`, `[:i]`, `[i+1:]...` | joins the parts before and after the match; `...` expands the suffix into append arguments; absent keys change nothing |
+
+Blank lines separate blocks. Closing braces end the corresponding type, function, loop or condition; comments have no runtime effect. This applies to later code too.
+
+Each new distinct key scans all earlier entries: `0+1+…+(n−1)=n(n−1)/2` comparisons. The oracle shares the `entry` representation, not the optimized lookup logic. The checker compares complete operation sequences, including results after updates and deletions.
+
+## Buckets: shorten each scan
+
+Split storage into **buckets**, each holding a slice of entries. Keeping colliding keys in that bucket's slice is **separate chaining**. This first-stage fragment precedes the seeded version:
+
+```go
+type entry struct {
+	key int
+	val int
+}
+
+type MyHashMap struct {
+	buckets [][]entry
+	n       int
+	Moved   int
+}
+
+func Constructor() MyHashMap {
+	return MyHashMap{buckets: make([][]entry, 8)}
+}
+
+func (m *MyHashMap) index(key int) int {
+	return key % len(m.buckets)
+}
+```
+
+`[][]entry` is a slice of bucket slices. `n` counts live entries; `Moved` counts explicit relocations during resizing. `make` creates eight empty bucket slices. `(m *MyHashMap)` is the pointer receiver from GB-2.05. Initially, `index` uses remainder `%` with the current bucket count.
+
+| Key | With 8 buckets | With 16 buckets |
+|---|---|---|
+| 1037 | `buckets[5]` | `buckets[13]` |
+| 9 | `buckets[1]` | `buckets[9]` |
+| 3 | `buckets[3]` | `buckets[3]` |
+
+Indices start at zero: index 5 names the sixth physical bucket. Different keys may share an index and remain distinct entries.
+
+Here is the final `Put` body; first consider it with a fixed eight buckets, before adding the last growth condition:
+
+```go
+func (m *MyHashMap) Put(key int, value int) {
+	b := m.index(key)
+	for i, e := range m.buckets[b] {
+		if e.key == key {
+			m.buckets[b][i].val = value
+			return
+		}
+	}
+	m.buckets[b] = append(m.buckets[b], entry{key, value})
+	m.n++
+	if m.n > len(m.buckets) {
+		m.grow()
+	}
+}
+```
+
+Line 2 selects bucket `b`. Lines 3–8 scan and replace an existing value. `e` is a copy, so assignment uses `[b][i]`. Lines 9–10 append a missing pair and increment `n`. Lines 11–14 trigger growth after insertion when the count exceeds the bucket count. `Get` scans the same bucket and returns a value or `-1`; the complete version appears below.
+
+Predict the total comparisons for a fixed eight-bucket table when n doubles: **A)** about ×2 · **B)** about ×4 · **C)** about ×8.
+
+<details>
+<summary>Answer</summary>
+
+**B**, for this generated workload. Each bucket's chain grows with n, and there are n insertions. Eight buckets reduce the constant compared with one list; they do not change quadratic growth. A assumes the chains remain short; C treats the bucket count as another growing factor.
+
+</details>
+
+Fresh output, identical to the saved count table. `sanoq` means “count,” `royxat` selects the list, and `yoq` disables growth:
+
+```console
+$ go run . sanoq royxat yoq
+     n     roʻyxat nisbat    oʻsmaydi nisbat
+  1024      523776      -       65475      -
+  2048     2096128   4.00      261502   3.99
+  4096     8386560   4.00     1048102   4.01
+  8192    33550336   4.00     4194629   4.00
+ 16384   134209536   4.00    16777892   4.00
+ 32768   536854528   4.00    67111290   4.00
+ 65536  2147450880   4.00   268409455   4.00
+```
+
+The `roʻyxat` column counts the oracle's comparisons through the equivalent one-bucket `countMap` variant. `oʻsmaydi` means “does not grow.” `nisbat` divides the count by the previous row. An “operation” here is a key comparison or an explicit entry relocation, not an allocation or CPU instruction.
+
+## Double the buckets and rehash every entry
+
+Keep the **load factor**, live entries divided by buckets, at most one after each completed operation. Inserting a ninth entry temporarily makes it `9/8`; growth restores `9/16`. A low load factor limits average chain length, not the longest chain.
+
+When the bucket count changes, recompute every index. This redistribution is **rehashing**:
+
+```go
+func (m *MyHashMap) grow() {
+	old := m.buckets
+	m.buckets = make([][]entry, 2*len(old))
+	for _, bucket := range old {
+		for _, e := range bucket {
+			b := m.index(e.key)
+			m.buckets[b] = append(m.buckets[b], e)
+			m.Moved++
+		}
+	}
+}
+```
+
+Line 1 declares `grow`. Line 2 retains old buckets; line 3 allocates twice as many. Lines 4–5 visit each old bucket and entry. Line 6 recomputes the index using the new count. Line 7 stores the pair; line 8 counts it. Lines 9–11 close the loops and function. `n` stays unchanged: these are existing entries.
+
+A common mistake is copying bucket headers without rehashing. Complete broken demonstration:
+
+```go filename="_video/xato/main.go" showLineNumbers
+// xato: oʻsishda yozuvlarni qayta joylash oʻrniga savatlarni copy bilan koʻchirish.
+// Indeks — videoning birinchi varianti: key % len(buckets).
+package main
+
+import "fmt"
+
+type entry struct {
+	key int
+	val int
+}
+
+type badMap struct {
+	buckets [][]entry
+	n       int
+}
+
+func (m *badMap) index(key int) int {
+	return key % len(m.buckets)
+}
+
+func (m *badMap) Put(key int, value int) {
+	b := m.index(key)
+	m.buckets[b] = append(m.buckets[b], entry{key, value})
+	m.n++
+	if m.n > len(m.buckets) {
+		m.grow()
+	}
+}
+
+// grow — XATO: savatlar eski indeksida qoladi.
+func (m *badMap) grow() {
+	old := m.buckets
+	m.buckets = make([][]entry, 2*len(old))
+	copy(m.buckets, old)
+}
+
+func (m *badMap) Get(key int) int {
+	for _, e := range m.buckets[m.index(key)] {
+		if e.key == key {
+			return e.val
+		}
+	}
+	return -1
+}
+
+func main() {
+	m := badMap{buckets: make([][]entry, 8)}
+	for key := 1; key <= 9; key++ {
+		m.Put(key, key*100)
+	}
+	fmt.Println("savatlar:", len(m.buckets))
+	fmt.Println("Get(3) =", m.Get(3))
+	fmt.Println("Get(9) =", m.Get(9))
+}
+```
+
+The new parts are lines 17–19 (`key%len`), 21–28 (append, increment, trigger), and 31–35 (the faulty grow). `copy(destination,source)` copies slice elements: here, bucket headers at the same indices. Lines 37–44 search the newly computed bucket. Lines 46–54 insert keys 1…9 with value `key*100` and print the observations. Lines 1–15 declare the package, import and data fields.
+
+Predict `Get(3)` and `Get(9)` after growth: **A)** 300 and 900 · **B)** 300 and -1 · **C)** -1 and -1.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Key 3 stays in index 3 under either modulus. Key 9 remains in old bucket 1, while lookup searches new bucket 9. A assumes `copy` redistributes keys; C assumes every key changes buckets.
+
+</details>
+
+```console
+$ go run ./_video/xato
+savatlar: 16
+Get(3) = 300
+Get(9) = -1
+```
+
+This is a silent wrong result, not a compiler error. Replace the `copy` with the nested rehash loop above.
+
+Predict total `Moved` for one million distinct insertions with doubling: **A)** about one million · **B)** about twenty million · **C)** about five hundred billion.
+
+<details>
+<summary>Answer</summary>
+
+**A.** Growth copies a geometric sequence, not all previous entries after every insertion. B charges a full n entries at every growth; C charges for every pair.
+
+</details>
+
+Fresh counts, identical to the video:
+
+```console
+$ go run . osish
+        n  savatlar     Moved Moved/n   bittada
+    10000     16384     16387    1.64      8193
+   100000    131072    131078    1.31     65537
+  1000000   1048576   1048585    1.05    524289
+  1048576   1048576   1048585    1.00    524289
+  1048577   2097152   2097162    2.00   1048577
+```
+
+`savatlar` is bucket count. `bittada` is the largest number relocated in one `Put`. The last insertion alone relocates 1,048,577 entries. `Moved` does not count extra copies inside a bucket's own `append`, nor bucket-header allocation and clearing. It isolates the explicit rehash work.
+
+For this exact insert-then-grow implementation, relocation sizes are **9, 17, 33, …**, rather than 8, 16, 32. After r growths:
+
+```text
+Moved = sum(8*2^j + 1, j=0…r-1)
+      = 8*(2^r - 1) + r
+```
+
+If r>0, the last old bucket count `L=8*2^(r−1)` is less than the number n of inserted distinct keys. Thus `Moved=2L−8+r < 2n+log₂n`. With no growth, `Moved=0`. There is no universal lower bound `Moved≥n` and no strict universal bound `Moved<2n`: the last displayed row exceeds `2n` by eight, hidden by `2.00` rounding.
+
+The total relocation work is O(n), so its **amortized cost** per insertion is O(1), without probability. One insertion can still cost O(n). This does not yet bound key comparisons.
+
+For comparison, `plyus` adds eight buckets each time; `karra` doubles:
+
+```console
+$ go run . sanoq plyus karra
+     n    +8 savat nisbat          ×2 nisbat
+  1024       66153      -        1778      -
+  2048      263386   3.98        3594   2.02
+  4096     1051139   3.99        7140   1.99
+  8192     4199283   3.99       14259   2.00
+ 16384    16787415   4.00       28578   2.00
+ 32768    67129549   4.00       57385   2.01
+ 65536   268476216   4.00      114686   2.00
+```
+
+Adding eight requires Θ(n) growths, each moving a growing number of entries: Θ(n²) relocations. Doubling needs only logarithmically many growths and O(n) total relocations. The displayed ×2 column includes comparisons for these generated keys; it does not prove good hashing for all keys.
+
+## append uses the same aggregate idea
+
+A full slice may need a new backing array and copies of existing elements. Save the returned header with `s=append(s,x)`; otherwise the caller does not receive its new length, capacity or backing pointer. The [Go specification](https://go.dev/ref/spec#Appending_and_copying_slices) promises reuse when capacity suffices and a sufficiently large new array otherwise. It specifies no growth factor or timing bound.
+
+The complete experiment adds one `int64` per iteration:
+
+```go filename="_video/append/main.go" showLineNumbers
+// append har safar joy tugaganda cap qanday oʻsishini koʻrsatadi (go1.27.4, []int64).
+// Har qator: append'dan keyingi len, yangi cap va shu append koʻchirgan elementlar (eski len).
+// Oxirida: jami koʻchirishlar va ularning n ga nisbati.
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+)
+
+func main() {
+	n := 3000
+	if len(os.Args) == 2 {
+		n, _ = strconv.Atoi(os.Args[1])
+	}
+	var s []int64
+	copied := 0
+	fmt.Printf("%8s %8s %9s\n", "len", "cap", "koʻchdi")
+	for i := range n {
+		if len(s) == cap(s) {
+			copied += len(s)
+			s = append(s, int64(i))
+			fmt.Printf("%8d %8d %9d\n", len(s), cap(s), len(s)-1)
+			continue
+		}
+		s = append(s, int64(i))
+	}
+	fmt.Printf("jami koʻchdi %d, n %d, nisbat %.2f\n", copied, n, float64(copied)/float64(n))
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–10 | comments, package, imports | identifies the experiment and imports formatting, arguments and integer parsing |
+| 12–16 | `n:=3000`, argument check, `Atoi` | sets the default length; an optional decimal argument replaces it; `_` discards a parsing error, so use a valid positive argument |
+| 17–19 | `var s []int64`, `copied`, `Printf` | begins with a nil slice and zero copies; prints aligned column headers |
+| 20–26 | `for i:=range n`, full-capacity branch | visits 0…n−1; counts old length, appends the converted value, prints the growth, then skips the ordinary branch |
+| 27–30 | ordinary append, final print | stores a value without growth; prints total copies, n and their floating-point ratio |
+
+`%8s` and `%8d` align text and integers; `%9s`/`%9d` use a wider column. `%d` prints an integer; `%.2f` prints two decimal places; `\n` ends the line. The counter models element copies when capacity fills; it is not an instruction trace.
+
+Before predicting, read the growth rule: for this single-element case, `nextslicecap` proposes double capacity below 256. From 256 upward it adds `(cap+768)/4` with integer rounding. Allocation can round this proposal further. At cap 512, will the result be **A)** exactly 1024 · **B)** below 1024 · **C)** above 1024?
+
+<details>
+<summary>Answer</summary>
+
+**B.** `512+(512+768)/4=832`; allocator rounding produces 848 elements in this experiment. A assumes doubling is a language rule; C assumes a larger allocation class than the actual one.
+
+</details>
+
+```console
+$ go run ./_video/append
+     len      cap   koʻchdi
+       1        4         0
+       5        8         4
+       9       16         8
+      17       32        16
+      33       64        32
+      65      128        64
+     129      256       128
+     257      512       256
+     513      848       512
+     849     1280       848
+    1281     1792      1280
+    1793     2560      1792
+    2561     3408      2560
+jami koʻchdi 7500, n 3000, nisbat 2.50
+```
+
+The table is identical to the video's saved run. `koʻchdi` means “copied”; the first row's capacity 4 is explained in the optional section.
+
+In the installed go1.27.4 `runtime/slice.go`, this is the relevant `nextslicecap` fragment:
+
+```go
+const threshold = 256
+if oldCap < threshold {
+	return doublecap
+}
+for {
+	newcap += (newcap + 3*threshold) >> 2
+	if uint(newcap) >= uint(newLen) {
+		break
+	}
+}
+```
+
+`oldCap` is old capacity, `doublecap` is twice it, and `newcap` starts at `oldCap`. `threshold` is 256. `>>2` divides these nonnegative integers by four, discarding the remainder. The loop repeats until capacity covers `newLen`; the unsigned comparison also handles overflow. The surrounding source first returns `newLen` if it exceeds `doublecap`, and later handles overflow. This fragment is not a complete replacement function.
+
+For `[]int64` on amd64, `growslice` converts the proposal into bytes: `832*8=6656`. The small-object size class supplies 6784 bytes, hence `6784/8=848`. Small allocations round to size classes; large allocations round to pages. Zero-size element types have a separate path. “Always rounds to a size class” would be too broad.
+
+Each successive positive capacity in this experiment grows by at least a factor of 1.25. The geometric sum gives a copy-count bound below `5n`. That is about element moves for fixed-size values and single-element appends in this implementation. Appending k values still includes O(k) work; this is not a Go-spec complexity promise.
+
+Both commands below were re-run. `tail -2` retains the last two output lines:
+
+```console
+$ go run ./_video/append 1000000 | tail -2
+  843777  1055744    843776
+jami koʻchdi 4154012, n 1000000, nisbat 4.15
+```
+
+```console
+$ go run ./_video/append 10000000 | tail -2
+ 9854977 12319744   9854976
+jami koʻchdi 49180316, n 10000000, nisbat 4.92
+```
+
+The copy/n ratios 4.15 and 4.92 match the video. They rise after growth and fall between growths; they need not increase monotonically with n.
+
+## Expected cost: distribution is another question
+
+Our first index was predictable. Choose keys `0,2²⁰,2·2²⁰,…`. While the bucket count is a power of two no larger than `2²⁰`, every key goes to bucket zero. Even load factor ≤1 permits a chain of length n.
+
+| Stage | Bucket count | Contents of bucket 0 |
+|---|---|---|
+| before growth | 8 | all attack keys inserted so far |
+| after growth | 16 | the same keys, still all in bucket 0 |
+| with seeded hash | 16 | only keys whose seeded hash selects index 0 |
+
+Predict when n doubles with `key%len`: **A)** total time about ×2 · **B)** about ×4 · **C)** unchanged.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The insertions scan `0+1+…+(n−1)` prior entries. Growth remains linear in aggregate, but comparisons are quadratic. A only counts relocations; C only considers constant-time modulus.
+
+</details>
+
+I re-ran the saved-data analysis command below. It reads the video's ten rounds from `natija/doubling.txt`; it does **not** take fresh timings:
+
+```console
+$ bash natija/median.sh hujum
+       n         ms  nisbat
+    1024      0.227       -
+    2048      0.829    3.65
+    4096      3.166    3.82
+    8192     12.447    3.93
+   16384     51.211    4.11
+   32768    202.098    3.95
+   65536    804.070    3.98
+```
+
+`ms` is milliseconds per complete build, not per insertion. Now use a per-table random **seed**, an input that selects the hash function. `maphash.MakeSeed` creates it; `maphash.Comparable(seed,key)` hashes a comparable value to `uint64`. The remainder is taken as `uint64` before converting the bounded index to `int`.
+
+For fixed keys chosen independently of the seed, the usual well-distributed-hash model gives **expected cost** O(1) for a bucket search at bounded load. The expectation is over seed choice. The [maphash documentation](https://pkg.go.dev/hash/maphash) recommends separate seeds and a uniform distribution; it does not promise a formal universal hash family or constant time in the worst case.
+
+Here is the complete final starter file, including the methods already developed:
+
+```go filename="hashmap.go" showLineNumbers
+package main
+
+import "hash/maphash"
+
+// entry — savatdagi bitta yozuv: kalit va qiymat.
+type entry struct {
+	key int
+	val int
+}
+
+// MyHashMap — LeetCode 706 (Design HashMap): oʻsadigan hash jadval.
+// Har savat (bucket) — yozuvlar slice'i; bir savatga tushgan kalitlar oʻsha slice'da turadi.
+// Yozuvlar soni savatlar sonidan oshsa, savatlar ikki barobar koʻpayadi va hamma yozuv
+// yangi indeksiga koʻchiriladi (grow). Moved shu ishni sanaydi.
+type MyHashMap struct {
+	buckets [][]entry    // savatlar
+	n       int          // yozuvlar soni
+	seed    maphash.Seed // shu jadvalning tasodifiy seed'i
+	Moved   int          // oʻsishlarda jami koʻchirilgan yozuvlar
+}
+
+// Constructor 8 ta boʻsh savatli jadval qaytaradi (LeetCode imzosi).
+func Constructor() MyHashMap {
+	return MyHashMap{buckets: make([][]entry, 8), seed: maphash.MakeSeed()}
+}
+
+// index kalit qaysi savatga tushishini hisoblaydi: seed bilan hash, keyin savatlar soniga qoldiq.
+func (m *MyHashMap) index(key int) int {
+	h := maphash.Comparable(m.seed, key)
+	return int(h % uint64(len(m.buckets)))
+}
+
+// Put kalitga qiymat yozadi: kalit bor boʻlsa qiymatni almashtiradi, yoʻq boʻlsa qoʻshadi.
+func (m *MyHashMap) Put(key int, value int) {
+	b := m.index(key)
+	for i, e := range m.buckets[b] {
+		if e.key == key {
+			m.buckets[b][i].val = value
+			return
+		}
+	}
+	m.buckets[b] = append(m.buckets[b], entry{key, value})
+	m.n++
+	if m.n > len(m.buckets) {
+		m.grow()
+	}
+}
+
+// grow savatlarni ikki barobar koʻpaytiradi va har yozuvni yangi indeksiga koʻchiradi.
+func (m *MyHashMap) grow() {
+	old := m.buckets
+	m.buckets = make([][]entry, 2*len(old))
+	for _, bucket := range old {
+		for _, e := range bucket {
+			b := m.index(e.key)
+			m.buckets[b] = append(m.buckets[b], e)
+			m.Moved++
+		}
+	}
+}
+
+// Get kalitning qiymatini qaytaradi, kalit yoʻq boʻlsa -1.
+func (m *MyHashMap) Get(key int) int {
+	for _, e := range m.buckets[m.index(key)] {
+		if e.key == key {
+			return e.val
+		}
+	}
+	return -1
+}
+
+// Remove kalitni oʻchiradi: oxirgi yozuv oʻchirilgan joyga qoʻyiladi, savat bittaga qisqaradi.
+// Hozir jadval kichraymaydi: bu — TASK.md vazifasi.
+func (m *MyHashMap) Remove(key int) {
+	b := m.index(key)
+	bucket := m.buckets[b]
+	for i, e := range bucket {
+		if e.key == key {
+			last := len(bucket) - 1
+			bucket[i] = bucket[last]
+			m.buckets[b] = bucket[:last]
+			m.n--
+			return
+		}
+	}
+}
+
+// Buckets savatlar sonini qaytaradi (tekshiruv va oʻlchov uchun).
+func (m *MyHashMap) Buckets() int {
+	return len(m.buckets)
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–9 | package, import, `entry` | imports `hash/maphash`; declares the key/value pair |
+| 11–20 | `MyHashMap` fields | stores buckets, live count, seed and relocation counter; `[][]entry` remains separate chaining |
+| 22–25 | `Constructor` | creates eight buckets and a fresh seed; named fields initialize the struct |
+| 27–31 | `index` | hashes with that seed; `%uint64(len(...))` keeps the result in the valid index range |
+| 33–47 | `Put` | updates through the index, or appends, increments and possibly grows |
+| 49–60 | `grow` | doubles buckets and rehashes existing entries; increments `Moved` per entry |
+| 62–70 | `Get` | reads a copied entry; `_` discards the bucket-local index; absence returns `-1` |
+| 72–86 | `Remove` | searches once; `last:=len(bucket)-1`, copies the last entry over the removed one, keeps `bucket[:last]`, decrements `n`, returns |
+| 88–91 | `Buckets` | returns the number of buckets for measurement and checks |
+
+`bucket[:last]` excludes index `last`; bucket order need not be preserved. Removing an absent key reaches the end without changing `n`. The starter does not shrink its bucket array.
+
+Predict the seeded variant on the same attack keys: **A)** about ×1 · **B)** about ×2 · **C)** about ×4 when n doubles.
+
+<details>
+<summary>Answer</summary>
+
+**B** is the model's growth trend: bounded expected chain work plus amortized resizing. Cache and allocations can push measured ratios above two. A ignores twice as many insertions; C retains the deliberate collisions of the old modulus.
+
+</details>
+
+This command also only reanalyzes the saved video samples:
+
+```console
+$ bash natija/median.sh seed
+       n         ms  nisbat
+    1024      0.082       -
+    2048      0.163    1.98
+    4096      0.341    2.10
+    8192      0.700    2.05
+   16384      1.478    2.11
+   32768      3.361    2.27
+   65536      7.976    2.37
+```
+
+I re-ran the counter experiment too:
+
+```console
+$ go run . hujum-sanoq
+     n  key%len/Put     seed/Put
+  1024       511.50         0.72
+  2048      1023.50         0.72
+  4096      2047.50         0.74
+  8192      4095.50         0.75
+ 16384      8191.50         0.77
+ 32768     16383.50         0.75
+ 65536     32767.50         0.75
+```
+
+`key%len/Put` is comparisons per insertion. Its exact value is `(n−1)/2`. `seed/Put` stays near 0.75 here; the saved run ranges 0.74–0.79, the fresh run 0.72–0.77. That column varies with random seed, so calling the whole table deterministic would be incorrect.
+
+Saved benchmark analysis, re-run with `benchstat`:
+
+```console
+$ benchstat -col /impl natija/hujum.txt
+goos: linux
+goarch: amd64
+pkg: dsa
+cpu: 12th Gen Intel(R) Core(TM) i5-12450H
+             │      mod       │                seed                 │
+             │     sec/op     │   sec/op     vs base                │
+Hujum/n=8192   12307.5µ ± 10%   767.5µ ± 9%  -93.76% (p=0.000 n=10)
+
+             │      mod      │                 seed                 │
+             │     B/op      │     B/op      vs base                │
+Hujum/n=8192   1362.2Ki ± 0%   775.6Ki ± 0%  -43.06% (p=0.000 n=10)
+
+             │    mod     │                  seed                   │
+             │ allocs/op  │  allocs/op    vs base                   │
+Hujum/n=8192   128.0 ± 0%   16079.0 ± 0%  +12461.72% (p=0.000 n=10)
+```
+
+`-col /impl` puts implementation names in columns. `sec/op` times a whole 8192-key build; `B/op` is allocated bytes and `allocs/op` allocation count. A seeded bucket often needs its own tiny allocation, so faster lookup need not mean fewer allocations. `vs base` compares with `mod`; `±` is the 95% confidence interval of the median, and `n=10` counts samples. Printed `p=0.000` is rounded, not probability exactly zero.
+
+Complete `Put`: **expected amortized O(1)**. “Amortized” covers resizing over the sequence; “expected” covers collisions under the hashing assumption. Neither promises a deadline for one insertion.
+
+## Shrink away from the growth boundary
+
+Suppose 1025 keys have just grown the table to 2048 buckets. If shrinking occurs at `n<buckets/2`, what happens for `Remove,Remove,Put,Put`, repeated 1000 times? **A)** about 4000 relocations · **B)** about two million · **C)** zero.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Two removals leave 1023 entries and shrink to 1024 buckets, relocating 1023. Two insertions restore 1025 and grow to 2048, relocating 1025. Each cycle relocates 2048; 1000 cycles relocate 2,048,000. A assumes one move per operation; C misses both threshold crossings.
+
+</details>
+
+| Boundary | After two removals | After two insertions | Moves per cycle |
+|---|---|---|---|
+| shrink below ½ | 1023 entries, 1024 buckets | 1025 entries, 2048 buckets | 2048 |
+| shrink below ¼ | 1023 entries, 2048 buckets | 1025 entries, 2048 buckets | 0 |
+
+The half-threshold mutant was independently re-run against the supplied checker: 2,048,000 moves. The quarter-threshold answer passes. Leave a gap: grow above load 1, shrink below load ¼, and never below eight buckets. Rehash on shrinking too.
+
+## Go map bounds a table's growth work
+
+Go 1.27.4 uses the Swiss table implementation in `internal/runtime/maps`, not our bucket slices. A map can contain several tables, selected through a directory. The installed `table.rehash` contains:
+
+```go
+newCapacity := 2 * t.capacity
+if newCapacity <= maxTableCapacity {
+	t.grow(typ, m, newCapacity)
+	return
+}
+t.split(typ, m)
+```
+
+`t` is one table; `capacity` counts slots; `newCapacity` doubles it. `typ` is the internal `*abi.MapType` description, and `m` is the internal `*Map`. `maxTableCapacity` is 1024: grow one table up to that capacity, then split it into two tables.
+
+The ordinary table load budget is 7/8: at most 896 live entries in a 1024-slot table. Deleted-slot markers also consume that budget, so a table can rehash with fewer live entries. Very small maps have a special single-group representation. Rehashing a table happens as one operation, rather than copying a few entries on each later insertion.
+
+| Representation | What one growth relocates |
+|---|---|
+| our chained table | every live entry |
+| Go's Swiss table | entries of one bounded table, at most 896 |
+| Go's directory | may allocate and copy a growing array of table pointers |
+
+Bounding relocated entries does **not** bound the entire insertion time independently of map size: directory doubling, hashing, memory allocation and scheduling also matter.
+
+Predict the observed slowest-insertion trend: **A)** both necessarily ×4 for n×4 · **B)** our whole-table spikes grow, Go's bounded-table work usually grows less · **C)** both necessarily flat.
+
+<details>
+<summary>Answer</summary>
+
+**B** describes the mechanism and the video's trend, not a worst-case timing promise. A treats Go's map as one ever-growing table; C ignores our full rehash. A noisy maximum can depart from the trend in a fresh run.
+
+</details>
+
+Fresh measurements used ten rounds, alternating ours/Go and modulus/seed order. Keys were generated before timing. `BenchmarkPut` and `BenchmarkHujum` used three builds per sample; `BenchmarkMaxPut` used one build, timing every insertion with `time.Now`/`time.Since` and reporting that build's maximum. Only that maximum experiment disables GC during the build. These are medians of ten maxima, not p99 or an absolute bound. The clock calls also affect the experiment.
+
+One-minute load average: **14.85 before → 14.33–17.64 at round starts → 12.79 after**; the video recorded 2.38–4.18. Render and other agents remained active. Affinity did not reserve an exclusive core.
+
+| Measurement | Video median | Fresh median |
+|---|---|---|
+| Average `Put`, ours, n=2²⁰ | 179.5 ns | 340.4 ns |
+| Average insertion, Go map, n=2²⁰ | 75.94 ns | 148.0 ns |
+| 8192-key attack, modulus, complete build | 12.3075 ms | 23.886 ms |
+| 8192-key attack, seed, complete build | 0.7675 ms | 1.507 ms |
+
+Median of each build’s slowest insertion, **µs**:
+
+| n | Ours, video | Ours, fresh | Go map, video | Go map, fresh |
+|---|---|---|---|---|
+| 4096 | 69.43 | 160.95 | 22.68 | 44.70 |
+| 16384 | 448.20 | 775.80 | 30.52 | 62.84 |
+| 65536 | 1682.50 | 3066.00 | 39.76 | 70.74 |
+| 262144 | 7606.00 | 15053.50 | 46.16 | 93.56 |
+| 1048576 | 37616.00 | 64593.50 | 56.05 | 100.40 |
+
+Doubling experiment: median complete-build time, **ms**, ten rounds:
+
+| n | Modulus, video | Modulus, fresh | Seed, video | Seed, fresh |
+|---|---|---|---|---|
+| 1024 | 0.227 | 0.429 | 0.082 | 0.135 |
+| 2048 | 0.829 | 1.538 | 0.163 | 0.271 |
+| 4096 | 3.166 | 5.922 | 0.341 | 0.564 |
+| 8192 | 12.447 | 23.260 | 0.700 | 1.180 |
+| 16384 | 51.211 | 93.304 | 1.478 | 2.510 |
+| 32768 | 202.098 | 362.539 | 3.361 | 5.895 |
+| 65536 | 804.070 | 1465.552 | 7.976 | 14.369 |
+
+Fresh modulus ratios are 3.59–4.04; seeded ratios 2.01–2.44. The attack benchmark improved by 93.69% with seed. Fresh `Put` medians have ±5% (ours) and ±6% (Go) confidence intervals. At n=2²⁰ the maxima have ±18% and ±57%; the video’s Go maximum had ±176%. The fresh large-map maximum ratio is about 643×, versus about 670× in the video. Treat these as workload observations, not latency guarantees.
+
+The original raw files remain in [natija/](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-04-design-hashmap/natija). I reproduced the measurement loops into scratch output rather than overwriting them. `bench_test.go` holds the benchmarks; `olchov.sh` documents the alternating collection method. Re-running `median.sh` or `benchstat` on saved data is analysis, not new measurement.
+
+Go map does not shrink its tables on deletion in this version. Predict after deleting a million integer entries: **A)** table storage immediately disappears · **B)** length becomes zero but table storage remains · **C)** length stays a million.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Deletion removes entries, not the table allocations. A confuses empty with unallocated; C confuses storage capacity with length. Replacing the map can make the old tables collectible if no other references retain them.
+
+</details>
+
+```console
+$ go run ./_video/kichraymaydi
+boshida:            0.1 MiB
+1 mln kalit:       36.1 MiB, len 1000000
+hammasi oʻchdi:    36.1 MiB, len 0
+yangi boʻsh map:    0.1 MiB, len 0
+```
+
+This is live heap allocation after GC, not resident process memory. The video measured 0.2 → 36.3 → 36.3 → 0.3 MiB; small baseline differences depend on runtime state. Pointer-containing deleted values can become collectible even while the table storage remains. This experiment does not imply that deleted data is retained forever.
+
+## Going deeper (optional): the first append and mixed operations
+
+Why does the first append show capacity 4? In this program, the go1.27.4 compiler uses a 32-byte stack backing buffer for a non-escaping slice: four `int64` elements. The [compiler source](https://github.com/golang/go/blob/go1.27.4/src/cmd/compile/internal/ssagen/ssa.go#L3925-L3945) describes that optimization. It is neither a language rule nor a general initial capacity for every slice.
+
+For mixed insertion and deletion, a geometric insertion-only sum is insufficient. Let B be bucket count. A potential, stored credit for later relocation work, can be defined as `2n−B` when `n/B≥½`, and `B/2−n` below ½. Ordinary insertions and removals change it by a constant. Growth and quarter-threshold shrinking release enough accumulated credit for rehashing, up to the constant adjustments from integer thresholds. The minimum of eight buckets contributes a constant initial term. This bounds total resize work by O(number of operations), while expected chain costs still require the hash assumption.
+
+In application code, a constructor returning `*MyHashMap` makes ownership clearer: copying this value shares its bucket backing array but duplicates counters. A `Get(key) (int,bool)` result avoids using `-1` as a special value. The lesson keeps LeetCode's signatures. `Moved` is a teaching counter. In normal Go application code, use the built-in map unless a concrete requirement justifies a custom table.
+
+## Common mistakes
+
+1. **“Amortized means every call is fast.”** The `osish` demonstration gives one call moving 1,048,577 entries. Bound aggregate work and measure individual latency separately. The thumbnail states `Moved=O(n)`; the exact insertion-only bound is above.
+2. **Copying buckets instead of rehashing.** The complete broken program in the growth section returns `Get(9)=-1` without an error. Fix it by recomputing each index under the new bucket count.
+3. **Treating low average load as a collision guarantee.** All attack keys can still occupy one bucket. Use a fresh per-table seed and state the distribution assumption.
+4. **Shrinking at half.** The boundary example repeatedly copies the table. Use strict `<B/4`, halve once after a successful removal, and keep at least eight buckets.
+
+A separate compile-time error is discarding `append`'s result. This complete extra example is **not** in the course folder. Save it as `appendbad/main.go` in a scratch folder and run from that folder:
+
+```go
+package main
+
+func main() {
+	s := []int{1, 2}
+	append(s, 3)
+}
+```
+
+Predict: **A)** compiles and keeps the old header · **B)** compile error · **C)** runtime panic.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Go rejects an unused `append` result in this expression statement. A describes discarding a result explicitly in other contexts, not this statement; C would require successful compilation.
+
+</details>
+
+```console
+$ go run appendbad/main.go
+# command-line-arguments
+appendbad/main.go:5:2: append(s, 3) (value of type []int) is not used
+```
+
+The error identifies `appendbad/main.go`, line 5, column 2. `value of type []int is not used` means the returned slice is unused. Fix line 5 to `s = append(s, 3)`. Existing capacity does not remove the need to store the new length.
+
+## Check yourself
+
+1. How can a 38 ms insertion coexist with amortized O(1)?
+
+<details>
+<summary>Answer</summary>
+
+The bound applies to total resizing work over the sequence. Expensive growths are sufficiently separated. Collision work is a separate expected-cost argument.
+
+</details>
+
+2. What distinguishes amortized and expected cost?
+
+<details>
+<summary>Answer</summary>
+
+Amortized analysis spreads a total bound over operations, with no randomness required for relocation counts. Expected analysis averages over a random hash choice for independently chosen keys. Our `Put` uses both qualifications.
+
+</details>
+
+3. Predict after `Put(1037,7)` then `Put(1037,5)`: **A)** `Get(1037)=5`, n=1 · **B)** 5, n=2 · **C)** 7, n=1.
+
+<details>
+<summary>Answer</summary>
+
+**A.** The existing-key branch updates through the index and returns before append or increment. B counts updates as new entries; C ignores replacement.
+
+</details>
+
+4. From GB-2.01: why write `s=append(s,x)`?
+
+<details>
+<summary>Answer</summary>
+
+The result carries the new length and possibly a new capacity and backing pointer. The caller's old header is not changed merely by passing its value to append.
+
+</details>
+
+5. Does a maximum of 896 relocated Go-map entries prove a fixed worst-case insertion deadline?
+
+<details>
+<summary>Answer</summary>
+
+No. The directory can grow, and hashes, allocation and scheduling also take time. The bound concerns one table's relocated entries, not all elapsed time.
+
+</details>
+
+## Homework
+
+🟢 Implement the single task in [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-04-design-hashmap/TASK.md), in the [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-04-design-hashmap). This shrinking policy is our extension; LeetCode 706 does not require it. No other difficulty levels are specified.
+
+After a successful deletion, if `m.n<len(m.buckets)/4` and there are more than eight buckets, halve the bucket count. Rehash remaining entries and increment `Moved` for each. Preserve `Put`, `Get`, seeded `index` and doubling growth. Do not alter the oracle, helpers or checker.
+
+Predict the unmodified starter's `go test .`: **A)** pass · **B)** shrinking assertion fails · **C)** compile error.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The starter implements 706, but its `Remove` does not implement the added shrinking rule. Its syntax is valid; passing the original contract is insufficient for this task.
+
+</details>
+
+```console
+$ go test .
+--- FAIL: TestVazifaKichrayish (0.00s)
+    tekshiruv_test.go:172: 16384 kalitdan 4095 tasi qolganda savatlar 16384 ta, 8192 kutilgan: Remove'dan keyin yozuvlar savatlarning toʻrtdan biridan kam boʻlsa (va savatlar 8 dan koʻp), savatlar ikki barobar kamayadi (TASK.md)
+FAIL
+FAIL	dsa	0.192s
+FAIL
+```
+
+`tekshiruv_test.go:172` is the checker location. `kutilgan` means “expected”: after 16,384 keys fall to 4095, it expects 8192 buckets, not 16,384. Edit the implementation, not that assertion.
+
+The checker compares 2000 fixed-generator-seed sequences with `pairMap`, checks bucket count after every removal, remaining values, the eight-bucket minimum, relocation counts and boundary oscillation. It also checks growth and seeded key distribution. Hash seeds remain random, so the distribution checks are probabilistic, not strict deterministic proofs. Tests do not enforce timing. `TestOsish` checks the exact sum `Σ(8·2ᵏ+1)`, including no-growth cases and n=2²⁰+1, where `Moved>2n`.
+
+[Answers](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-04-design-hashmap/solution) · [answer file](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-04-design-hashmap/solution/hashmap.go).
+
+<details>
+<summary>Answer</summary>
+
+```go filename="solution/hashmap.go" showLineNumbers
+package main
+
+import "hash/maphash"
+
+// entry — savatdagi bitta yozuv: kalit va qiymat.
+type entry struct {
+	key int
+	val int
+}
+
+// MyHashMap — LeetCode 706 (Design HashMap): oʻsadigan hash jadval.
+// Har savat (bucket) — yozuvlar slice'i; bir savatga tushgan kalitlar oʻsha slice'da turadi.
+// Yozuvlar soni savatlar sonidan oshsa, savatlar ikki barobar koʻpayadi va hamma yozuv
+// yangi indeksiga koʻchiriladi (grow). Moved shu ishni sanaydi.
+type MyHashMap struct {
+	buckets [][]entry    // savatlar
+	n       int          // yozuvlar soni
+	seed    maphash.Seed // shu jadvalning tasodifiy seed'i
+	Moved   int          // oʻsish va kichrayishda jami koʻchirilgan yozuvlar
+}
+
+// Constructor 8 ta boʻsh savatli jadval qaytaradi (LeetCode imzosi).
+func Constructor() MyHashMap {
+	return MyHashMap{buckets: make([][]entry, 8), seed: maphash.MakeSeed()}
+}
+
+// index kalit qaysi savatga tushishini hisoblaydi: seed bilan hash, keyin savatlar soniga qoldiq.
+func (m *MyHashMap) index(key int) int {
+	h := maphash.Comparable(m.seed, key)
+	return int(h % uint64(len(m.buckets)))
+}
+
+// Put kalitga qiymat yozadi: kalit bor boʻlsa qiymatni almashtiradi, yoʻq boʻlsa qoʻshadi.
+func (m *MyHashMap) Put(key int, value int) {
+	b := m.index(key)
+	for i, e := range m.buckets[b] {
+		if e.key == key {
+			m.buckets[b][i].val = value
+			return
+		}
+	}
+	m.buckets[b] = append(m.buckets[b], entry{key, value})
+	m.n++
+	if m.n > len(m.buckets) {
+		m.grow()
+	}
+}
+
+// grow savatlarni ikki barobar koʻpaytiradi.
+func (m *MyHashMap) grow() {
+	m.resize(2 * len(m.buckets))
+}
+
+// resize size ta yangi savat ochadi va har yozuvni yangi indeksiga koʻchiradi (oʻsish ham,
+// kichrayish ham). Har koʻchirish Moved'ga qoʻshiladi.
+func (m *MyHashMap) resize(size int) {
+	old := m.buckets
+	m.buckets = make([][]entry, size)
+	for _, bucket := range old {
+		for _, e := range bucket {
+			b := m.index(e.key)
+			m.buckets[b] = append(m.buckets[b], e)
+			m.Moved++
+		}
+	}
+}
+
+// Get kalitning qiymatini qaytaradi, kalit yoʻq boʻlsa -1.
+func (m *MyHashMap) Get(key int) int {
+	for _, e := range m.buckets[m.index(key)] {
+		if e.key == key {
+			return e.val
+		}
+	}
+	return -1
+}
+
+// Remove kalitni oʻchiradi: oxirgi yozuv oʻchirilgan joyga qoʻyiladi, savat bittaga qisqaradi.
+// Yozuvlar savatlarning toʻrtdan biridan kam qolsa (va savatlar 8 dan koʻp boʻlsa), jadval ikki
+// barobar kichrayadi. Chegara yarmida emas, toʻrtdan birida: oʻsishdan keyin yozuvlar savatlarning
+// yarmidan sal koʻp, shuning uchun bir-ikki Remove jadvalni darhol qayta kichraytirmaydi.
+func (m *MyHashMap) Remove(key int) {
+	b := m.index(key)
+	bucket := m.buckets[b]
+	for i, e := range bucket {
+		if e.key == key {
+			last := len(bucket) - 1
+			bucket[i] = bucket[last]
+			m.buckets[b] = bucket[:last]
+			m.n--
+			if m.n < len(m.buckets)/4 && len(m.buckets) > 8 {
+				m.resize(len(m.buckets) / 2)
+			}
+			return
+		}
+	}
+}
+
+// Buckets savatlar sonini qaytaradi (tekshiruv va oʻlchov uchun).
+func (m *MyHashMap) Buckets() int {
+	return len(m.buckets)
+}
+```
+
+The changed lines are 50–52: `grow` delegates to `resize`. Lines 56–66 generalize the same rehash loop to a requested size. Lines 91–93 check the strict quarter boundary after decrementing `n` and call `resize` with half the count. `Moved` counts growth and shrinking, as its field comment states. All other methods keep their behavior.
+
+The answer is a separate module. A fresh check bypasses test-result caching with `-count=1`; `./...` includes helper packages:
+
+```console
+$ (cd solution && go test -count=1 ./...)
+ok  	dsa	0.401s
+?   	dsa/bigo	[no test files]
+?   	dsa/stress	[no test files]
+```
+
+`[no test files]` names helper packages, not a missing main checker. Work until the root `go test .` passes too.
+
+</details>
+
+Next in `publish_order`: [DSA-B.06 · Stack and monotonic stack](/lab/youtube/dsa/dsa-b-06/en).
+
+## Sources
+
+- [LeetCode 706 · Design HashMap](https://leetcode.com/problems/design-hashmap/).
+- [Go spec: append and copy](https://go.dev/ref/spec#Appending_and_copying_slices), [numeric types](https://go.dev/ref/spec#Numeric_types).
+- [go1.27.4: growslice / nextslicecap](https://github.com/golang/go/blob/go1.27.4/src/runtime/slice.go#L178-L357), [allocator rounding](https://github.com/golang/go/blob/go1.27.4/src/runtime/msize.go#L16-L35), [size classes](https://github.com/golang/go/blob/go1.27.4/src/internal/runtime/gc/sizeclasses.go).
+- [go1.27.4: table.rehash](https://github.com/golang/go/blob/go1.27.4/src/internal/runtime/maps/table.go#L1208-L1231), [map growth](https://github.com/golang/go/blob/go1.27.4/src/internal/runtime/maps/map.go#L86-L123), [directory growth](https://github.com/golang/go/blob/go1.27.4/src/internal/runtime/maps/map.go#L382-L404), [group load](https://github.com/golang/go/blob/go1.27.4/src/internal/runtime/maps/group.go#L14-L23).
+- [go1.27.4: table.Delete](https://github.com/golang/go/blob/go1.27.4/src/internal/runtime/maps/table.go#L478-L543), [Go issue 20135](https://github.com/golang/go/issues/20135), [Go blog: Swiss Tables](https://go.dev/blog/swisstable).
+- [hash/maphash](https://pkg.go.dev/hash/maphash), [Comparable](https://pkg.go.dev/hash/maphash#Comparable), [go1.27.4: hash flooding](https://github.com/golang/go/blob/go1.27.4/src/hash/maphash/hasher.go#L108-L117).
+- [go1.27.4: compiler backing store](https://github.com/golang/go/blob/go1.27.4/src/cmd/compile/internal/ssagen/ssa.go#L3925-L3945), [testing.B.Loop](https://pkg.go.dev/testing#B.Loop), [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat).
+- [CLRS, Introduction to Algorithms, 4e](https://mitpress.mit.edu/9780262046305/introduction-to-algorithms/), §16.4; [MIT 6.006, Spring 2020 lectures](https://ocw.mit.edu/courses/6-006-introduction-to-algorithms-spring-2020/pages/lecture-notes/).
+- [28C3: Efficient Denial of Service Attacks on Web Application Platforms](https://events.ccc.de/congress/2011/Fahrplan/events/4680.en.html), [Go issue 25237](https://go.dev/issue/25237).
+- [README](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-04-design-hashmap/README.md), [JADVAL.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-04-design-hashmap/JADVAL.md), [natija/](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-04-design-hashmap/natija).
+
+Results: `go1.27.4 linux/amd64`, 2026-12-03. Installed GOROOT source was checked directly. All executable demonstrations were re-run; saved-data analyses and video timings are identified explicitly. The additional `appendbad/main.go` example is printed in full.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-04-design-hashmap)
+
+---
+
+← Previous lesson: [DSA-A.06](/lab/youtube/dsa/dsa-a-06/en) · Next lesson: [DSA-A.05](/lab/youtube/dsa/dsa-a-05/en) → · [All lessons](/lab/youtube/dsa)
+
+</div>

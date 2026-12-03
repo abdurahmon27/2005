@@ -1,0 +1,786 @@
+---
+title: "Метрики: RED, гистограмма и кардинальность"
+date: "2026/12/03"
+description: "Проверьте RED-метрики обработчиков bozor, накопительные бакеты, оценку перцентилей, кардинальность меток и стоимость инструментирования."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 1
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-10-01/ru"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-10-01"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-10-01/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-10-01/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-10-01"
+---
+
+<div lang="ru">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-10-01) · **Русский** · [English](/lab/youtube/gb/gb-10-01/en)  
+Урок GB-10.01 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-10-01) · ▶️ видео скоро · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar)
+
+> Это полная письменная версия видеоурока: по ней можно учиться, не смотря (и не слушая) видео. Само видео на узбекском языке.
+
+## Что вы узнаете
+
+Bozor отклоняет лишнюю нагрузку. Сколько запросов отклонено и насколько замедлились остальные?
+
+**Одна идея:** при завершении запроса собирайте количество, ошибки и время с ограниченными метками. Эти значения дают проверяемые сведения о сервисе под нагрузкой.
+
+После урока вы сможете:
+
+- измерять завершённые запросы, серверные ошибки и время обработчика одним middleware;
+- читать накопительные бакеты в `/metrics` и объяснять ограничения оценки перцентилей;
+- ограничивать количество временных рядов шаблоном mux вместо исходного URL;
+- измерять стоимость инструментирования и отличать её от нагрузки настоящего API.
+
+| Термин | Простое значение | Английский термин |
+|---|---|---|
+| RED | совместное наблюдение скорости запросов, ошибок и длительности | Rate, Errors, Duration |
+| классическая гистограмма | накопительные счётчики наблюдений до верхних границ | classic histogram |
+| кардинальность | число временных рядов, различающихся именем метрики и метками | cardinality |
+
+**Label** — метка метрики; `route` и `status` разделяют счётчики на группы. **PromQL** — язык запросов Prometheus.
+Prometheus периодически читает значения сервиса по HTTP; это называется **scrape**.
+
+## Что нужно знать заранее
+
+- [GB-9.08 · Backpressure](/lab/youtube/gb/gb-9-08/ru), [GB-8.08 · Bozor v1](/lab/youtube/gb/gb-8-08/ru): общий допуск и готовый сервис.
+- [GB-1.07 · Функции](/lab/youtube/gb/gb-1-07/ru), [GB-1.08 · Тесты](/lab/youtube/gb/gb-1-08/ru), [GB-2.01 · Slice](/lab/youtube/gb/gb-2-01/ru), [GB-2.03 · Структуры](/lab/youtube/gb/gb-2-03/ru), [GB-2.04 · Указатели](/lab/youtube/gb/gb-2-04/ru), [GB-2.05 · Методы](/lab/youtube/gb/gb-2-05/ru), [GB-2.06 · Пакеты](/lab/youtube/gb/gb-2-06/ru), [GB-2.07 · Интерфейсы](/lab/youtube/gb/gb-2-07/ru): типы и методы в коде.
+- [GB-4.03 · Handler](/lab/youtube/gb/gb-4-03/ru), [GB-4.05 · Mux](/lab/youtube/gb/gb-4-05/ru), [GB-6.01 · Middleware](/lab/youtube/gb/gb-6-01/ru), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/ru): HTTP-поток и копии запроса.
+- [GB-5.02 · Docker и Postgres](/lab/youtube/gb/gb-5-02/ru), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/ru), [GB-9.06 · Cursor](/lab/youtube/gb/gb-9-06/ru): окружение полных тестов и заключительный вопрос на повторение.
+
+**Вспомните:** где GB-9.08 отклоняет лишний запрос?
+**A)** после выделения payload · **B)** после ответа зависимости · **C)** до выделения payload.
+
+<details>
+<summary>Ответ</summary>
+
+**C.** Допуск проверяет наличие места до дорогой работы. В A память уже занята; в B уже выполнена и работа зависимости.
+
+</details>
+
+Начните в `go-backend-uz/lessons/gb-10-01-metrikalar`. Нужны Go, Linux, Docker Compose и Python 3; Go Playground недостаточно.
+Папка продолжает решение GB-9.08. Скрипты `_video` перезаписывают доказательства; отдельная копия сохраняет исходные файлы.
+Команда `cd` ниже меняет рабочую папку. `/tmp/gb1001-doc-sol` должна быть новой; все дальнейшие команды выполняются в копии.
+
+```bash
+mkdir -p /tmp/gb1001-doc-sol
+cp -a . /tmp/gb1001-doc-sol/course
+cd /tmp/gb1001-doc-sol/course
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+`GOTOOLCHAIN` выбирает версию; с `CGO_ENABLED=0` gcc не нужен. Проверенное окружение:
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+## RED: что сохранять при завершении запроса?
+
+Не заменяйте все запросы только успешными ответами. Быстрый `503` от допуска тоже должен учитываться.
+**Счётчик** (`Counter`) хранит общее количество событий; значение не уменьшается, но может сброситься при перезапуске процесса.
+`CounterVec` создаёт отдельный счётчик для каждого сочетания меток. Скорость получают из роста этого количества во времени.
+**Классическая гистограмма** считает длительности в **бакетах** с верхними границами; списка точных времён она не хранит.
+
+| Завершённый ответ | Requests | Errors | Duration |
+|---|---|---|---|
+| `204`, известный route | +1 для route/status | без изменений | записывает время для route/status |
+| `503` от допуска | +1 для route/status | +1 для route | отдельно записывает время отказа |
+| чтение `/metrics` | без изменений | без изменений | без изменений |
+
+Middleware оборачивает цепочку снаружи: route → начало времени → bozor/допуск → status → счётчики → длительность → scrape.
+Duration разделена по status. Быстрые отказы не должны скрывать медленные успешные ответы.
+Это учёт **завершённых** обработчиков; вышедшая наружу panic или обрыв ответа при передаче требуют отдельного наблюдения.
+[Рекомендации по инструментированию](https://prometheus.io/docs/practices/instrumentation/) также обосновывают совместное наблюдение количества и времени.
+
+## Код Go: registry, route и status
+
+Версия библиотеки уже записана в модуле. `@v1.25.0` выбирает именно её; повторная команда ничего не напечатала.
+
+```console
+$ go get github.com/prometheus/client_golang@v1.25.0
+```
+
+Ниже целый файл стартового проекта. `UnmatchedRoute` намеренно оставлена с ошибкой; её завершает домашнее задание.
+
+```go filename="internal/metrics/metrics.go" showLineNumbers
+// Package metrics counts completed HTTP requests. Labels come from ServeMux patterns.
+package metrics
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var GoodBuckets = []float64{0.015, 0.025, 0.075, 0.085, 0.1, 0.25, 1}
+
+type Metrics struct {
+	Registry *prometheus.Registry
+	Requests *prometheus.CounterVec
+	Errors   *prometheus.CounterVec
+	Duration *prometheus.HistogramVec
+}
+
+func New(buckets []float64) *Metrics {
+	m := &Metrics{Registry: prometheus.NewRegistry()}
+	m.Requests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bozor_http_requests_total", Help: "Completed HTTP requests.",
+	}, []string{"route", "status"})
+	m.Errors = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bozor_http_errors_total", Help: "Completed HTTP requests with status 500 or above.",
+	}, []string{"route"})
+	m.Duration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "bozor_http_request_duration_seconds", Help: "Completed HTTP request duration in seconds.",
+		Buckets: buckets,
+	}, []string{"route", "status"})
+	m.Registry.MustRegister(m.Requests, m.Errors, m.Duration, collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	return m
+}
+
+// HandlerFor is promhttp.Handler's explicit-registry equivalent; no global registry.
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{EnableOpenMetrics: false})
+}
+
+// UnmatchedRoute — TASK.md: mux topmagan yoʻllar uchun bitta cheklangan yorliq qaytaring.
+func UnmatchedRoute(path string) string {
+	return path
+}
+
+func Route(mux *http.ServeMux, r *http.Request) string {
+	_, pattern := mux.Handler(r)
+	if pattern == "" {
+		return UnmatchedRoute(r.URL.Path)
+	}
+	return pattern
+}
+
+func (m *Metrics) Wrap(mux *http.ServeMux, next http.Handler) http.Handler {
+	return m.WrapRoute(func(r *http.Request) string { return Route(mux, r) }, next)
+}
+
+// WrapRoute is used by the isolated lab to demonstrate the deliberately unsafe raw-path label.
+// Production calls Wrap. Duration includes handler and counter updates, excluding route lookup and client delivery.
+func (m *Metrics) WrapRoute(route func(*http.Request) string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		label := route(r)
+		start := time.Now()
+		rec := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		statusText := strconv.Itoa(status)
+		m.Requests.WithLabelValues(label, statusText).Inc()
+		if status >= 500 {
+			m.Errors.WithLabelValues(label).Inc()
+		}
+		m.Duration.WithLabelValues(label, statusText).Observe(time.Since(start).Seconds())
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	// Informational headers do not commit the final response (101 is final).
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+```
+
+| Строка | Код | Что делает |
+|---|---|---|
+| 1–12 | `package`, `import` | комментарий пакета; HTTP, текст статуса, время, метрики, процесс и HTTP-экспорт |
+| 14 | `GoodBuckets` | семь возрастающих границ в секундах; `[]float64` — знакомый тип слайса |
+| 16–21 | `Metrics` | поля-указатели для registry и трёх коллекторов |
+| 23–24 | `New`, `&Metrics` | объект с заданными границами; отдельный, изначально пустой реестр |
+| 25–27 | `NewCounterVec` | все завершённые ответы; значения меток идут в порядке `route`, затем `status` |
+| 28–30 | `Errors` | серверные ошибки; разделение только по `route` |
+| 31–34 | `NewHistogramVec` | длительность; `Buckets` из аргумента, метки `route/status` |
+| 35–37 | `MustRegister`, `return` | регистрирует коллекторы вместе с метриками процесса; panic при ошибке; возвращает объект |
+| 39–42 | `HandlerFor` | HTTP-обработчик именно этого registry; OpenMetrics выключен |
+| 44–47 | `UnmatchedRoute` | пока возвращает исходный неизвестный path; место задания |
+| 49–55 | `Route` | `_` отбрасывает handler; пустой pattern передаётся заданию, найденный становится меткой |
+| 57–59 | `Wrap` | замыкание передаёт определение route в `WrapRoute` |
+| 61–68 | `WrapRoute` | сначала метка, затем начало времени; указатель на writer фиксирует status при вызове обработчика |
+| 69–73 | `status`, `Itoa` | отсутствующий status считается `200`; код превращается в строку для метки |
+| 74–77 | `WithLabelValues`, `Inc` | находит дочерний счётчик; увеличивает запросы и, при необходимости, ошибки на один |
+| 78–80 | `Observe`, `Since`, `Seconds` | записывает прошедшее время в секундах; завершает замыкание и метод |
+| 82–85 | `statusWriter` | внутренний writer и сохранённый итоговый status |
+| 87–90 | `WriteHeader` | игнорирует повтор итогового статуса после первого |
+| 91–95 | `100 <= status < 200`, `!= 101` | передаёт информационный заголовок, не сохраняя промежуточный status как итоговый |
+| 96–98 | `w.status`, `WriteHeader` | сохраняет первый итоговый status и передаёт внутрь |
+| 99–104 | `Write` | если body приходит первым, записывает `200`; возвращает байты и ошибку внутреннего writer |
+| 105 | `Unwrap` | предоставляет исходный writer для `http.ResponseController` |
+
+`Name` — имя, `Help` — описание. `bozor` — префикс сервиса, `http` — протокол, `requests` — событие, `_total` — накопительный счётчик.
+`_seconds` — базовая единица времени. Правила имён приведены в [документации Prometheus](https://prometheus.io/docs/practices/naming/).
+`MustRegister` вызывает panic при ошибке регистрации, например повторном коллекторе или несовместимом descriptor.
+Другие значения меток при том же имени метрики допустимы.
+Частный registry не получает глобальные стандартные метрики автоматически; коллектор процесса явно добавлен в строке 35.
+
+Новая строка обёртки в `cmd/api/middleware.go`:
+
+```go
+	return m.Wrap(mux, chain)
+```
+
+Она находится снаружи прежней цепочки request ID, логов, восстановления panic и защиты. Отказы допуска тоже возвращаются через неё.
+`mux.Handler(r)` заранее получает шаблон: `GET /products/{id}` — одно значение для всех ID товаров.
+Прочитать затем внешний `r.Pattern` недостаточно: внутренний `r.WithContext` передаёт копию запроса.
+[Request.Pattern](https://pkg.go.dev/net/http#Request) хранит совпавший шаблон; запись во внешнюю копию не гарантирована.
+
+Точная граница измерения: поиск route в строке 65 не входит в таймер. Обновления счётчиков в строках 74–77 входят в длительность.
+Длительность включает обработчик и последующие обновления счётчиков; поиск route и доставка клиенту исключены.
+`status >= 500` считает коды 500 и выше, включая нестандартные `600+`.
+`Unwrap` не создаёт автоматически все дополнительные интерфейсы writer. Перед streaming перепроверьте правила writer.
+
+## Внутренний listener и текст `/metrics`
+
+В `cmd/api/main.go` есть отдельный mux:
+
+```go
+func metricsMux(m *metrics.Metrics) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m.Handler())
+	return mux
+}
+```
+
+Новый mux экспортирует только метрики. Значение `BOZOR_METRICS_ADDR` по умолчанию — `127.0.0.1:19074`; код принимает только loopback IP.
+Для публичного mux `/metrics` возвращает `404`, для внутреннего listener — `200`. Caddy не публикует этот порт.
+Метрики раскрывают трафик и внутренние маршруты; сбор с другого host требует отдельных правил сети, аутентификации и доступа.
+
+Следующие скрипты **читают сохранённый файл**, не запускают новую нагрузку. Мы сначала повторили `measure.py hist`.
+Строки из новых доказательств в копии:
+
+```console
+$ ./_video/ekran.sh counter
+# HELP bozor_http_requests_total Completed HTTP requests.
+# TYPE bozor_http_requests_total counter
+bozor_http_requests_total{route="GET /delay",status="204"} 2600
+```
+
+`# HELP` — описание, `# TYPE` — тип. В фигурных скобках стоят метки `имя="значение"`; завершающее `2600` — значение образца.
+Это общее количество завершённых запросов, а не скорость в секунду. Каждый новый образец занимает отдельную строку.
+В видео переносы отмечены как фрагменты для показа; каждая настоящая запись метаданных/образца занимает одну непрерывную строку.
+[Правила текстового формата](https://prometheus.io/docs/instrumenting/exposition_formats/) основаны на строках.
+
+Тип семейства гистограммы:
+
+```console
+$ ./_video/ekran.sh hist-type
+# HELP bozor_http_request_duration_seconds Completed HTTP request duration in seconds.
+# TYPE bozor_http_request_duration_seconds histogram
+```
+
+## Накопительные бакеты: вычитайте, не складывайте
+
+`_bucket` — число наблюдений. `le` означает less or equal: меньше либо равно верхней границе.
+Наблюдение входит во все границы, которые не меньше его значения. Это **накопительный**, cumulative, счётчик.
+`+Inf` включает все наблюдения; его значение равно `_count`.
+
+```console
+$ ./_video/ekran.sh buckets
+bozor_http_request_duration_seconds_bucket{route="GET /delay",status="204",le="0.025"} 2340
+bozor_http_request_duration_seconds_bucket{route="GET /delay",status="204",le="0.085"} 2600
+bozor_http_request_duration_seconds_bucket{route="GET /delay",status="204",le="+Inf"} 2600
+```
+
+Сколько наблюдений в интервале `(0.025, 0.085]` секунды?
+**A)** 260 · **B)** 2600 · **C)** 4940.
+
+<details>
+<summary>Ответ</summary>
+
+**A.** `2600 − 2340 = 260`. Разность счётчиков любых двух границ даёт число наблюдений в `(нижняя, верхняя]`; границы могут быть несоседними. B берёт весь верхний бакет; C учитывает нижний дважды.
+
+</details>
+
+| Наблюдение | `le=0.025` | `le=0.085` | `le=+Inf` | `_count` | `_sum` |
+|---|---|---|---|---|---|
+| до | 0 | 0 | 0 | 0 | 0 |
+| `Observe(0.020)` | 1 | 1 | 1 | 1 | 0.020 |
+| затем `Observe(0.080)` | 1 | 2 | 2 | 2 | 0.100 |
+
+Таблица показывает правило подсчёта, а не вывод отдельной новой программы.
+Сумма и количество в новом запуске:
+
+```console
+$ ./_video/ekran.sh sum-count
+bozor_http_request_duration_seconds_sum{route="GET /delay",status="204"} 68.17623972599998
+bozor_http_request_duration_seconds_count{route="GET /delay",status="204"} 2600
+```
+
+`_sum / _count` — среднее за весь накопленный период. В видео сумма `68.13058395600021`, у нас `68.17623972599998` секунды; количество в обоих случаях `2600`.
+Среднее — примерно `26.22 ms`; отдельно время медленной группы оно не показывает.
+Чтение scrape не сбрасывает эти счётчики.
+
+## Scrape и PromQL: от количества к скорости
+
+Полная конфигурация `monitoring/prometheus.yml`:
+
+```yaml
+global:
+  scrape_interval: 1s
+  scrape_timeout: 1s
+scrape_configs:
+  - job_name: bozor
+    static_configs:
+      - targets: ["127.0.0.1:19074"]
+```
+
+`global` задаёт общие значения. `scrape_interval: 1s` означает чтение каждую секунду, `scrape_timeout` задаёт таймаут ожидания.
+`job_name` — имя группы сбора; `static_configs.targets` указывает внутренний listener нативного API.
+На Linux лабораторный Prometheus использует сеть host в Docker. У API внутри контейнера loopback относится к другому сетевому окружению.
+
+Следующие выражения PromQL лаборатория действительно отправляет через `/api/v1/query`. `[1m]` выбирает образцы последней минуты.
+
+```text
+sum(rate(bozor_http_requests_total[1m]))
+```
+
+`rate` оценивает средний прирост счётчика за секунду и учитывает сбросы. Сначала применяется `rate`, затем `sum`.
+`sum` объединяет route, status и экземпляры. Для конкретного сервиса добавьте нужные фильтры job/instance.
+Если серверных ошибок ещё не было, дочерний ряд `Errors` может вообще отсутствовать:
+
+```text
+(sum(rate(bozor_http_errors_total[1m])) or vector(0))
+/ sum(rate(bozor_http_requests_total[1m]))
+```
+
+`or` берёт правую часть, если левая пуста; `vector(0)` создаёт один нулевой образец.
+Это **общая** доля ошибок; отдельные группы route автоматически нулями не заполняются.
+Без трафика для существующих нулевых счётчиков `0/0` даёт `NaN`; без рядов или достаточных scrape результат может отсутствовать.
+Нулевой fallback не доказывает здоровье target; проверяйте также `up` и наличие scrape.
+
+В новом запуске проверим оба счётчика для допуска:
+
+```console
+$ ./_video/ekran.sh errors
+bozor_http_errors_total{route="GET /notification-preview"} 72
+bozor_http_requests_total{route="GET /notification-preview",status="503"} 72
+```
+
+Из 80 запросов preview 72 получили `503`; они присутствуют в `Requests` и `Errors`. Остальные восемь получили `204`.
+
+## Перцентиль гистограммы: оценка вместо точного времени
+
+**Перцентиль** p50 — точка 50%, а p99 — точка 99% распределения длительностей. p50 также называют медианой.
+Гистограмма не хранит точные наблюдения, поэтому эти точки оценивают по бакетам.
+Сначала выбираем скорость бакетов успешных запросов delay:
+
+```text
+rate(bozor_http_request_duration_seconds_bucket
+  {route="GET /delay",status="204"}[1m])
+```
+
+Затем `sum by (le)` сохраняет границу и объединяет остальные метки. Границы объединяемых классических гистограмм должны быть согласованы.
+Наконец, внешняя `histogram_quantile` вычисляет оценку:
+
+```text
+histogram_quantile(0.99,
+  sum by (le) (
+    rate(bozor_http_request_duration_seconds_bucket
+      {route="GET /delay",status="204"}[1m])))
+```
+
+Для p50 замените `0.99` на `0.50`. Усреднение p99 экземпляров не даёт общий p99.
+В классическом формате функция использует **интерполяцию**, считая наблюдения равномерно распределёнными внутри выбранного бакета.
+Это оценка точки внутри интервала, а не поиск по точному списку.
+Если оценка попадает в верхний бакет `+Inf`, функция возвращает предыдущую, последнюю конечную границу.
+Подробности — в [правилах histogram_quantile](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile).
+
+Плохие границы лаборатории — `[0.001, 1]`, хорошие — `GoodBuckets`.
+Обе группы около 20 ms и 80 ms попадают в интервал `(0.001, 1]` плохой схемы.
+Какой будет оценка p99?
+**A)** около 80 ms · **B)** около секунды · **C)** 2600 секунд.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** `0.001 + 0.99 × (1 − 0.001) = 0.99001 s`. A предполагает знание реального положения внутри бакета; C путает количество со временем.
+
+</details>
+
+Порты `18874`, `19074`, `19075` должны быть свободны. Скрипт не захватывает занятый порт; создаёт свой API-процесс и контейнер Prometheus со случайным именем.
+Каждый вариант получает новую TSDB, базу временных рядов. Image Prometheus `3.16.0` закреплён digest.
+Блок `finally` закрывает только собственные контейнер, временную базу и процесс.
+
+Следующая команда запускает новый эксперимент; это занимает примерно две с половиной минуты.
+
+```bash
+python3 _video/measure.py hist
+```
+
+Генератор в каждом запуске планирует 40 запросов/с на 65 секунд: всего 2600.
+Каждый десятый `/delay` ждёт 80 ms, остальные — 20 ms. API и генератор — отдельные процессы; база в измерение не входит.
+У генератора восемь worker; это небольшой управляемый эксперимент, не тест throughput всего API.
+Теперь прочитаем новые доказательства экранным скриптом:
+
+```console
+$ ./_video/ekran.sh histogram
+usul             p50(ms)   p99(ms)
+yomon: client     20.72     81.62
+yomon: baho      500.50    990.01
+yaxshi: client     20.76     81.58
+yaxshi: baho       20.56     84.00
+```
+
+| Вариант | Client p50/p99 в видео, ms | Наш client p50/p99, ms | Оценка p50/p99 в видео, ms | Наша оценка p50/p99, ms |
+|---|---|---|---|---|
+| yomon | 20.72 / 81.61 | 20.72 / 81.62 | 500.50 / 990.01 | 500.50 / 990.01 |
+| yaxshi | 20.74 / 81.61 | 20.76 / 81.58 | 20.56 / 84.00 | 20.56 / 84.00 |
+
+Колонки видео — **цитата** из прежних доказательств, не новое измерение. `client` — время генератора, `baho` — оценка Prometheus.
+Клиентское время включает HTTP-соединение и сеть; клиентский перцентиль берётся методом nearest-rank из всех 2600 ответов.
+Prometheus использует серверные бакеты последней минуты. Разница не равна чистой ошибке интерполяции.
+Итоговая скорость delay у нас `37.39` и `37.22/s`; при цели `40/s` завершающие пустые секунды тоже входят в окно.
+README указывает здесь `37.83/37.36`, research — `37.46/37.31`; это не результаты нового запуска.
+
+Хорошие бакеты лучше разделили реальное распределение. [Официальная рекомендация](https://prometheus.io/docs/practices/histograms/) предпочитает native histogram, где они поддерживаются.
+Стандартные native histogram управляют границами автоматически; существуют и native histogram с заданными границами.
+Урок выбирает классический формат, чтобы разобрать накопительный вывод и ошибку широкого бакета.
+
+## Кардинальность: шаблон вместо исходного path
+
+Если новый ID товара становится значением метки, появляются новые временные ряды.
+Временной ряд задаётся именем метрики и полным набором меток. Даже для одного route гистограмма экспортирует несколько рядов.
+В исходном варианте лаборатории функция route возвращает `r.URL.Path`. Сервисный `Wrap` берёт шаблон mux для найденного route.
+
+| Запрос | Исходная метка | Метка шаблона |
+|---|---|---|
+| `/products/1` | `/products/1` | `GET /products/{id}` |
+| `/products/2` | `/products/2` | `GET /products/{id}` |
+| `/products/9999` | `/products/9999` | `GET /products/{id}` |
+
+Что вырастет после 10 000 разных path?
+**A)** только значение счётчика · **B)** число рядов и память · **C)** только значение status.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Новые сочетания меток создают новые дочерние метрики. A верно для ограниченной метки; C путает path со status.
+
+</details>
+
+```bash
+python3 _video/measure.py card
+```
+
+```console
+$ ./_video/ekran.sh cardinality
+usul       series     RSS: oldin → keyin (MiB)
+xom        110000     9.9 → 66.7
+yaxshi         11     9.9 → 13.3
+```
+
+В видео исходный RSS был `9.9 → 63.1 MiB`, с шаблоном — `9.9 → 14.6 MiB`. Это цитата прежнего измерения.
+Точные новые baseline — `9.8555` и `9.9180 MiB`; оба округляются до `9.9`.
+Это RSS **процесса API**, не память Prometheus и не только выделения гистограммы. MiB = 1024 × 1024 байт.
+На RSS влияют runtime, HTTP и GC; одно различие не даёт постоянную стоимость памяти на ряд.
+
+Почему 11? Семь конечных бакетов + `+Inf` + `_sum` + `_count` + Requests = 11.
+В эксперименте один status (`204`), ошибок нет, поэтому дочерний Errors не создан.
+10 000 исходных меток × 11 = 110 000; один шаблон × 11 = 11.
+Следующий запрос считает только текущие ряды эксперимента products:
+
+```text
+count({__name__=~"bozor_http_.*",
+       route=~".*products.*"})
+```
+
+`__name__` — имя метрики, `=~` — сопоставление с регулярным выражением. `.*` означает текст произвольной длины.
+Для дополнительной проверки скрипт сохраняет ответ `/api/v1/status/tsdb`.
+Его `headStats.numSeries` считает всю head-базу, а не отфильтрованные ряды products выше.
+`memoryInBytesByLabelName` — сумма длин значений меток, не вся RAM и не RSS.
+Различие явно указано в [документации TSDB API](https://prometheus.io/docs/prometheus/latest/querying/api/#tsdb-stats).
+
+После исправления старые ряды не исчезают из TSDB немедленно. Поэтому эксперимент использует отдельные чистые TSDB.
+Не добавляйте в метки исходный path, user ID и query-параметры. Для отдельного запроса используйте логи с ID запроса (request ID).
+Внутренний admin mux может объединяться во внешний шаблон `/admin/`; подробные admin route измеряйте отдельно внутри.
+
+## Глубже (необязательно): стоимость инструментирования
+
+**Инструментирование** — код измерений. Этот бенчмарк сравнивает два варианта. `plain` — только обработчик mux, `metrics` оборачивает его метриками.
+Можно ли прямо перенести стоимость в настоящее API?
+**A)** да, она одинакова для всех endpoint · **B)** нет, граница измерения другая · **C)** да, если нет БД.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Здесь нет HTTP-транспорта, БД, параллельной конкуренции и одновременного scrape. Даже endpoint без БД может включать остальные расходы.
+
+</details>
+
+`_video/benchmark.sh` измеряет оба варианта в одном процессе. `taskset -c 2` привязывает к CPU 2, но не даёт исключительного владения ядром.
+`GOMAXPROCS=1` ограничивает одновременное выполнение Go-кода. `-benchmem` пишет выделения, `-count=10` — десять повторов.
+`-benchtime=300ms` задаёт время образца; `-run '^$'` исключает обычные тесты.
+До `b.Loop` создаются request/writer и прогреваются дочерние метрики; подробности оставлены для GB-11.01.
+Закреплённая версия инструмента и новое измерение:
+
+```bash
+GOBIN=/tmp/gb1001-doc-sol/bin go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
+BENCHSTAT=/tmp/gb1001-doc-sol/bin/benchstat ./_video/benchmark.sh
+```
+
+```console
+$ ./_video/ekran.sh benchmark
+usul      ns/op (ishonch)   B/op  allocs/op
+plain     84.71 (±54%)   0     0
+metrics  462.30 (±395%)   27     2
+farq: 377.59 ns/soʻrov
+```
+
+`ns/op` — наносекунды на операцию, `B/op` — выделенные байты, `allocs/op` — число выделений.
+**Benchstat** получает медиану повторов и её доверительный интервал. Здесь `±` выражает 95% доверительный интервал медианы в процентах.
+
+| Вариант | Медиана в видео, ns/op | Наша медиана, ns/op | B/op | allocs/op |
+|---|---|---|---|---|
+| plain | 136.80 ±19% | 84.71 ±54% | 0 | 0 |
+| metrics | 409.50 ±5% | 462.30 ±395% | 27 | 2 |
+| разность медиан | 272.70 | 377.59 | — | — |
+
+Колонка видео — цитата. Разность — приблизительное сравнение затрат, а не отдельная парная статистическая оценка; особенно при `±395%` она не устанавливает постоянную стоимость.
+CPU Intel i5-12450H, 12 логических CPU. Машина общая: работают другие агенты и очередь рендера.
+Начальный load average был `2.56 / 2.44 / 4.36`, после benchmark — `4.61 / 3.05 / 4.42`.
+Это нагрузка за 1/5/15 минут, не процент CPU; привязка к ядру не устраняет конкуренцию.
+Benchmark включает поиск route и меток, writer и вызовы времени; таймер Duration охватывает не всё это.
+Повторите измерение с настоящим endpoint, параллельной нагрузкой и scrape; не обещайте throughput из этих чисел.
+
+## Частые ошибки
+
+**Ждать точный p99 от широкого бакета.** Положение внутри `(0.001, 1]` не сохранено: эксперимент выше дал оценку `990.01 ms`.
+Исправление: уплотните границы около интересующих длительностей; сравнивайте одинаковые популяции и окна времени.
+
+**Складывать накопительные бакеты.** `2340 + 2600` повторно учитывает наблюдения. Для интервала вычитайте нижний счётчик из верхнего.
+
+**Измерять только успехи.** Без 72 отказов сервис выглядит здоровее. Requests должен включать все завершённые ответы; разделяйте Duration по status.
+
+**Считать неизвестные route безопасными вслед за известными.** Стартовый проект содержит:
+
+```go
+func UnmatchedRoute(path string) string {
+	return path
+}
+```
+
+Каков результат трёх неизвестных path?
+**A)** одна метка `unmatched` · **B)** три исходные метки и ошибка теста · **C)** ошибка компиляции.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Функция возвращает path без изменений. A — нужное исправление; C неверно, программа компилируется.
+
+</details>
+
+```console
+$ go test ./internal/metrics -run '^TestUnmatchedRouteTask$' -count=1
+--- FAIL: TestUnmatchedRouteTask (0.00s)
+    metrics_test.go:17: topilmagan yoʻllar route=unmatched boʻlishi kerak; /yoq/1 uchun "/yoq/1" chiqdi
+    metrics_test.go:17: topilmagan yoʻllar route=unmatched boʻlishi kerak; /yoq/2 uchun "/yoq/2" chiqdi
+    metrics_test.go:17: topilmagan yoʻllar route=unmatched boʻlishi kerak; /yoq/user-99 uchun "/yoq/user-99" chiqdi
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/metrics	0.003s
+FAIL
+```
+
+`metrics_test.go:17` — файл теста и строка диагностики, не место сломанной функции.
+Сообщение означает: «неизвестные пути должны иметь `route=unmatched`»; перед словом `chiqdi` («получилось») показан фактический результат.
+`FAIL` означает, что проверка не пройдена. Исправление: возвращать из `UnmatchedRoute` одну постоянную строку; найденный pattern не менять.
+
+## Проверьте себя
+
+1. Как получить скорость в секунду из счётчика со значением `2600`?
+
+<details>
+<summary>Ответ</summary>
+
+Нужны несколько образцов во времени. `rate(bozor_http_requests_total[1m])` оценивает прирост с учётом сбросов; одного `2600` недостаточно.
+
+</details>
+
+2. Для `le=0.025` счётчик равен 2340, для `le=0.085` — 2600. Сколько в `(0.025, 0.085]`?
+
+<details>
+<summary>Ответ</summary>
+
+260. Верхний бакет включает нижний; вычитаем, не складываем.
+
+</details>
+
+3. Создаст ли повторная отправка тех же 10 000 products path новые ряды route с исправленной меткой?
+
+<details>
+<summary>Ответ</summary>
+
+Нет, если route/status не меняется, новых рядов нет; растут имеющиеся счётчики. 11 относится только к этому эксперименту с одним status.
+
+</details>
+
+4. Почему cursor из GB-9.06 хранит `id` вместе со временем?
+
+<details>
+<summary>Ответ</summary>
+
+При одинаковом `created_at` поле `id` делает порядок однозначным. Граница и `ORDER BY` используют одну пару.
+
+</details>
+
+## Домашнее задание
+
+🟢 [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-10-01-metrikalar/TASK.md) в [папке курса](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar): завершите `UnmatchedRoute`.
+
+- Для любого URL, не найденного mux, возвращайте ровно `unmatched`.
+- Сохраните найденный шаблон `GET /products/{id}`; не включайте исходный path, user ID и query-параметры в метки.
+- Не меняйте тесты; сохраните подсчёт admission `503` и добейтесь прохождения всех пакетов.
+
+Сначала быстрый тест, затем весь проект. Полным тестам нужен настоящий Postgres; создайте собственное Compose-окружение.
+Следующего вспомогательного файла нет в курсе. Порт `15761` должен быть свободен; `gb1001-doc-sol` принадлежит только этому упражнению.
+Контейнер получит имя `gb1001-doc-sol-db-1`, том — `gb1001-doc-sol_pgdata`.
+
+```bash
+cat > /tmp/gb1001-doc-sol/compose.yaml <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_PASSWORD: bozor-lab
+      POSTGRES_DB: bozor
+    ports: ["127.0.0.1:15761:5432"]
+    volumes: ["pgdata:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      interval: 1s
+      retries: 30
+volumes:
+  pgdata:
+YAML
+docker compose -f /tmp/gb1001-doc-sol/compose.yaml -p gb1001-doc-sol up -d --wait db
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:15761/bozor
+go test ./internal/metrics
+go test ./...
+```
+
+`-f` выбирает вспомогательный Compose-файл; `-p` разделяет имена; `--wait` ждёт здорового состояния базы.
+Сохраняются настройки Go `CGO_ENABLED=0`, `GOTOOLCHAIN=go1.27.4` сверху.
+В стартовом проекте ожидаемо упал только `TestUnmatchedRouteTask`. В `solution/` прошли все пакеты.
+Откройте [решения](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar/solution) после собственной попытки.
+
+<details>
+<summary>Ответ</summary>
+
+Решение — `return "unmatched"`: входной path не влияет на метку. `Route` по-прежнему возвращает найденный шаблон; подсчёт `503` не меняется.
+
+</details>
+
+```bash
+cd solution && go test ./...
+```
+
+Для проверки полного API вернитесь в корень копии. `goose` должен быть установлен из предыдущего урока о миграциях.
+Следующие команды также выполняйте только в своей новой базе:
+
+```bash
+cd /tmp/gb1001-doc-sol/course
+export PATH="$HOME/go/bin:$PATH"
+export GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DATABASE_URL" GOOSE_MIGRATION_DIR=migrations
+goose up
+python3 _video/api_smoke.py
+```
+
+Наша повторная проверка: начальная скорость ошибок `0`, products `404` — `10`, preview всего `80`, admission `503` и Errors — `72`.
+Smoke-скрипт проходит через настоящее нативное API, pgx и Postgres; таблица products в новой базе пуста.
+Он не создаёт базу и не добавляет seed. Доказательство `/metrics` записывается в `_video/evidence/api-metrics.txt`.
+В конце удалите Postgres только с именем собственного проекта:
+
+```bash
+docker compose -f /tmp/gb1001-doc-sol/compose.yaml -p gb1001-doc-sol down -v
+```
+
+Следующий урок в порядке публикации: [GB-10.02 · OpenTelemetry trace](/lab/youtube/gb/gb-10-02/ru), поиск звена, в котором потрачено время.
+
+## Источники
+
+- [Metric types](https://prometheus.io/docs/concepts/metric_types/)
+
+- [Histograms and summaries](https://prometheus.io/docs/practices/histograms/)
+
+- [Exposition formats](https://prometheus.io/docs/instrumenting/exposition_formats/)
+
+- [Metric and label naming](https://prometheus.io/docs/practices/naming/)
+
+- [Instrumentation](https://prometheus.io/docs/practices/instrumentation/)
+
+- [PromQL functions: rate](https://prometheus.io/docs/prometheus/latest/querying/functions/)
+
+- [histogram_quantile](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)
+
+- [HTTP API and TSDB stats](https://prometheus.io/docs/prometheus/latest/querying/api/#tsdb-stats)
+
+- [HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/)
+
+- [client_golang/prometheus](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus)
+
+- [Registry.MustRegister](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus#Registry.MustRegister)
+
+- [promhttp.HandlerFor](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus/promhttp#HandlerFor)
+
+- [net/http ServeMux.Handler](https://pkg.go.dev/net/http#ServeMux.Handler)
+
+- [net/http Request.Pattern](https://pkg.go.dev/net/http#Request)
+
+- [Security model](https://prometheus.io/docs/operating/security/)
+
+- [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat)
+
+- [testing.B.Loop](https://pkg.go.dev/testing#B.Loop)
+
+- [Go 1.27 release notes](https://go.dev/doc/go1.27)
+
+- [Course evidence](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar/_video/evidence)
+
+Результаты: `go1.27.4 linux/amd64`, 2026-12-03; `CGO_ENABLED=0`, `client_golang v1.25.0`, Postgres `18-alpine`, Prometheus `3.16.0`.
+Digest Prometheus: `sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06`.
+Новые доказательства находятся в `_video/evidence` копии; значения из видео явно отмечены выше как цитаты.
+
+## Видео и код
+
+▶️ Видео скоро выйдет. Эта страница объясняет урок полностью, ждать видео не обязательно.
+
+💻 [Код и ответы к домашнему заданию на GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar)
+
+---
+
+← Предыдущий урок: [GB-9.08](/lab/youtube/gb/gb-9-08/ru) · Следующий урок: [GB-10.02](/lab/youtube/gb/gb-10-02/ru) → · [Все уроки](/lab/youtube/gb)
+
+</div>
