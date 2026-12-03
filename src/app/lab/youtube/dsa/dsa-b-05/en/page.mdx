@@ -1,0 +1,969 @@
+---
+title: "Prefix sum and difference array: quotas and rollups"
+date: "2026/12/03"
+description: "Use boundary aggregates for range sums, subarray counts, products without division, and batch quota updates."
+tag: "youtube, dsa, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-05/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-05"
+    ru: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-05/ru"
+    en: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-05/en"
+    x-default: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-05"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/dsa/dsa-b-05) · [Русский](/lab/youtube/dsa/dsa-b-05/ru) · **English**  
+Lesson DSA-B.05 · [DSA + LeetCode (Go'da)](/lab/youtube/dsa#dsa-b-05) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-05-prefix-sum)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+You need 10,000 range reports from bozor daily revenue. If each query reads all 10,000 days, that means 100 million additions. How can you remove this repeated work?
+
+**One idea:** store the accumulated result at each boundary, then calculate a range from two boundaries. Boundary changes also let us reconstruct values.
+
+After this lesson you will:
+
+- replace repeated O(n·q) scans with O(n+q) preprocessing and queries for immutable data;
+- count ranges with a target sum using repeated prefixes and compute products without division;
+- record overlapping quota updates at boundaries and reconstruct final daily values;
+- subtract Prometheus classic histogram counts for an interval without double counting.
+
+| Word | Plain meaning | English term |
+|---|---|---|
+| **prefix sum** | sum from the beginning to a boundary; the product version starts at 1 | prefix sum / prefix aggregate |
+| **prefix frequency** | how many times each earlier sum occurred | prefix frequency |
+| **difference array** | change from the previous day; accumulation reconstructs values | difference array |
+
+## Before you start
+
+- [DSA-B.01 · Frequency map](/lab/youtube/dsa/dsa-b-01/en): presence versus multiplicity.
+- [DSA-A.02 · Two Sum and benchmarking](/lab/youtube/dsa/dsa-a-02/en), [DSA-A.03 · Big O and doubling](/lab/youtube/dsa/dsa-a-03/en), [DSA-A.01 · Cache](/lab/youtube/dsa/dsa-a-01/en): `b.Loop`, `benchstat`, memory and time.
+- [DSA-A.07 · Oracle and stress test](/lab/youtube/dsa/dsa-a-07/en), [DSA-B.02 · Two indices](/lab/youtube/dsa/dsa-b-02/en): independent checks and reverse traversal.
+- [GB-1.01 · Go program](/lab/youtube/gb/gb-1-01/en), [GB-1.02 · Types](/lab/youtube/gb/gb-1-02/en), [GB-1.03 · Integers and tiyin](/lab/youtube/gb/gb-1-03/en), [GB-1.05 · Conditions](/lab/youtube/gb/gb-1-05/en).
+- [GB-1.06 · Loop](/lab/youtube/gb/gb-1-06/en), [GB-1.07 · Function](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Test](/lab/youtube/gb/gb-1-08/en).
+- [GB-2.01 · Slice](/lab/youtube/gb/gb-2-01/en), [GB-2.02 · Map](/lab/youtube/gb/gb-2-02/en), [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointer](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Method](/lab/youtube/gb/gb-2-05/en).
+- [GB-5.04 · GROUP BY](/lab/youtube/gb/gb-5-04/en): daily aggregation; [GB-7.05 · Atomic](/lab/youtube/gb/gb-7-05/en): atomic counter reads.
+
+[Course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-05-prefix-sum): `go-backend-uz/lessons/dsa-b-05-prefix-sum`. Run commands there; `cd` changes the folder. This is a multi-file module; the histogram example has its own `go.mod`. Linux benchmarks need `taskset`.
+
+```bash
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4 GOMAXPROCS=1
+export PATH="$(go env GOPATH)/bin:$PATH"
+```
+
+`GOTOOLCHAIN` selects the Go version; `CGO_ENABLED=0` needs no C compiler. `GOMAXPROCS=1` limits simultaneous Go execution to one processor. `PATH` adds the `benchstat` directory from the earlier lesson. The results below were rerun in this environment:
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+**Recall DSA-B.01:** you need the number of occurrences of a key. What should the map value hold? **A)** `bool` · **B)** an `int` count · **C)** only the last index.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The same sum can occur at several boundaries. Each boundary can start a separate range.
+
+</details>
+
+## 303: start with a repeated scan
+
+Here is [LeetCode 303](https://leetcode.com/problems/range-sum-query-immutable/) in our own words. `nums` is supplied once and stays unchanged. `Constructor` prepares it. `SumRange(left, right)` returns the sum including both indices. Our example: `[4, -2, 6, 5, 3]`, `[1, 3]` → `-2+6+5=9`.
+
+Original limits: n and q up to 10⁴, each absolute value up to 10⁵. Here n counts elements and q counts queries. The simple brute force solution is in `prefix.go`:
+
+```go
+func sumBrute(nums []int, left, right int) int {
+	sum := 0
+	for i := left; i <= right; i++ {
+		sum += nums[i]
+	}
+	return sum
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–2 | `sumBrute`, `sum := 0` | accepts a slice and two indices; starts one query sum |
+| 3–5 | `i <= right`, `sum += nums[i]` | includes the right day; `i++` advances the index |
+| 6–7 | `return sum` | returns this query sum |
+
+One full-range query performs n additions. q queries require n·q additions: O(n·q). Short ranges do less work; 100 million describes maximum-size full scans.
+
+**Predict:** both n and q double. Growth? **A)** ×2 · **B)** ×4 · **C)** ×8.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `(2n)·(2q)=4nq`. ×2 doubles only one dimension; ×8 needs a third growing factor.
+
+</details>
+
+## Prefix sum: boundaries between elements
+
+To avoid recounting, store a **prefix sum**: `p[i]` is the sum of the first i elements. `p[0]=0` is the empty part before the first element. n elements have n+1 boundaries.
+
+| Boundary i | New number | `p[i]` | Included indices |
+|---|---|---|---|
+| 0 | — | 0 | empty |
+| 1 | 4 | 4 | 0 |
+| 2 | -2 | 2 | 0…1 |
+| 3 | 6 | 8 | 0…2 |
+| 4 | 5 | 13 | 0…3 |
+| 5 | 3 | 16 | 0…4 |
+
+```go
+type NumArray struct{ p []int }
+
+func Constructor(nums []int) NumArray {
+	p := make([]int, len(nums)+1)
+	for i, x := range nums {
+		p[i+1] = p[i] + x
+	}
+	return NumArray{p: p}
+}
+
+func (a *NumArray) SumRange(left int, right int) int {
+	return a.p[right+1] - a.p[left]
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1 | `NumArray`, `p []int` | a struct stores the computed sums |
+| 3–4 | `Constructor`, `make` | allocates a new zero-valued slice of length n+1 |
+| 5–7 | `for i, x := range nums` | `i` is the index, `x` the daily value; `p[i+1]=p[i]+x` builds the next boundary |
+| 8–9 | `NumArray{p: p}` | field name on the left, computed slice on the right |
+| 11–13 | `(a *NumArray)`, `a.p` | `a` is the pointer receiver; the method subtracts two stored sums |
+
+Each step preserves the rule: add `nums[i]` to the sum of the first i numbers to obtain the sum of the first i+1 numbers. For `[left,right]`, subtract the shared beginning: `p[right+1]-p[left]`. The same formula works when `left=0`.
+
+**Predict:** which formula gives `SumRange(1,3)`? **A)** `p[3]-p[1]` · **B)** `p[4]-p[1]` · **C)** `p[4]-p[2]`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `13-4=9`. A omits the final element 5 and gives 4. C also omits the left element -2 and gives 11.
+
+</details>
+
+```console
+$ go run ./_video/demo 303
+p = [0 4 2 8 13 16]
+SumRange(1, 3) = 9
+```
+
+Construction takes n additions; q queries take q subtractions: O(n+q) overall. One query on a prepared prefix is O(1): two reads and one subtraction. Memory is O(n). Changing a day invalidates later stored sums; this solution rebuilds the prefix.
+
+## Measurement: preprocessing is included
+
+Measure the entire set of queries, a batch, rather than one operation. q=n; every query is `[0,n-1]`. Here is the complete `bench_test.go`:
+
+```go filename="bench_test.go" showLineNumbers
+package dsa
+
+import (
+	"fmt"
+	"testing"
+)
+
+func BenchmarkRange(b *testing.B) {
+	for _, n := range []int{64, 128, 256, 512, 1024, 2048, 4096, 10000} {
+		nums := make([]int, n)
+		queries := make([][2]int, n)
+		for i := range nums {
+			nums[i] = i%11 - 5
+			queries[i] = [2]int{0, n - 1}
+		}
+		for _, impl := range []string{"brute", "prefix"} {
+			b.Run(fmt.Sprintf("n=%d/impl=%s", n, impl), func(b *testing.B) {
+				for b.Loop() {
+					RangeBatch(nums, queries, impl == "prefix")
+				}
+			})
+		}
+	}
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–6 | `package`, imports | tests this module; `fmt` names cases and `testing` runs benchmarks |
+| 8–9 | `BenchmarkRange`, n list | seven doubling sizes and the 10000 boundary |
+| 10–15 | `make`, `%11`, `[2]int` | prepares input and full ranges outside timing; `%` gives the remainder |
+| 16–17 | `impl`, `b.Run`, `Sprintf` | names the two implementations separately; `%d` is a number, `%s` a string |
+| 18–24 | `b.Loop`, `RangeBatch` | one entire batch per iteration; prefix allocation and construction are timed |
+
+`RangeBatch` adds each query answer to `total`; its complete code appears below. The n+q model counts prefix construction and range subtractions. Answer accumulation, indexing, and loop work also execute; Big O stays the same.
+
+**Predict:** n and q both double. How does n+q grow? **A)** ×4 · **B)** ×2 · **C)** ×1.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `2n+2q=2(n+q)`. This is the exact ratio of the selected operations. Timing ratios can differ because of cache, clock frequency, and background load.
+
+</details>
+
+On 2026-12-03 I ran `bash olchov.sh 4` in a separate copy of the course folder. The script overwrites `natija/` files. CPU4 is P-core2, with sibling logical processor CPU5. Another benchmark was on CPU2; no benchmark pinned to CPU4 was found during inspection. This does not reserve the core exclusively.
+
+Intel i5-12450H, Linux amd64, Go1.27.4, `GOMAXPROCS=1`. One-minute load rose from 3.23 to 4.14; the render queue stayed active in every round. Implementations were interleaved: 10 samples, `-count 1`, `-test.benchtime 300ms`, `-test.benchmem`. `taskset -c 4` selects logical CPU4. `bigo/` additionally measures both variants with 60ms.
+
+```console
+$ bash olchov.sh 4
+round 1 complete
+round 2 complete
+round 3 complete
+round 4 complete
+round 5 complete
+round 6 complete
+round 7 complete
+round 8 complete
+round 9 complete
+round 10 complete
+```
+
+The video CPU2 measurements are quoted from saved data, not presented as a fresh run. My CPU4 medians appear alongside them, all in µs/batch:
+
+| n=q | Video: scan | Video: prefix | Rerun: scan | Rerun: prefix |
+|---|---|---|---|---|
+| 64 | 1.542 | 0.199 | 1.503 | 0.251 |
+| 128 | 5.076 | 0.371 | 5.965 | 0.489 |
+| 256 | 17.805 | 0.724 | 24.926 | 0.919 |
+| 512 | 68.603 | 1.385 | 90.639 | 1.821 |
+| 1024 | 256.414 | 2.640 | 350.760 | 3.445 |
+| 2048 | 1029.961 | 5.524 | 1367.017 | 6.945 |
+| 4096 | 4104.865 | 11.640 | 5331.829 | 15.011 |
+| 10000 | 24034.685 | 28.081 | 31681.071 | 35.196 |
+
+I applied `benchstat` to my new raw file. `-col /impl` separates implementation columns; `-filter` keeps only timing:
+
+```console
+$ benchstat -filter '.unit:sec/op' -col /impl natija/bench.txt
+goos: linux
+goarch: amd64
+pkg: dsa
+cpu: 12th Gen Intel(R) Core(TM) i5-12450H
+              │      brute       │                prefix                │
+              │      sec/op      │    sec/op     vs base                │
+Range/n=64        1503.5n ± 128%   250.9n ± 34%  -83.31% (p=0.000 n=10)
+Range/n=128       5964.5n ±  83%   489.3n ± 29%  -91.80% (p=0.000 n=10)
+Range/n=256      24926.0n ±  56%   919.3n ± 29%  -96.31% (p=0.000 n=10)
+Range/n=512       90.639µ ±  72%   1.821µ ± 40%  -97.99% (p=0.000 n=10)
+Range/n=1024     350.760µ ±  79%   3.445µ ± 42%  -99.02% (p=0.000 n=10)
+Range/n=2048    1367.017µ ±  91%   6.945µ ± 38%  -99.49% (p=0.000 n=10)
+Range/n=4096     5331.83µ ±  97%   15.01µ ± 39%  -99.72% (p=0.000 n=10)
+Range/n=10000   31681.07µ ± 103%   35.20µ ± 24%  -99.89% (p=0.000 n=10)
+geomean            189.2µ          2.672µ        -98.59%
+```
+
+`±` is the median’s 95% confidence interval, not the minimum and maximum. At 4096 the video has ±6%/±3%; mine has ±97%/±39%. `p=0.000` is a rounded p-value, not an exact zero. Noise is substantial: do not treat the exact speed ratio as universal. Operation counts give exact ×4 and ×2 growth.
+
+Memory matched in both runs: scan has 0 allocations, prefix has 1 per batch. At 4096, prefix allocates 40960 bytes; its logical `(4096+1)*8=32776` bytes are smaller because of allocator rounding. On this amd64 machine `int` is 8 bytes. Input uses 32768 bytes; query pairs use 65536. A small input alone does not mean the complete working set fits in cache.
+
+## 560: how often did this prefix occur?
+
+In our own words, [LeetCode 560](https://leetcode.com/problems/subarray-sum-equals-k/): how many nonempty contiguous ranges in `nums` sum to k? n≤20000; elements are -1000…1000 and k is -10⁷…10⁷. Our `[4,-4,4]`, k=4 has `[0,0]`, `[2,2]`, and `[0,2]`.
+
+```go
+func subarrayBrute(nums []int, k int) int {
+	count := 0
+	for left := range nums {
+		sum := 0
+		for right := left; right < len(nums); right++ {
+			sum += nums[right]
+			if sum == k {
+				count++
+			}
+		}
+	}
+	return count
+}
+```
+
+Lines 1–2 start the answer count. Lines 3–4 reset the sum for each left index. Lines 5–6 extend the right index and add the next number. Lines 7–9 count matches; 10–13 close the loops and return. This independent oracle lives in `prefix.go` and is used by tests. There are `n(n+1)/2` ranges: O(n²).
+
+From the earlier formula, `current - earlier = k`, so `earlier = sum-k`. Each current boundary needs the number of earlier occurrences of that sum. **Prefix frequency** maps a sum to its boundary count; one index or `bool` loses repeated occurrences.
+
+```go
+func subarraySum(nums []int, k int) int {
+	freq := map[int]int{0: 1}
+	sum, count := 0, 0
+	for _, x := range nums {
+		sum += x
+		count += freq[sum-k]
+		freq[sum]++
+	}
+	return count
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–3 | `freq := map[int]int{0: 1}` | the empty prefix occurred once; `sum` is current, `count` is the answer |
+| 4–5 | `for _, x`, `sum += x` | the index is unused; obtains the new boundary sum |
+| 6 | `count += freq[sum-k]` | adds matching earlier boundaries; a missing key contributes 0 |
+| 7–10 | `freq[sum]++`, `return` | then records the current boundary and finally returns the answer |
+
+| Step | `sum` | Earlier `freq[sum-4]` | `count` | After insertion |
+|---|---|---|---|---|
+| start | 0 | — | 0 | `{0:1}` |
+| x=4 | 4 | 1 | 1 | `{0:1,4:1}` |
+| x=-4 | 0 | 0 | 1 | `{0:2,4:1}` |
+| x=4 | 4 | 2 | 3 | `{0:2,4:2}` |
+
+This table shows map contents, not a guaranteed print order.
+
+**Predict:** if you keep only one index, how many matching earlier boundaries are lost at the final 4? **A)** 0 · **B)** 1 · **C)** 2.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Two earlier boundaries have sum zero. One index gives one range instead of two on the last step; the correct total is 3.
+
+</details>
+
+```console
+$ go run ./_video/demo 560
+[4 -4 4], k=4: 3
+```
+
+**Mid-lesson question:** k=0; what gets counted if `freq[sum]++` runs before lookup? **A)** nothing · **B)** the current boundary itself · **C)** only negative elements.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Subtracting a boundary from itself gives an empty range. With two zeros, each element adds one false answer. This broken fragment comes from `demo.go`:
+
+</details>
+
+```go
+freq := map[int]int{0: 1}
+sum, count := 0, 0
+for _, x := range []int{0, 0} {
+	sum += x
+	freq[sum]++
+	count += freq[sum]
+}
+```
+
+```console
+$ go run ./_video/demo mistake
+avval yozish: 5
+avval qidirish: 3
+```
+
+`avval yozish` means “insert first”: 2+3=5. `avval qidirish` means “query first”: 1+2=3. This is a wrong result, not a compile error. Fix it by swapping lines 5 and 6. Removing `freq[0]=1` also loses ranges starting at index 0.
+
+The fast solution performs three logical map operations per element: lookup, count read, and write. Internal hash probes are not counted. Under the average constant hash-cost assumption from DSA-B.01, time is O(n) and memory O(n). Negatives preserve the equation. They can decrease the sum, so a range-moving rule based only on increasing sums does not apply.
+
+## 238: left prefix × right suffix
+
+In our own words, [LeetCode 238](https://leetcode.com/problems/product-of-array-except-self/): for each i, return the product of every other element. Use O(n) time without division. n=2…100000, values -30…30; prefix products, suffix products, and answers fit signed 32 bits. Our `[3,0,-2,4]` → `[0,-24,0,0]` example was rerun through `TestProduct`.
+
+```go
+func productBrute(nums []int) []int {
+	out := make([]int, len(nums))
+	for i := range nums {
+		out[i] = 1
+		for j, x := range nums {
+			if i != j {
+				out[i] *= x
+			}
+		}
+	}
+	return out
+}
+```
+
+Lines 1–2 create the output slice `out`. Lines 3–4 start each answer at 1. Lines 5–8 multiply elements with `j != i`; `*=` assigns the product. Lines 9–11 return the result. Each answer uses n−1 multiplications: `n(n−1)` overall, O(n²).
+
+Store a product at the boundary instead of a sum. The empty product is 1; starting at zero would erase all answers. The left pass stores only elements before i. A **suffix** is the remaining right part through the end; reverse traversal gives its product.
+
+```go
+func productExceptSelf(nums []int) []int {
+	out := make([]int, len(nums))
+	left := 1
+	for i, x := range nums {
+		out[i] = left
+		left *= x
+	}
+	right := 1
+	for i := len(nums) - 1; i >= 0; i-- {
+		out[i] *= right
+		right *= nums[i]
+	}
+	return out
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–3 | `out`, `left := 1` | output and left product |
+| 4–7 | first `out[i] = left`, then `left *= x` | excludes the current element from its own answer |
+| 8–9 | `right := 1`, `i--` | the empty right part is 1; the index decreases from the end |
+| 10 | `out[i] *= right` | combines the left and right parts |
+| 11–14 | `right *= nums[i]`, `return` | the current element serves the next left index; returns output |
+
+| i | `nums[i]` | Left product | Right product | `out[i]` |
+|---|---|---|---|---|
+| 0 | 3 | 1 | 0 | 0 |
+| 1 | 0 | 3 | -8 | -24 |
+| 2 | -2 | 0 | 4 | 0 |
+| 3 | 4 | 0 | 1 | 0 |
+
+**Predict:** now use `[3,0,-2,0]`. What is `out[1]`? **A)** -24 · **B)** 0 · **C)** division error.
+
+<details>
+<summary>Answer</summary>
+
+**B.** At least one zero remains outside every index. A belongs to the earlier one-zero example; this code performs no division.
+
+</details>
+
+```console
+$ go run ./_video/demo 238
+[3 0 -2 0] -> [0 0 0 0]
+```
+
+The first pass performs n multiplications; the second performs 2n: 3n overall, O(n). Besides output slice `out`, the algorithm stores two scalar aggregates, `left` and `right`. Extra memory is O(1); the output itself is O(n). The original problem excludes output from extra space. Our empty and singleton tests extend its contract: empty → empty, one element → `[1]`.
+
+I also checked allocations with a fresh run. `AllocsPerRun` executes the function 20 times on prepared input; a global slice keeps the result alive. **Predict:** allocations at each size from 64 to 4096? **A)** 0 · **B)** 1 · **C)** 3.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Only the output slice is allocated. This does not make output memory zero; `left` and `right` are not separate slices.
+
+</details>
+
+```console
+$ go test -run TestProductStorage -v -count=1 .
+=== RUN   TestProductStorage
+    storage_test.go:15: n=64: 1 ajratish (chiqish sliceʼi)
+    storage_test.go:15: n=128: 1 ajratish (chiqish sliceʼi)
+    storage_test.go:15: n=256: 1 ajratish (chiqish sliceʼi)
+    storage_test.go:15: n=512: 1 ajratish (chiqish sliceʼi)
+    storage_test.go:15: n=1024: 1 ajratish (chiqish sliceʼi)
+    storage_test.go:15: n=2048: 1 ajratish (chiqish sliceʼi)
+    storage_test.go:15: n=4096: 1 ajratish (chiqish sliceʼi)
+--- PASS: TestProductStorage (0.00s)
+PASS
+ok  	dsa	0.006s
+```
+
+## Difference array: quota changes at boundaries
+
+Now add Delta to ranges of days. Values are needed only after all updates. A **difference array** stores each value’s change from the previous one. For `[Left,Right]`, start the effect at `Left` and cancel it at `Right+1`. One cumulative pass reconstructs the values.
+
+```go filename="quota.go" showLineNumbers
+package dsa
+
+// Update Left va Right kunlarida ham amal qiladi. Delta manfiy ham boʻlishi mumkin.
+type Update struct {
+	Left, Right int
+	Delta       int64
+}
+
+// ApplyQuota har update uchun ikki chegara, keyin bitta prefix scan.
+func ApplyQuota(n int, updates []Update) []int64 {
+	diff := make([]int64, n+1)
+	for _, u := range updates {
+		diff[u.Left] += u.Delta
+		diff[u.Right+1] -= u.Delta
+	}
+	out := make([]int64, n)
+	var sum int64
+	for i := range out {
+		sum += diff[i]
+		out[i] = sum
+	}
+	return out
+}
+
+// FirstOverQuota — VAZIFA, TASK.md: yakuniy kvota limitʼdan oshgan birinchi kun.
+// Hech biri oshmasa -1. updates oʻzgarmasin.
+func FirstOverQuota(n int, updates []Update, limit int64) int {
+	return -1
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–7 | `Update` | `Left`, `Right` are `int` indices; `Delta` is an `int64` change |
+| 9–11 | `ApplyQuota`, `make` | n days and an updates slice; n+1 differences leave room for the final cancellation |
+| 12–15 | `u`, `+=`, `-=` | `u` is one update; start its effect and cancel on the following day |
+| 16–17 | `out`, `var sum int64` | output for n days; the initial sum is 0 |
+| 18–23 | `sum += diff[i]` | writes the accumulated sum as each daily value and returns the slice |
+| 25–29 | `FirstOverQuota` | homework starter; currently always -1 |
+
+Example: n=5. Add 7 to `[1,3]` and -2 to `[2,4]`. This table shows the initially zero `diff` after both updates:
+
+| Index | Event | `diff[i]` | Reconstructed quota |
+|---|---|---|---|
+| 0 | none | 0 | 0 |
+| 1 | +7 starts | 7 | 7 |
+| 2 | -2 starts | -2 | 5 |
+| 3 | none | 0 | 5 |
+| 4 | +7 is cancelled | -7 | -2 |
+| 5 | -2 is cancelled | 2 | outside output |
+
+**Predict:** where does the second update’s -2 effect end? **A)** `diff[4]` · **B)** `diff[5]` · **C)** no cancellation is needed.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Day 4 is included; boundary 5 is the next day. A excludes the final day. C does not record the end of the effect in the general model.
+
+</details>
+
+```console
+$ go run ./_video/demo quota
+diff = [0 7 -2 0 -7 2]
+quota = [0 7 5 5 -2]
+```
+
+This demo accumulates predefined differences. General `ApplyQuota` constructs differences from `updates`; the tests below compare it with an independent nested-loop oracle. q updates need 2q boundary operations and n daily additions: O(n+q). Memory is O(n). Queries between updates are outside this batch contract.
+
+## bozor: daily revenue and the complete module code
+
+`GROUP BY` + `SUM` from GB-5.04 aggregate orders by day. This grouped aggregate is a **rollup**. Define the business-day boundary and time zone first. Use zero for days without sales; refunds may contribute negative revenue. Then build a prefix over ordered days.
+
+`RevenuePrefix(days []int64)` accumulates money in tiyin. The test for `[5000000000,-1000000000,7000000000]` checks 6000000000 tiyin for the final two days. Rebuild the prefix if the reporting period’s daily values change. Every required sum must fit `int64`. This function does not check overflow; Go does not automatically report integer overflow.
+
+Below is the complete `prefix.go`, exactly as in the course. This is a `package dsa` library; do not run it as `go run prefix.go`. `_video/demo` imports this module.
+
+```go filename="prefix.go" showLineNumbers
+// Package dsa immutable oraliq hisoblari va batch kvota oʻzgarishlari.
+package dsa
+
+// NumArray LeetCode 303: p[i] — nums[:i] yigʻindisi.
+type NumArray struct{ p []int }
+
+func Constructor(nums []int) NumArray {
+	p := make([]int, len(nums)+1)
+	for i, x := range nums {
+		p[i+1] = p[i] + x
+	}
+	return NumArray{p: p}
+}
+
+// SumRange ikki chegara ham kiradigan [left, right] yigʻindisi.
+// Shart: 0 <= left <= right < boshlangʻich nums uzunligi.
+func (a *NumArray) SumRange(left int, right int) int {
+	return a.p[right+1] - a.p[left]
+}
+
+func sumBrute(nums []int, left, right int) int {
+	sum := 0
+	for i := left; i <= right; i++ {
+		sum += nums[i]
+	}
+	return sum
+}
+
+// subarraySum LeetCode 560: boʻsh boʻlmagan, ketma-ket oraliqlar soni.
+func subarraySum(nums []int, k int) int {
+	freq := map[int]int{0: 1}
+	sum, count := 0, 0
+	for _, x := range nums {
+		sum += x
+		count += freq[sum-k]
+		freq[sum]++
+	}
+	return count
+}
+
+func subarrayBrute(nums []int, k int) int {
+	count := 0
+	for left := range nums {
+		sum := 0
+		for right := left; right < len(nums); right++ {
+			sum += nums[right]
+			if sum == k {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// productExceptSelf LeetCode 238: boʻlishsiz, natija sliceʼi va ikki skalyar.
+func productExceptSelf(nums []int) []int {
+	out := make([]int, len(nums))
+	left := 1
+	for i, x := range nums {
+		out[i] = left
+		left *= x
+	}
+	right := 1
+	for i := len(nums) - 1; i >= 0; i-- {
+		out[i] *= right
+		right *= nums[i]
+	}
+	return out
+}
+
+func productBrute(nums []int) []int {
+	out := make([]int, len(nums))
+	for i := range nums {
+		out[i] = 1
+		for j, x := range nums {
+			if i != j {
+				out[i] *= x
+			}
+		}
+	}
+	return out
+}
+
+// RevenuePrefix bozor tushumi: int64, tiyin; kunlar oldindan tartiblangan.
+func RevenuePrefix(days []int64) []int64 {
+	p := make([]int64, len(days)+1)
+	for i, x := range days {
+		p[i+1] = p[i] + x
+	}
+	return p
+}
+
+// RangeBatch q ta soʻrovni prefix qurilishini ham qoʻshib bajaradi.
+func RangeBatch(nums []int, queries [][2]int, prefix bool) int {
+	total := 0
+	if prefix {
+		a := Constructor(nums)
+		for _, q := range queries {
+			total += a.SumRange(q[0], q[1])
+		}
+	} else {
+		for _, q := range queries {
+			total += sumBrute(nums, q[0], q[1])
+		}
+	}
+	return total
+}
+```
+
+In lines 84–91 of `RevenuePrefix`, `days` holds ordered days and `p` holds n+1 `int64` sums. Line 86 allocates, lines 87–89 accumulate, and lines 90–91 return the result.
+
+Earlier sections explained the lines of `Constructor`, `SumRange`, three oracles, and two fast functions. `RevenuePrefix` applies the same n+1-boundary formula to `int64`. New parts of `RangeBatch`:
+
+| Code | What it does |
+|---|---|
+| 94 · `queries [][2]int` | each query is a two-index array; the outer collection is a slice |
+| 94–96 · `prefix bool`, `if prefix` | selects the fast version, otherwise repeated scanning |
+| 97 · `a := Constructor(nums)` | builds a prefix at the beginning of every batch |
+| 98–104 · `q[0]`, `q[1]` | left and right indices; here `q` is one pair |
+| 95,99,103–107 · `total += ...`, `return total` | accumulates answers and returns to the benchmark caller |
+
+## Prometheus: le buckets are cumulative
+
+A **classic histogram** counts observations under ordered upper bounds. `le` means less than or equal. A larger bound includes observations from smaller bounds. This is a cumulative prefix of separate groups. This section concerns classic histograms; it does not describe native histogram encoding.
+
+| Upper bound, seconds | Separate group count | Cumulative `le` count |
+|---|---|---|
+| 0.1 | 2: 0.05, 0.09 | 2 |
+| 0.3 | 1: 0.2 | 3 |
+| 1 | 1: 0.7 | 4 |
+| +Inf | 0 | 4 |
+
+[client_golang v1.23.2](https://github.com/prometheus/client_golang/blob/v1.23.2/prometheus/histogram.go#L809-L815) does this accumulation. This source excerpt omits result-writing code; it is not a standalone program:
+
+```go
+var cumCount uint64
+for i, upperBound := range h.upperBounds {
+	cumCount += atomic.LoadUint64(&coldCounts.buckets[i])
+	// … natijaga yozish …
+}
+```
+
+`cumCount` is the cumulative count; `uint64` is an unsigned 64-bit integer. `h.upperBounds` holds bounds; `i` is the index and `upperBound` the current bound. `coldCounts.buckets[i]` is a separate internal count. `&` gives its address; `atomic.LoadUint64` atomically reads that address. `+=` includes previous counts at every later bound. One atomic read does not make the entire algorithm atomic.
+
+The complete `_video/histogram/main.go` runs the real collector:
+
+```go filename="_video/histogram/main.go" showLineNumbers
+package main
+
+import (
+	"os"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/expfmt"
+)
+
+func main() {
+	h := prometheus.NewHistogram(prometheus.HistogramOpts{Name: "latency_seconds", Help: "Sinov latency.", Buckets: []float64{0.1, 0.3, 1}})
+	for _, v := range []float64{0.05, 0.09, 0.2, 0.7} {
+		h.Observe(v)
+	}
+	r := prometheus.NewRegistry()
+	r.MustRegister(h)
+	families, err := r.Gather()
+	if err != nil {
+		panic(err)
+	}
+	for _, f := range families {
+		if _, err := expfmt.MetricFamilyToText(os.Stdout, f); err != nil {
+			panic(err)
+		}
+	}
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–8 | imports | `os` provides output; `prometheus` provides the collector; `expfmt` formats metrics |
+| 10–11 | `NewHistogram`, `HistogramOpts` | sets the name, help text, and bounds in seconds |
+| 12–14 | `Observe` | records four durations |
+| 15–16 | `NewRegistry`, `MustRegister` | creates a separate registry and registers the metric |
+| 17–20 | `Gather`, `err`, `panic` | gathers metric families; a collection error stops execution |
+| 21–26 | `MetricFamilyToText`, `os.Stdout` | prints families; `_` discards the byte count, and a write error causes `panic` |
+
+**Predict:** `le=0.1` has count 2 and `le=0.3` has count 3. How many observations satisfy `0.1 < time ≤ 0.3`? **A)** 2 · **B)** 1 · **C)** 3.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `3-2=1`. A uses the lower bucket; C uses the entire upper cumulative bucket. Neither is the requested interval.
+
+</details>
+
+```console
+$ (cd _video/histogram && go run .)
+# HELP latency_seconds Sinov latency.
+# TYPE latency_seconds histogram
+latency_seconds_bucket{le="0.1"} 2
+latency_seconds_bucket{le="0.3"} 3
+latency_seconds_bucket{le="1"} 4
+latency_seconds_bucket{le="+Inf"} 4
+latency_seconds_sum 1.04
+latency_seconds_count 4
+```
+
+This is the complete output of a fresh run; the video shows only 5 selected lines of the saved file. `HELP` is help text and `TYPE` the metric type. `latency_seconds` is the latency metric name; `_bucket` is a count and `{le="..."}` the boundary label. `_sum=1.04` sums durations; `_count=4` counts observations. `+Inf` includes everything and equals `_count`. Do not add buckets: nested observations would be counted repeatedly.
+
+## Counting, doubling, and recognizing the approach
+
+All the algorithms are now familiar. Check their selected operation counts at the same sizes. **Predict:** n=q grows from 64 to 128. Growth of `scan-add` and `prefix-arith`? **A)** ×2/×2 · **B)** ×4/×2 · **C)** ×4/×4.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `nq` grows fourfold and `n+q` doubles. The instrumented program also compares fast and slow answers; it does not count hash cost or every machine instruction.
+
+</details>
+
+```console
+$ go run ./cmd/counts
+n scan-add prefix-arith sub-brute sub-map product-brute product-fast quota-brute quota-diff query-ops limit-checks
+64 4096 128 2080 192 4032 192 4096 192 3 64
+128 16384 256 8256 384 16256 384 16384 384 3 128
+256 65536 512 32896 768 65280 768 65536 768 3 256
+512 262144 1024 131328 1536 261632 1536 262144 1536 3 512
+1024 1048576 2048 524800 3072 1047552 3072 1048576 3072 3 1024
+2048 4194304 4096 2098176 6144 4192256 6144 4194304 6144 3 2048
+4096 16777216 8192 8390656 12288 16773120 12288 16777216 12288 3 4096
+10000 100000000 20000 50005000 30000 99990000 30000 100000000 30000 3 10000
+```
+
+| Column | What is counted |
+|---|---|
+| `n` | element, query, and quota-update counts are equal in this experiment |
+| `scan-add`, `prefix-arith` | 303: n·q additions and n+q construction/subtraction operations |
+| `sub-brute`, `sub-map` | 560: n(n+1)/2 additions and 3n logical map operations |
+| `product-brute`, `product-fast` | 238: n(n−1) and 3n multiplications |
+| `quota-brute`, `quota-diff` | quotas: n·q additions and 2q+n boundary/accumulation operations |
+| `query-ops` | two reads and one subtraction on a prepared prefix: 3 |
+| `limit-checks` | all final quotas equal limit; n comparisons when no day exceeds it |
+
+The command prints to stdout. `natija/counts.txt` is a saved copy; rewriting it requires explicit redirection.
+
+`bigo/` was copied from DSA-A.03. These separate reruns have 7 sizes and 6 doublings; they are not 10-sample medians. `ms` is rounded to three decimals; `0.000` does not mean zero time. `nisbat` means the ratio to the previous size:
+
+```console
+$ taskset -c 4 go run ./cmd/doubling -test.benchtime=60ms
+       n         ms  nisbat
+      64      0.003       -
+     128      0.011    3.10
+     256      0.039    3.67
+     512      0.146    3.75
+    1024      0.600    4.12
+    2048      2.488    4.14
+    4096      9.823    3.95
+```
+
+```console
+$ taskset -c 4 go run ./cmd/doubling -prefix -test.benchtime=60ms
+       n         ms  nisbat
+      64      0.000       -
+     128      0.001    1.90
+     256      0.001    1.89
+     512      0.002    1.94
+    1024      0.004    1.88
+    2048      0.008    1.84
+    4096      0.017    2.10
+```
+
+At larger n, scan grows about ×4 and prefix about ×2. This machine’s timing trend agrees with counting; one ratio does not prove Big O. `-prefix` selects the fast version; `-test.benchtime=60ms` reaches the benchmark through `testing.Init()`.
+
+| Requirement signal | Approach |
+|---|---|
+| immutable values, many range sums | prefix sum; n+q |
+| number of target-sum ranges, negatives allowed | earlier prefix frequency; average O(n) |
+| product excluding self, without division | left prefix × right suffix; O(n) |
+| many overlapping updates, only final values | difference array; n+q |
+| cumulative counts under ordered upper bounds | boundary differences rather than addition |
+
+## Common mistakes
+
+1. **`p[right]-p[left]`.** It omits the right element. The 303 example gives 4 instead of 9; use `p[right+1]-p[left]`. Allocate n+1 elements for the zero boundary.
+2. **Insert the current prefix first.** The two-zero demo produced 5 instead of 3. Query `freq[sum-k]` before `freq[sum]++`. The initial `{0:1}` is also needed.
+3. **Start a product at 0 or divide the total product.** The empty product is 1. Division cannot handle zeros generally; use left and right passes.
+4. **Cancel at `Right`.** This loses the final day. Cancel at `Right+1`; allocate n+1 elements.
+5. **Add cumulative buckets.** The same observation is counted again. For `(0.1,0.3]`, use `3-2=1`.
+6. **Treat a failing starter as a bug in the completed algorithm.** `ApplyQuota` is ready; `FirstOverQuota` is still unwritten.
+
+**Predict:** what does a full `go test` do now? **A)** all tests pass · **B)** `TestFirstOverQuota` fails · **C)** compilation fails.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The starter always returns -1. With n=1, one +7 update, and limit=6, the answer must be day 0.
+
+</details>
+
+```console
+$ go test -count=1 .
+--- FAIL: TestFirstOverQuota (0.00s)
+    tekshiruv_test.go:150: TASK.md: n=1, updates=[{0 0 7}], limit=6: birinchi oshgan kun 0 kutilgan, -1 qaytdi
+FAIL
+FAIL	dsa	0.013s
+FAIL
+```
+
+`tekshiruv_test.go:150` identifies the test file and failure line. `birinchi oshgan kun 0 kutilgan, -1 qaytdi` means “expected first exceeding day 0, got -1.” `FAIL` means the test failed. Fix the homework function in `quota.go`, not the reporting test file. This actual run took 0.013s; another run will differ.
+
+## Check yourself
+
+**1.** Why does an inclusive range need `right+1`?
+
+<details>
+<summary>Answer</summary>
+
+`p[i]` sums i numbers. Including the number at index `right` requires `right+1` numbers; subtract the earlier part with `p[left]`.
+
+</details>
+
+**2.** `[0,0]`, k=0: predict the correct answer. **A)** 2 · **B)** 3 · **C)** 5.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Two single-element ranges and one two-element range. The broken answer 5 also counts empty ranges.
+
+</details>
+
+**3.** From GB-1.03: why store bozor money as `int64` tiyin?
+
+<details>
+<summary>Answer</summary>
+
+The smallest monetary unit is an integer, avoiding fractional rounding. `int64` accommodates large sums, but is finite: values and intermediate sums must fit the type.
+
+</details>
+
+**4.** Why do two zeros make every answer 0, without requiring an auxiliary slice?
+
+<details>
+<summary>Answer</summary>
+
+At least one zero remains outside every i. The first pass stores the left product in output; the second multiplies it by the right product.
+
+</details>
+
+**5.** From DSA-A.07: why is it risky to run an oracle after a fast function on the same input if that function mutates it?
+
+<details>
+<summary>Answer</summary>
+
+The oracle may receive already-corrupted input. Compute the expected answer first or pass a separate copy; also check that updates were preserved.
+
+</details>
+
+## Homework
+
+🟢 Implement `FirstOverQuota(n int, updates []Update, limit int64) int` from [TASK.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-05-prefix-sum/TASK.md) in the [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-05-prefix-sum). `ApplyQuota` is already provided as the video solution. This new bozor task is our own variant, not LeetCode text.
+
+All n days start at zero. Return the earliest index whose quota **after all** updates strictly exceeds limit. Return -1 if none does or n=0. Preserve `updates` values and order. n≥0, limit≥0, indices are valid, and required intermediate and final sums fit `int64`. When n=0, updates is empty.
+
+For n=5 with `{1,3,7}` and `{2,4,-2}`, final quotas are `[0,7,5,5,-2]`. limit=6 returns 1; limit=7 returns -1. Inspect only the final state: a later negative update may cancel an earlier excess. The README specifies no other task levels.
+
+This `-run` selects exact completed-test names, excluding the homework stub; `-count=1` bypasses result caching:
+
+```console
+$ go test -run '^Test(Range|Subarray|Product|Quota)$' -count=1 .
+ok  	dsa	0.008s
+```
+
+After implementing the task, run `go test ./...` for all packages. Tests cover equality, the last day, overlaps, negative updates, large `int64` values, and 2000 fixed-seed inputs. An independent oracle computes the expected value first or uses isolated input. Passing functional tests does not prove complexity; the checker has no timing threshold.
+
+[Answers](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-05-prefix-sum/solution) are in a separate module. Try writing your solution before opening them.
+
+<details>
+<summary>Answer</summary>
+
+Provided `ApplyQuota` returns final daily values. Scan in index order and return `day` at the first `quota > limit`. `>=` is wrong: equality is not excess. If none matches, return -1. Construction costs O(n+q), the scan O(n), and the total O(n+q). `updates` stays unchanged. The new function from `solution/quota.go`:
+
+```go
+func FirstOverQuota(n int, updates []Update, limit int64) int {
+	for day, quota := range ApplyQuota(n, updates) {
+		if quota > limit {
+			return day
+		}
+	}
+	return -1
+}
+```
+
+Line 1 keeps the starter signature. Line 2 obtains quotas and iterates over `day`, `quota`. Lines 3–5 return the first strictly exceeding index. Lines 6–8 return -1 if none matches. I checked the solution module with a fresh run:
+
+```console
+$ (cd solution && go test -count=1 ./...)
+ok  	dsa	0.021s
+?   	dsa/stress	[no test files]
+```
+
+</details>
+
+Next DSA lesson: [DSA-A.04 · Amortized narx: `append` va hash jadval qanday oʻsadi](/lab/youtube/dsa#dsa-a-04).
+
+## Sources
+
+- [LeetCode 303](https://leetcode.com/problems/range-sum-query-immutable/), [560](https://leetcode.com/problems/subarray-sum-equals-k/), [238](https://leetcode.com/problems/product-of-array-except-self/): original contracts and limits; the restatements and examples above are ours.
+- [USACO: Prefix Sums](https://usaco.guide/silver/prefix-sums), [Difference Arrays](https://usaco.guide/silver/more-prefix-sums#difference-arrays): boundary formulas.
+- [Prometheus: Histograms and summaries](https://prometheus.io/docs/practices/histograms/), [Exposition formats](https://prometheus.io/docs/instrumenting/exposition_formats/): cumulative `le`, `_sum`, `_count`, `+Inf`.
+- [client_golang v1.23.2, histogram.go:809–815](https://github.com/prometheus/client_golang/blob/v1.23.2/prometheus/histogram.go#L809-L815): real prefix accumulation code.
+- [Go: atomic.LoadUint64](https://pkg.go.dev/sync/atomic#LoadUint64), [Go spec: Numeric types](https://go.dev/ref/spec#Numeric_types), [Integer overflow](https://go.dev/ref/spec#Integer_overflow): atomic reads and integer limits.
+- [Go: testing.B.Loop](https://go.dev/blog/testing-b-loop), [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat): measurement, medians, and confidence intervals.
+- [Course raw results](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-05-prefix-sum/natija), [JADVAL.md](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-05-prefix-sum/JADVAL.md): video data and approach-selection table.
+
+Results: `go1.27.4 linux/amd64`, 2026-12-03. Benchstat: `golang.org/x/perf v0.0.0-20261117185222-4febdb082b2c`. Video data and fresh measurements are identified separately; reanalyzing a saved file is not a new timing measurement.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-05-prefix-sum)
+
+---
+
+← Previous lesson: [DSA-B.04](/lab/youtube/dsa#dsa-b-04) · Next lesson: [DSA-B.06](/lab/youtube/dsa#dsa-b-06) → · [All lessons](/lab/youtube/dsa)
+
+</div>
