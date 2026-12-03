@@ -1,0 +1,1054 @@
+---
+title: "The RAM model and a real processor: how much the cache matters"
+date: "2026/12/01"
+description: "The same O(n) loop costs from 0.3 to over 100 ns per element depending on the order it walks memory. Measure it with a Go benchmark and solve LeetCode 867."
+tag: "youtube, dsa, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-01/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-01"
+    ru: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-01/ru"
+    en: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-01/en"
+    x-default: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-01"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/dsa/dsa-a-01) · [Русский](/lab/youtube/dsa/dsa-a-01/ru) · **English**  
+Lesson DSA-A.01 · [DSA + LeetCode (Go'da)](/lab/youtube/dsa#dsa-a-01) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-01-kesh)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Copying a 4096 × 4096 `int` table takes 17 milliseconds on this laptop. Transposing it, which turns rows into columns, takes more than 200 milliseconds. Both read and write 16 777 216 elements once each, and the Big O is the same: O(n²). Where does the difference come from?
+
+**One idea:** Big O counts operations. The cost of one operation is set by the memory levels (L1 → L2 → L3 → main memory), and the **access order** decides which level answers. In a sequential walk, one cache line brings eight `int64`. In a shuffled walk, every read needs a new line. In a chain, every read waits for the previous one. In a two-dimensional table, walking along a row is sequential, and walking down a column jumps to a different array at every step.
+
+After this lesson you will:
+
+- predict the cost of a loop from the order it walks memory, and check it with a Go benchmark;
+- read the L1, L2, L3 and main memory boundaries from an `ns/element` table;
+- explain how `[][]int` lies in memory and why both loop orders of a transpose are slow;
+- write LeetCode 867 for any m×n table (🟡 with blocking).
+
+| Word | Plain meaning | English term |
+|---|---|---|
+| cache hierarchy and cache line | the L1, L2, L3 caches inside the processor and the main memory below them; data enters the cache in 64-byte pieces | cache hierarchy, **cache line** |
+| access order | the order in which a loop reads memory: sequential, shuffled or as a chain | access order (sequential, shuffled, dependent chain) |
+| table in memory | `[][]int`: a slice of row headers and a separate array for each row | 2-D slice layout |
+
+Helper words — **prefetcher**, **TLB**, **transpose** — are explained where they first appear.
+
+## Before you start
+
+- [DSA-A.03 · Big O and doubling](/lab/youtube/dsa/dsa-a-03/en): the ratio `T(2n)/T(n)`, the `O(n)` and `O(n²)` notation, `2^k`.
+- [DSA-A.02 · Two Sum and the first benchmark](/lab/youtube/dsa/dsa-a-02/en): `b.Loop`, `b.Run`, `-bench`, `-run '^$'`, `-count`, `benchstat`, median, `taskset`.
+- [GB-2.01 · Slice](/lab/youtube/gb/gb-2-01/en): the slice header, elements in one array, `make`.
+- [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/en) and [GB-2.04 · Pointer](/lab/youtube/gb/gb-2-04/en): `type … struct`, `&`, `*T`.
+- [GB-1.03 · Integers](/lab/youtube/gb/gb-1-03/en): `int64`, `int32`, `int64(0)`. [GB-1.06 · for](/lab/youtube/gb/gb-1-06/en): the three-clause `for`, `range`.
+- [GB-4.02 · HTTP client](/lab/youtube/gb/gb-4-02/en): `1 << 20` (bit shift). [GB-5.02 · Postgres and psql](/lab/youtube/gb/gb-5-02/en): `<` feeds a file to a program's input.
+- [GB-1.07 · Function and error](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · First test](/lab/youtube/gb/gb-1-08/en), [GB-1.04 · Format](/lab/youtube/gb/gb-1-04/en): function and parameter, `go test`, `fmt.Sprintf`.
+
+The code does not run in the Go Playground: it needs its own `go.mod`, several packages, `taskset` and Linux. [The course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-01-kesh) is `lessons/dsa-a-01-kesh` (`go.mod`: `module dsa`, `go 1.27`). Run the commands in that folder:
+
+```bash
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4
+go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
+```
+
+With `CGO_ENABLED=0` no C compiler is needed. `GOTOOLCHAIN` selects the Go version. `benchstat` is the same version as in DSA-A.02. `go install` puts it in `$(go env GOPATH)/bin`: if that folder is not in your `PATH`, write the full path instead of `benchstat`. If you are not on Linux, `go run ./jadval -kesh` does not work: give the caches by hand with `-l1 48K -l2 1280K -l3 12M`.
+
+**An honest note on measurements.** The large tables on this page come from the course folder's `natija/` directory: `./olchov.sh` measured 10 rounds on 2026-12-01 in 23 minutes (`taskset -c 2`, a P-core), while the video render queue and other benchmarks were running on the machine (load from 13 down to 3.7). So each number is a **median**. The `go run ./jadval …` commands recompute those saved files: they are not a new measurement. I also took my own short spot check (`taskset -c 4`, 3 samples per size, load from 4 to 11). The absolute nanoseconds came out different, and the ratios are almost the same:
+
+| Ratio | Saved measurement (10 medians) | My spot check (3 medians) |
+|---|---|---|
+| shuffled ÷ sequential, 2^24 elements | 16 | ≈ 15 |
+| chain ÷ shuffled, 2^24 elements | 13 | ≈ 13 |
+| chain ÷ sequential, 2^24 elements | 200 | ≈ 200 |
+| by rows ÷ copy, n = 4096 | 13 | ≈ 12.5 |
+| by rows ÷ by columns, n = 256 | 2.8 | ≈ 2.7 |
+| every 8th element, 2^12 elements: how many times faster | 7.6 | ≈ 8 |
+| every 8th element, 2^24 elements: how many times faster | 1.6 | ≈ 1.8 |
+| by rows ÷ 8×8 blocks, n = 4096 | 5.6 | ≈ 4.5 |
+
+Your numbers will differ. The shape and the ratios should look similar.
+
+**Recall.** From DSA-A.03: if n doubles, what is `T(2n) / T(n)` close to for linear code?
+
+**A)** 1 · **B)** 2 · **C)** 4
+
+<details>
+<summary>Answer</summary>
+
+**B.** In linear code the work grows with n, so when n doubles the time roughly doubles too. In quadratic code the ratio is 4. In DSA-A.03 the ratio for the map solution rose above 2 at large n (mean 2.22 for n ≥ 262 144); today we measure such a jump in a plain loop.
+
+</details>
+
+## The problem: Transpose Matrix (LeetCode 867)
+
+Original problem: [LeetCode 867. Transpose Matrix](https://leetcode.com/problems/transpose-matrix/) (free). Below it is restated in our own words with our own example.
+
+In a sales table, each row is one product, each column is one day, and the value is the number of units sold. The report is needed by day. From a table with `m` rows and `n` columns we build a table with `n` rows and `m` columns. This is the **transpose**: the number in row `i`, column `j` moves to row `j`, column `i`.
+
+```go
+savdo := [][]int{
+	{5, 0, 2}, // olma: 1-, 2-, 3-kun
+	{1, 4, 0}, // non
+}
+// transpose(savdo): 3 kun × 2 mahsulot
+// [[5 1] [0 4] [2 0]]
+```
+
+Here `savdo` means "sales", `olma` "apple", `non` "bread", `kun` "day", `mahsulot` "product".
+
+| Line | Code | What it does |
+|---|---|---|
+| 1 | `savdo := [][]int{` | `[][]int` is a slice of slices: the outer slice holds the rows, each row is its own `[]int` |
+| 2 | `{5, 0, 2}, // olma: …` | the first row: apple, 5, 0 and 2 units over 3 days |
+| 3 | `{1, 4, 0}, // non` | the second row: bread |
+| 5–6 | `// transpose(savdo): …` | the result in a comment: 3 rows (days), each with 2 numbers (products) |
+
+| savdo (2 products × 3 days) | day 1 | day 2 | day 3 |
+|---|---|---|---|
+| olma | 5 | 0 | 2 |
+| non | 1 | 4 | 0 |
+
+| transpose(savdo) (3 days × 2 products) | olma | non |
+|---|---|---|
+| day 1 | 5 | 1 |
+| day 2 | 0 | 4 |
+| day 3 | 2 | 0 |
+
+**Constraints.** In the original problem `m` and `n` go up to 1000, and the number of elements `m·n` up to 10⁵ ([original problem](https://leetcode.com/problems/transpose-matrix/)). Every element must be written once, so nothing is faster than O(m·n). The choice of algorithm is over: the only choice left is the **loop order**.
+
+10⁵ `int` values are 800 kilobytes (10⁵ × 8 bytes). We also measure a 4096 × 4096 table: 4096² × 8 bytes = 128 MiB. In the video, `qatorlab` and `ustunlab` work only on a square (n×n) table with a ready result table; in the homework you create the result yourself for any m×n table.
+
+## What the RAM model leaves out
+
+Big O analysis rests on the **RAM model** (random-access machine) from the Cormen textbook. In this model every simple operation, including a memory read, takes constant time. The book itself says the model does not account for the cache, the fast memory inside the processor (CLRS 3e, §2.2). Today we measure exactly that.
+
+## Cache levels and the cache line
+
+In a real processor, memory comes in levels. Each core has a small, fastest **L1**. Then a larger **L2**, and an **L3** shared by all cores. At the bottom is main memory (**DRAM**). Data enters the cache in 64-byte pieces: this is the **cache line**.
+
+```text
+core ─► L1   inside the core, smallest and fastest
+        │
+        ▼
+        L2   larger, slower
+        │
+        ▼
+        L3   shared by all cores
+        │
+        ▼
+        main memory (DRAM)   largest, slowest
+
+cache line = 64 bytes = 8 int64 values
+```
+
+The `jadval/` program from the course reads the sizes on this laptop from Linux's `/sys` folder. `go run ./jadval` runs it, and the `-kesh` flag prints only the caches:
+
+```console
+$ go run ./jadval -kesh
+12th Gen Intel(R) Core(TM) i5-12450H
+cpu2 (P): L1d 48K · L2 1280K · L3 12M · cache line 64 bayt
+cpu8 (E): L1d 32K · L2 2M · L3 12M · cache line 64 bayt
+```
+
+The first line is the processor name. `cpu2 (P)` is a performance core: `L1d` (d for data, the data cache) 48 kilobytes, `L2` 1280 kilobytes, `L3` 12 megabytes, cache line 64 bytes. `cpu8 (E)` is an efficiency core with different caches. We pin every measurement to one P-core, `cpu2`.
+
+## Experiment: one job, three orders
+
+The experiment is in the `kesh` package. `s` is an `int64` slice holding `n` numbers. One O(n) job: add all numbers into `sum`. Only the order of walking memory differs. The names `Ketma`, `Aralash`, `Zanjir` mean "sequential", "shuffled", "chain".
+
+```go filename="kesh/kesh.go" showLineNumbers
+// Package kesh: bitta O(n) ish — n ta sonni qo'shish — uch xil xotira tartibida.
+package kesh
+
+// Ketma: elementlarni xotirada turgan tartibda qo'shadi.
+func Ketma(s []int64) int64 {
+	var sum int64
+	for i := 0; i < len(s); i++ {
+		sum += s[i]
+	}
+	return sum
+}
+
+// Aralash: o'sha elementlarni, har birini bir martadan, aralash tartibda qo'shadi.
+func Aralash(s []int64, tartib []int32) int64 {
+	var sum int64
+	for _, i := range tartib {
+		sum += s[i]
+	}
+	return sum
+}
+
+// Zanjir: har element keyingi elementning indeksini saqlaydi (pointer o'rniga indeks).
+// Keyingi manzil faqat oldingi o'qish tugagach ma'lum bo'ladi.
+func Zanjir(s []int64) int64 {
+	var sum int64
+	i := int64(0)
+	for range len(s) {
+		sum += s[i]
+		i = s[i]
+	}
+	return sum
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 5–11 | `func Ketma(s []int64) int64 { … }` | **sequential**: `i = 0, 1, 2, …`; `s[i]` and `s[i+1]` sit side by side in memory (GB-2.01: slice elements are in one array) |
+| 14 | `func Aralash(s []int64, tartib []int32) int64` | **shuffled**: an extra slice `tartib` ("order") — the numbers from `0` to `n-1`, shuffled |
+| 16–18 | `for _, i := range tartib { sum += s[i] }` | reads each element once, but takes the index from `tartib`; `_` — the position number is not needed |
+| 24 | `func Zanjir(s []int64) int64` | **chain**: each element stores the index of the next element |
+| 26 | `i := int64(0)` | the chain starts at `0` |
+| 27 | `for range len(s) {` | repeats `len(s)` times, no counter needed (GB-1.06) |
+| 28–29 | `sum += s[i]` and `i = s[i]` | adds the value, then the number just read becomes the next index |
+
+The difference is one thing. In `Ketma` and `Aralash` the next address is known in advance. In `Zanjir` the next address is unknown until the previous read finishes: it is the number just read. A small example: `s = {2, 3, 1, 0}`. I wrote this code for this page, separately from the `kesh` package (it is not in the course folder): it also prints the indexes it reads.
+
+```go
+package main
+
+import "fmt"
+
+// Zanjir: s[i] — keyingi elementning indeksi
+func zanjir(s []int64) int64 {
+	var sum int64
+	i := int64(0)
+	for range len(s) {
+		fmt.Println("i =", i, " s[i] =", s[i])
+		sum += s[i]
+		i = s[i]
+	}
+	return sum
+}
+
+func main() {
+	s := []int64{2, 3, 1, 0}
+	fmt.Println("yigʻindi:", zanjir(s))
+}
+```
+
+In an empty folder (`mkdir chain && cd chain`) save this code as `main.go`, run `go mod init chain`, then:
+
+```console
+$ go run .
+i = 0  s[i] = 2
+i = 2  s[i] = 1
+i = 1  s[i] = 3
+i = 3  s[i] = 0
+yigʻindi: 6
+```
+
+The chain walked the indexes 0 → 2 → 1 → 3; the sum is 0 + 1 + 2 + 3 = 6, the same as `Ketma` (`yigʻindi` means "sum"). At every step the previous read gives the next index:
+
+| Step | `i` | `s[i]` (read) | `sum` | next `i` |
+|---|---|---|---|---|
+| 1 | 0 | 2 | 2 | 2 |
+| 2 | 2 | 1 | 3 | 1 |
+| 3 | 1 | 3 | 6 | 3 |
+| 4 | 3 | 0 | 6 | 0 |
+
+An **ordered chain** is the same code with `s[i] = i+1` (the last one returns to 0): the next index is always the neighbor. In the course folder it is `TartibliZanjir` in `kesh/tayyor.go`, and one random cycle is `ZanjirSlice`.
+
+## The measuring tool
+
+The measurement is a benchmark from DSA-A.02. `kesh/olcha_test.go` is a shared helper for all three methods:
+
+```go filename="kesh/olcha_test.go" showLineNumbers
+package kesh
+
+import (
+	"fmt"
+	"runtime"
+	"testing"
+)
+
+// 2^10 dan 2^26 gacha element: 8 KiB dan 512 MiB gacha.
+func olcha(b *testing.B, tayyorla func(n int) func() int64) {
+	for k := 10; k <= 26; k++ {
+		n := 1 << k
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			ish := tayyorla(n) // tayyorlash o'lchanmaydi: b.Loop birinchi chaqiruvda taymerni nolga qaytaradi
+			runtime.GC()       // tayyorlashdan qolgan axlat o'lchov paytida yig'ilmasin
+			for b.Loop() {
+				ish() // b.Loop natijani o'zi "tirik" ushlaydi (DSA-A.02)
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(n), "ns/el")
+		})
+	}
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 10 | `func olcha(b *testing.B, tayyorla func(n int) func() int64)` | `tayyorla` ("prepare") takes `n` and returns the work function to be measured |
+| 11 | `for k := 10; k <= 26; k++ {` | `k` from 10 to 26 |
+| 12 | `n := 1 << k` | bit shift (GB-4.02): `n = 2^k`, that is 1024 to 67 108 864 elements |
+| 13 | `b.Run(fmt.Sprintf("n=%d", n), …)` | each size is a separate sub-benchmark: `n=1024` … `n=67108864` |
+| 14 | `ish := tayyorla(n)` | the slice is built; `b.Loop` resets the timer on its first call, so preparation is not timed |
+| 15 | `runtime.GC()` | the **garbage collector** (it collects memory nothing uses) runs now: garbage left by preparation must not be collected during measurement |
+| 16–18 | `for b.Loop() { ish() }` | the measured loop |
+| 19 | `b.ReportMetric(…, "ns/el")` | `b.Elapsed()` is the total measured time, `b.N` the number of iterations, `n` the number of elements: the time of one element goes to a separate `ns/el` column |
+
+`tayyorla` differs for each method. For `Ketma`:
+
+```go
+func BenchmarkKetma(b *testing.B) {
+	olcha(b, func(n int) func() int64 {
+		s := Sonlar(n)
+		return func() int64 { return Ketma(s) }
+	})
+}
+```
+
+`Sonlar(n)` ("numbers") is a slice of `n` elements holding the numbers `0` to `n-1`. For `Aralash`, `Tartib(n, …)` is also built: the indexes `0…n-1` shuffled with a fixed seed (DSA-A.03). For `Zanjir` it is `ZanjirSlice(n, …)`.
+
+The command from the video, for all three methods:
+
+```bash
+taskset -c 2 go test -run '^$' -bench 'Ketma|Aralash|Zanjir' -count 1 ./kesh
+```
+
+`taskset -c 2` pins the process to one core (it was `-c 1` in DSA-A.02). `-run '^$'` skips ordinary tests. `-bench` takes a regular expression: a vertical bar means "or". Note: `Zanjir` also occurs in the name `TZanjir` (the ordered chain), so this command runs `BenchmarkTZanjir` too. The whole thing takes several minutes: the largest chain needs 9 seconds per call. So here I print one method and two sizes (a different core, `cpu4`, under the load at that moment):
+
+```console
+$ taskset -c 4 go test -run '^$' -bench 'Ketma/n=(1024|2048)$' -count 1 ./kesh
+goos: linux
+goarch: amd64
+pkg: dsa/kesh
+cpu: 12th Gen Intel(R) Core(TM) i5-12450H
+BenchmarkKetma/n=1024         	 4764769	       255.6 ns/op	         0.2496 ns/el
+BenchmarkKetma/n=2048         	 2232091	       523.5 ns/op	         0.2556 ns/el
+PASS
+ok  	dsa/kesh	2.390s
+```
+
+`BenchmarkKetma/n=1024` is the size name; then the number of iterations, `ns/op` (the whole loop) and `ns/el` (one element). In the video measurement this line gave 0.28 ns/el, in mine now 0.25: the difference is noise and load. `./olchov.sh` repeats all these commands 10 times in rotation, and the results go to the `natija/` folder.
+
+## Result: time per element against slice size
+
+Before you look at the result, predict. The slice grows from eight kilobytes to 512 megabytes. `Aralash` and `Zanjir` both walk memory in shuffled order. How do they compare?
+
+**A)** about the same · **B)** `Zanjir` is several times slower · **C)** `Aralash` is slower
+
+<details>
+<summary>Answer</summary>
+
+**B.** Both jump around, but in `Aralash` the next index is known in advance from `tartib`: the processor waits for several reads together. In `Zanjir` the next address comes from the previous read: every read waits. On a 128 MiB slice `Aralash` takes 8.5 ns and `Zanjir` 110 ns: 13 times more. If you chose A, you thought only the order sets the cost of a shuffled walk: in fact it also matters whether the reads depend on each other. If you chose C, you saw that `Aralash` is slower than sequential (8.5 ns against 0.55), but the question was about `Aralash` against `Zanjir`.
+
+</details>
+
+The table below shows the time per element (ns): the median of 10 measurements from `natija/kesh.txt` (the points of the video's chart). On the chart, the horizontal axis showed the number of elements (each mark twice as many), the vertical axis the time per element (each mark 10 times as much): both axes are **logarithmic**.
+
+| elements | slice (8 bytes × n) | level | sequential | shuffled | chain |
+|---|---|---|---|---|---|
+| 2^10 = 1024 | 8 KiB | L1 | 0.29 | 0.37 | 1.5 |
+| 2^13 | 64 KiB | L2 | 0.31 | 0.38 | 2.5 |
+| 2^16 | 512 KiB | L2 | 0.29 | 0.52 | 4.9 |
+| 2^17 | 1 MiB | L2 | 0.29 | 0.71 | 7.4 |
+| 2^18 | 2 MiB | L3 | 0.30 | 1.1 | 16 |
+| 2^20 | 8 MiB | L3 | 0.44 | 3.3 | 76 |
+| 2^22 | 32 MiB | DRAM | 0.55 | 6.8 | 104 |
+| 2^24 | 128 MiB | DRAM | 0.55 | 8.5 | 110 |
+| 2^26 | 512 MiB | DRAM | 0.54 | 9.8 | 140 |
+
+The boundaries: L1 48 KiB, L2 1280 KiB, L3 12 MiB. The sequential column is almost flat. Shuffled rises as L2 fills up. The chain rises after L1 and grows fast after L2; there is no separate jump at the L3 boundary, after which it climbs slowly toward the DRAM latency. `Aralash` also reads the `tartib` slice (another 4 bytes per element), so it overflows the cache a little earlier.
+
+The smallest and largest number inside each cache level is printed by `-daraja` ("level"). The `<` sign feeds a file to the program's input (GB-5.02):
+
+```console
+$ go run ./jadval -daraja < natija/kesh.txt
+qayer slice           ketma    aralash     zanjir
+L1    8K…32K      0.29…0.30  0.35…0.37        1.5
+L2    64K…1M      0.29…0.31  0.38…0.71    2.5…7.4
+L3    2M…8M       0.30…0.44    1.1…3.3      16…76
+DRAM  16M…512M    0.53…0.55    5.1…9.8     98…140
+```
+
+`qayer` ("where") is the level, `slice` the slice sizes that fall in that level, then for each method `smallest…largest` ns/element (`ketma` is sequential, `aralash` shuffled, `zanjir` chain).
+
+### Sequential: why almost flat
+
+In L1, one element takes about a third of a nanosecond (0.29–0.30), in main memory a little over half (0.53–0.55). The slice grew 65 536 times (from 8 KiB to 512 MiB), and the time did not even double. There are two reasons:
+
+- one cache line brings eight `int64` (64 ÷ 8), so seven reads come from an already loaded line;
+- the **prefetcher** — the part of the processor that notices a sequential walk and loads the next cache lines before they are asked for — brings the line in ahead of time.
+
+### Chain: each level has its own latency
+
+In `Zanjir` each read fully waits for the previous one, so the **latency** of each level shows: 1.5 ns in L1, 98–140 ns in DRAM. You can see this with the doubling from DSA-A.03. The `-nisbat` ("ratio") flag divides each row's time by the previous row's time:
+
+```console
+$ go run ./jadval -nisbat Zanjir < natija/kesh.txt
+zanjir: n, slice, ns/element, vaqt ÷ oldingi qatordagi vaqt
+2^10      8K    1.5
+2^11     16K    1.5   1.9
+2^12     32K    1.5   2.1
+2^13     64K    2.5   3.3
+2^14    128K    3.7   3.0
+2^15    256K    4.0   2.2
+2^16    512K    4.9   2.4
+2^17      1M    7.4   3.0
+2^18      2M     16   4.3
+2^19      4M     40   5.0
+2^20      8M     76   3.8
+2^21     16M     98   2.6
+2^22     32M    104   2.1
+2^23     64M    107   2.1
+2^24    128M    110   2.1
+2^25    256M    118   2.1
+2^26    512M    140   2.4
+```
+
+The header reads "n, slice, ns/element, time ÷ time of the previous row". The last column is the ratio of the **whole loop's** time, `T(2n)/T(n)`, not of one element's time. Since n doubled, the ratio is 2 when the time per element stays the same: in the `2^11` and `2^12` rows it is 1.5 ns and the ratio 1.9 and 2.1. The code is the same linear loop, but at `2^18` the ratio is 4.3 and at `2^19` it is 5.0: in these rows the time per element itself rose 2.2 and 2.5 times, that is, going from two megabytes to four, the whole loop slowed five times. "Linear code = 2" from DSA-A.03 holds only while the cost of one element does not change.
+
+The **TLB** is a small cache of the results of translating a program address into a real address. In Drepper's measurement, TLB misses are added at large sizes. We did not measure that here.
+
+### Two mechanisms
+
+What exactly slows the chain: the order, or the reads depending on each other? A 2×2 table separates them: the columns are **independent** reads (`Ketma`, `Aralash`) and the **chain**, the rows are sequential and shuffled order. At the largest size (2^26 elements, 512 MiB):
+
+```console
+$ go run ./jadval -ikki < natija/kesh.txt
+n = 2^26 (512M), ns/element    mustaqil   zanjir
+ketma-ket tartib                0.54      1.7
+aralash tartib                   9.8      140
+```
+
+| | independent reads | chain |
+|---|---|---|
+| sequential order | 0.54 | 1.7 |
+| shuffled order | 9.8 | 140 |
+
+The ordered chain takes under two nanoseconds, the shuffled chain close to 140. So there are two mechanisms:
+
+| Mechanism | What it needs | Without it |
+|---|---|---|
+| prefetcher | addresses in order | each read brings a new line: for independent reads, from 0.54 to 9.8 |
+| **parallel waiting** | reads that do not depend on each other | each read waits for the previous one: in shuffled order, from 9.8 to 140 |
+
+**Parallel waiting**: the processor waits for several reads at once if they do not depend on each other. In `Aralash` the next index is known in advance, so the processor waits for several reads together. In `Zanjir` it waits one by one. When addresses are in order, the chain is cheap too (1.7 ns): the prefetcher brings lines ahead of time. When there is no order, even independent reads slow down (9.8 ns), and the chain reaches 140 ns: disorder and dependency together are the most expensive.
+
+## Mid-lesson question: every 8th element
+
+In a 128 MiB slice, instead of every element we add only every eighth. There is eight times less work. Does the time also drop eight times? (In the code `Qadam(s, k)`: `k` is the step, `i += k`.)
+
+**A)** yes, about 8× faster · **B)** no, about 1.5× faster · **C)** it becomes slower
+
+<details>
+<summary>Answer</summary>
+
+**B.** Every eighth `int64` sits in a new cache line (8 × 8 bytes = 64 bytes). So the processor still brings in every line from main memory, it just takes one element from each. If you chose A, you thought "eight times less work, so the time too": that holds only if the slice fits in L1. If you chose C, you thought a longer step is slower; but the number of lines does not change, and everything else shrinks.
+
+</details>
+
+The `-median` flag prints the **median** of the benchmark results and, in brackets, the smallest and largest value. `k` is the step, `n` the slice length (`2^12` = 4096 elements):
+
+```console
+$ go run ./jadval -median < natija/qadam.txt
+Qadam/n=2^12/k=1  1.6 µs  [1.3 µs … 2.0 µs]
+Qadam/n=2^12/k=8  210 ns  [171 ns … 274 ns]
+Qadam/n=2^24/k=1   10 ms  [9.2 ms … 12 ms]
+Qadam/n=2^24/k=8  6.5 ms  [6.1 ms … 7.8 ms]
+```
+
+On the small slice that fits in L1 (`n = 2^12`, 32 KiB), step eight is more than seven times faster (from 1.6 µs to 210 ns). On the large slice (`n = 2^24`, 128 MiB) it is only one and a half times (from 10 ms to 6.5 ms).
+
+## `[][]int` in memory
+
+Now the transpose. Where does `m[i][j]` lie in memory in a two-dimensional table? The outer slice holds only the headers of the rows (the three-field header from GB-2.01: pointer, length, capacity). Each row is its own array created by a separate `make`: for 4096 elements that is 4096 × 8 bytes = 32 KiB.
+
+```text
+m  (outer slice)          rows (each has its own array)
+
+m[0] ─ ptr, len, cap ───► [ m[0][0] m[0][1] m[0][2] … m[0][4095] ]  32 KiB
+m[1] ─ ptr, len, cap ───► [ m[1][0] m[1][1] m[1][2] … m[1][4095] ]  separate array
+m[2] ─ ptr, len, cap ───► [ m[2][0] m[2][1] m[2][2] … m[2][4095] ]  separate array
+ …
+
+along a row     m[i][0], m[i][1], …  in a row: 8 elements = 1 cache line
+down a column   m[0][j], m[1][j], …  every step jumps to a different array
+```
+
+| Walk | Next element | Cache line |
+|---|---|---|
+| along a row: `j` plus 1 | 8 bytes further, in the same array | seven of eight elements come from the loaded line |
+| down a column: `i` plus 1 | in a different array | a new cache line at every step |
+
+## Transpose: two loop orders
+
+For comparison we need a baseline — `nusxa` ("copy"): it copies `m` into `t` as it is, both tables walked along rows in order.
+
+```go
+func nusxa(m, t [][]int) {
+	for i := range m {
+		for j := range m[i] {
+			t[i][j] = m[i][j]
+		}
+	}
+}
+```
+
+`qatorlab` ("by rows") turns the square table `m` into the ready table `t`. The benchmark creates `t` beforehand: memory allocation must not enter the time.
+
+```go
+func qatorlab(m, t [][]int) {
+	for i := range m {
+		for j := range m[i] {
+			t[j][i] = m[i][j]
+		}
+	}
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1 | `func qatorlab(m, t [][]int) {` | `m, t` — both `[][]int`, both n×n |
+| 2 | `for i := range m {` | the outer loop: `i` is the row |
+| 3 | `for j := range m[i] {` | the inner loop: `j` is the column |
+| 4 | `t[j][i] = m[i][j]` | `m[i][j]` — row `m[i]`, its `j`-th element; `t[j][i]` — row `j` of `t`, its `i`-th element |
+
+The inner loop changes `j`. `m` is read along a row in order, while `t` is written down a column: each step into a different row of `t`. In `ustunlab` ("by columns") the two loops simply swapped places:
+
+```go
+func ustunlab(m, t [][]int) {
+	for j := range m {
+		for i := range m {
+			t[j][i] = m[i][j]
+		}
+	}
+}
+```
+
+Now the inner loop is `i`: `m` is read down a column, `t` is written along a row in order. The result is the same. The steps on the 2×2 example `m = [[1 2] [3 4]]`:
+
+| `qatorlab` step | read | written |
+|---|---|---|
+| `i=0, j=0` | `m[0][0]` — row 0 | `t[0][0]` — row 0 |
+| `i=0, j=1` | `m[0][1]` — same row, next element | `t[1][0]` — **row 1**, a different array |
+| `i=1, j=0` | `m[1][0]` — row 1 | `t[0][1]` — row 0, a different array |
+| `i=1, j=1` | `m[1][1]` — same row, next element | `t[1][1]` — row 1 |
+
+In `ustunlab` it is the other way round: `m` is read from a different row at each step, `t` is written in order.
+
+Predict. `n = 4096`, each table 128 MiB. Which one is faster?
+
+**A)** `qatorlab`: the read is sequential · **B)** `ustunlab`: the write is sequential · **C)** a small difference; both are slow
+
+<details>
+<summary>Answer</summary>
+
+**C.** In both orders one side still walks down a column: `t` in `qatorlab`, `m` in `ustunlab`. That is not enough: both are more than ten times slower than the copy. If you chose A or B, you thought one sequential side was enough; but the other side still takes a new cache line at every step.
+
+</details>
+
+The time per element (ns) as the table side `n` grows, the median of `natija/transpose.txt`. These are the points of the video's chart:
+
+| n | table | `nusxa` | `qatorlab` | `ustunlab` |
+|---|---|---|---|---|
+| 64 | 32 KiB | 0.80 | 0.85 | 0.83 |
+| 128 | 128 KiB | 0.70 | 2.5 | 0.92 |
+| 256 | 512 KiB | 0.69 | 2.9 | 1.0 |
+| 512 | 2 MiB | 0.69 | 3.8 | 3.0 |
+| 1024 | 8 MiB | 0.92 | 5.7 | 5.0 |
+| 2048 | 32 MiB | 0.99 | 9.4 | 9.4 |
+| 4096 | 128 MiB | 0.99 | 13 | 12 |
+
+On the large table the copy takes about one nanosecond per element, and both transposes take 12–13 nanoseconds. About 17 ms against 217 ms: this answers the question at the start of the lesson.
+
+Is the difference between `qatorlab` and `ustunlab` real, or is it noise? `benchstat` decides. `-col /usul` splits the result into columns by method name, `-filter` keeps only `qator` and `ustun` (`nusxa` is dropped). Here `qator` and `ustun` are the endings of the names `usul=qator` (by rows) and `usul=ustun` (by columns):
+
+```console
+$ benchstat -col /usul -filter '/usul:(qator OR ustun)' natija/transpose.txt
+goos: linux
+goarch: amd64
+pkg: dsa
+cpu: 12th Gen Intel(R) Core(TM) i5-12450H
+                 │     qator     │                ustun                 │
+                 │    sec/op     │    sec/op     vs base                │
+Transpose/n=64      3.464µ ± 11%   3.389µ ± 14%        ~ (p=0.481 n=10)
+Transpose/n=128     40.21µ ± 13%   15.00µ ± 14%  -62.69% (p=0.000 n=10)
+Transpose/n=256    187.31µ ± 12%   66.49µ ± 10%  -64.50% (p=0.000 n=10)
+Transpose/n=512    1008.5µ ± 11%   775.1µ ± 10%  -23.14% (p=0.000 n=10)
+Transpose/n=1024    5.953m ± 11%   5.204m ± 11%  -12.57% (p=0.011 n=10)
+Transpose/n=2048    39.57m ±  7%   39.38m ±  5%        ~ (p=0.353 n=10)
+Transpose/n=4096    217.2m ±  5%   200.2m ±  5%   -7.85% (p=0.001 n=10)
+geomean             1.043m         727.2µ        -30.31%
+
+                 │     qator     │                 ustun                 │
+                 │    sec/el     │    sec/el      vs base                │
+Transpose/n=64     0.8456n ± 11%   0.8274n ± 14%        ~ (p=0.481 n=10)
+Transpose/n=128    2.4540n ± 13%   0.9156n ± 14%  -62.69% (p=0.000 n=10)
+Transpose/n=256     2.858n ± 12%    1.014n ± 10%  -64.50% (p=0.000 n=10)
+Transpose/n=512     3.847n ± 11%    2.957n ± 10%  -23.15% (p=0.000 n=10)
+Transpose/n=1024    5.677n ± 11%    4.963n ± 11%  -12.57% (p=0.011 n=10)
+Transpose/n=2048    9.436n ±  7%    9.389n ±  5%        ~ (p=0.353 n=10)
+Transpose/n=4096    12.95n ±  5%    11.94n ±  5%   -7.84% (p=0.001 n=10)
+geomean             3.980n          2.774n        -30.31%
+```
+
+The first table is `sec/op` (the whole transpose), the second is `sec/el` (one element). `±` is the spread between measurements, `vs base` the change of `ustun` against `qator`, `p` the probability that the difference is chance, `n=10` the number of measurements, `~` a difference that is not statistically reliable (DSA-A.02).
+
+- **n = 4096.** `ustunlab` is 7.85 % faster, `p = 0.001`: the difference is real, but small.
+- **n = 128 and 256.** −62.69 % and −64.50 %: `ustunlab` is about 2.7–2.8 times faster. Both are powers of two (at 130 and 258 the gap is about 2×). On this machine, **writing** down a column probably costs more than **reading** down a column. We did not measure the reason in this lesson.
+- **n = 64 and 2048.** `~`: no difference (`p = 0.481` and `p = 0.353`).
+
+## Why both are slow: blocking
+
+Walking down a column takes one element from each cache line. The other seven will be needed in the next seven columns, but by then the line has left the L1 cache: one column touches 4096 different cache lines, 4096 × 64 bytes = 256 KiB, while L1 is only 48 KiB.
+
+The fix is to walk the table in small `b × b` **blocks** (**blocking**). Inside a block, `b` rows of `m` and `b` rows of `t` are used, so both sides stay in the cache and every line that was brought in is fully used.
+
+```text
+m (4096 × 4096)                 b = 8: one block
+
+┌────┬────┬────┬─ … ─┐          8 rows of m × 8 columns
+│ #1 │ #2 │ #3 │     │          8 rows of t × 8 columns
+├────┼────┼────┤     │          all fits in L1
+│ #4 │    │    │     │
+└────┴────┴────┴─ … ─┘          inside a block: every line is fully used
+```
+
+This is the optional (🟡) part of the task: `transposeBlok`. Its code is in the answer (the Homework section). The measurement (`natija/blok.txt`, `n = 4096`, median of 10 measurements): `qatorlab` 207 ms, `b = 8` — 37 ms, about five times faster. For `b = 16, 32, 64` it is 55–59 ms. Why exactly 8 beats the others, the measurement does not explain; choose the best `b` by measuring on your own machine. The blocked version is still slower than the copy (17 ms).
+
+## How to recognize it
+
+How do you know the cost in advance from the code?
+
+| Sign | What happens |
+|---|---|
+| the inner loop changes the **last** index (`j` in `m[i][j]`) | in order in memory: eight `int` in one 64-byte line |
+| the inner loop changes the **first** index (`i`) | a new line at every step, a different array |
+| the data size `8 × elements` bytes is much larger than L3 (12 MiB) | a large difference between orders: shuffled 16×, chain 200× (at 128 MiB) |
+| the data fits in the cache | a smaller difference, but not zero: inside L2 shuffled 1.2–2.4×, chain 8–25× (the edges of the L2 rows) |
+| the next address comes from a read (`i = s[i]`, `p = p.Keyingi`) | a chain: each read waits for the previous one, the most expensive case |
+
+When one side always walks down a column, as in a transpose, changing the loop order is not enough: you need **blocking**. The LeetCode constraints (≤ 10⁵ elements = 800 KB) fit in this laptop's L2 cache (1.25 MiB): such a table does not show the cost a large one does.
+
+## Inside the Go runtime: a list with pointers
+
+A chain is not only an index inside a slice. In nodes linked by pointers, the next address also sits inside the previous node. Such a chain of nodes is a **linked list**. In the course folder it is `kesh/royxat.go` (`royxat` means "list"):
+
+```go filename="kesh/royxat.go" showLineNumbers
+package kesh
+
+import "math/rand/v2"
+
+// Tugun: bog'langan ro'yxat (linked list) tuguni, 16 bayt.
+type Tugun struct {
+	Qiymat  int64
+	Keyingi *Tugun
+}
+
+// Royxat: ro'yxat bo'ylab yurib qiymatlarni qo'shadi.
+func Royxat(t *Tugun) int64 {
+	var sum int64
+	for ; t != nil; t = t.Keyingi {
+		sum += t.Qiymat
+	}
+	return sum
+}
+
+// RoyxatYangi: har tugun new bilan, ketma-ket yaratiladi.
+// Go allocator'i ularni odatda xotirada yonma-yon qo'yadi.
+func RoyxatYangi(n int) *Tugun {
+	var bosh, oxir *Tugun
+	for i := range n {
+		t := &Tugun{Qiymat: int64(i)}
+		if bosh == nil {
+			bosh = t
+		} else {
+			oxir.Keyingi = t
+		}
+		oxir = t
+	}
+	return bosh
+}
+
+// RoyxatSochilgan: n tugun, har biri RoyxatYangi'dagidek &Tugun{} bilan alohida yaratiladi
+// (allocator ularni yonma-yon qo'yadi), lekin aralash tartibda bog'lanadi: ro'yxatdagi keyingi
+// tugun xotirada uzoqda. Uzoq ishlagan dasturda qo'shish va o'chirishlardan keyin ro'yxat
+// shunday bo'ladi; garbage collector tugunlarni ko'chirmaydi, ular shu joylarida qoladi.
+func RoyxatSochilgan(n int, r *rand.Rand) *Tugun {
+	tugunlar := make([]*Tugun, n)
+	for i := range tugunlar {
+		tugunlar[i] = &Tugun{}
+	}
+	t := Tartib(n, r)
+	for k := range n {
+		tugunlar[t[k]].Qiymat = int64(k)
+		if k+1 < n {
+			tugunlar[t[k]].Keyingi = tugunlar[t[k+1]]
+		}
+	}
+	return tugunlar[t[0]]
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 6–9 | `type Tugun struct { Qiymat int64; Keyingi *Tugun }` | a node (`Tugun`): a value and a pointer to the next node; 8 + 8 = 16 bytes |
+| 12–18 | `func Royxat(t *Tugun) int64` | walks with `t = t.Keyingi` and adds the values; `nil` means the end |
+| 22–34 | `RoyxatYangi(n)` | creates `n` nodes one after another with `&Tugun{…}` and links them in the same order |
+| 40–53 | `RoyxatSochilgan(n, r)` | creates the nodes the same way, but links them in shuffled order |
+
+`&Tugun{…}` creates a struct and gives its address (GB-2.03, GB-2.04). Do the nodes lie side by side in memory? The test measures the difference between the address of the next node and the address of the current one:
+
+```go filename="kesh/royxat_test.go" showLineNumbers
+package kesh
+
+import (
+	"testing"
+	"unsafe"
+)
+
+// new bilan ketma-ket yaratilgan tugunlar xotirada yonma-yon turadimi?
+// go test -run Yonma -v ./kesh
+func TestYonmaYon(t *testing.T) {
+	n := 1 << 20
+	yonma := 0
+	for p := RoyxatYangi(n); p.Keyingi != nil; p = p.Keyingi {
+		if uintptr(unsafe.Pointer(p.Keyingi))-uintptr(unsafe.Pointer(p)) == unsafe.Sizeof(Tugun{}) {
+			yonma++
+		}
+	}
+	foiz := 100 * float64(yonma) / float64(n-1)
+	t.Logf("%d tugun: %.1f%% da keyingisi roppa-rosa +%d bayt", n, foiz, unsafe.Sizeof(Tugun{}))
+	if foiz < 90 {
+		t.Errorf("kutilganidan kam: %.2f%%", foiz)
+	}
+}
+```
+
+`unsafe.Pointer` turns an address into a number, `unsafe.Sizeof(Tugun{})` is the size of the struct (16 bytes). This is only for measuring. The test creates 2^20 nodes one after another and counts how many have the next node exactly 16 bytes further.
+
+```console
+$ go test -run YonmaYon -v ./kesh
+=== RUN   TestYonmaYon
+    royxat_test.go:19: 1048576 tugun: 99.8% da keyingisi roppa-rosa +16 bayt
+--- PASS: TestYonmaYon (0.03s)
+PASS
+ok  	dsa/kesh	0.036s
+```
+
+For almost every node the next one is exactly 16 bytes further, that is, side by side (`tugun` means "node", `keyingisi roppa-rosa +16 bayt` means "the next one exactly +16 bytes"). The times differ at every run. The benchmark (`natija/royxat.txt`, median of 10 measurements):
+
+```console
+$ go run ./jadval -median < natija/royxat.txt
+Royxat/yangi      1.8 ms  [1.7 ms … 1.8 ms]  1.7 ns/el
+Royxat/sochilgan  101 ms  [100 ms … 109 ms]  97 ns/el
+Royxat/slice      381 µs  [350 µs … 467 µs]  0.36 ns/el
+```
+
+- `yangi` ("new") — nodes created one after another and linked in the same order: 1.7 ns per node.
+- `sochilgan` ("scattered") — the same nodes linked in shuffled order: 97 ns.
+- `slice` — the same numbers in a `[]int64`: 0.36 ns.
+
+So the slowness of the list is not in the pointer itself, but in where the nodes lie in memory. A list linked in shuffled order is a chain exactly.
+
+Why do the nodes lie side by side, and why does a shuffled list stay in place? The answer is in the Go runtime source (go1.27.4). `src/runtime/malloc.go`, L10–L15:
+
+```go
+// The main allocator works in runs of pages.
+// Small allocation sizes (up to and including 32 kB) are
+// rounded to one of about 70 size classes, each of which
+// has its own free set of objects of exactly that size.
+// Any free page of memory can be split into a set of objects
+// of one size class, which are then managed using a free bitmap.
+```
+
+Small objects (up to 32 kilobytes) are divided into about seventy size classes, and each class has its own free set of slots. In a new area they are handed out one after another: the test above showed this (`nextFreeFast` also computes the address as `result*s.elemsize + s.base()`, `malloc.go` L967–L985). `src/runtime/mgc.go`, L5–L10:
+
+```go
+// The GC runs concurrently with mutator threads, is type accurate (aka precise), allows multiple
+// GC threads to run in parallel. It is a concurrent mark and sweep that uses a write barrier. It is
+// non-generational and non-compacting. Allocation is done using size segregated per P allocation
+// areas to minimize fragmentation while eliminating locks in the common case.
+```
+
+The garbage collector is **non-compacting**: it does not move objects. Nodes linked in shuffled order stay where they are. So where a walk over memory must be fast, it is safer to keep the values in a slice.
+
+## Going deeper (optional): open questions
+
+The statements in this section follow from the measurements, but the lesson does not explain them.
+
+- **The L3 boundary is not a "jump".** In the `-daraja` table, the L3 row for `zanjir` is `16…76`: at 8 MiB (inside the 12 MiB L3) the chain already reaches more than half of the DRAM plateau. In my spot check, 8 MiB gave 90 ns. Possible reasons: L3 is shared with the other processes on the machine; in a random walk TLB misses add up (Drepper). We did not separate them by measurement, so do not read the 12 MiB boundary as a clean line.
+- **The reason for the sequential plateau.** In L1, 0.29 ns is about 1.3 processor cycles (assuming a turbo clock of ≈ 4.4 GHz): the loop itself is the limit. In DRAM, 0.55 ns / 8 bytes ≈ 14.5 GB/s: memory bandwidth is the limit. These are estimates we did not separate by measurement; the lesson calls them briefly "cache line and prefetcher".
+- **Powers of two.** `natija/ikki-darajasi.txt` (5 rounds): at `n = 128` `qatorlab` takes 2.1, at `n = 130` 1.6 ns/el; `n = 256` — 2.5, `n = 258` — 1.7; `n = 512` — 3.4, `n = 520` — 2.3. At middle sizes a power of two slows `qatorlab` further. `ustunlab` is about twice as fast both on and off powers of two. At `n = 4096` and `4104` there is no difference (12–13 ns). A possible reason: the distance between rows falls into the same cache sets (`L1d` 12-way, 64 sets); we did not confirm that by measurement either.
+- **Why `b = 8`.** The measurement showed it beats `b = 16…64`, but the reason was not measured.
+
+## Common mistakes
+
+**1. Writing a benchmark on a small slice and concluding "the order does not matter".** This is the most common mistake. The `-n` flag shows one size:
+
+```console
+$ go run ./jadval -n 1024 < natija/kesh.txt
+n = 2^10, slice 8K, 10 o'lchov mediani
+ketma      302 ns   0.29 ns/el     1×
+aralash    383 ns   0.37 ns/el     1×
+zanjir     1.6 µs    1.5 ns/el     5×
+```
+
+At 1024 elements (8 KiB, fits in L1) `aralash` is 1.27 times slower than `ketma`, and the last column says `1×`. Conclusion: "the order does not matter".
+
+```console
+$ go run ./jadval -n 16777216 < natija/kesh.txt
+n = 2^24, slice 128M, 10 o'lchov mediani
+ketma      9.2 ms   0.55 ns/el     1×
+aralash    143 ms    8.5 ns/el    16×
+zanjir      1.9 s    110 ns/el   200×
+```
+
+At 16 777 216 elements (128 MiB) it is 16 times (exactly: 143 ms ÷ 9.2 ms = 15.6), and `zanjir` 200 times. By the LeetCode constraints the table does not exceed 800 kilobytes: it fits in this laptop's L2 cache, so such a table does not show this difference. Write the benchmark at the real size of your work.
+
+**2. Trusting a single measurement.** When other processes run on the machine, one measurement drifts. In the saved measurement the worst spread of `Zanjir` reached 746 %: one round fell on a load near 13. That is why we measured each size 10 times in rotation and took the median (DSA-A.02). IQR/median: `ketma` 8.9 %, `aralash` 10 %, `zanjir` 12 %.
+
+**3. Creating the result table as `m×n`.** In the homework, `transpose` panics on a non-square table if the result is created `m×n` instead of `n×m`. Here is that mistake in a solution (the `transpose` function in the course's `transpose.go` replaced with it; this file is not in the course folder, I tried it myself):
+
+```go
+func transpose(matrix [][]int) [][]int {
+	m, n := len(matrix), len(matrix[0])
+	t := make([][]int, m)
+	for i := range t {
+		t[i] = make([]int, n)
+	}
+	for i := range m {
+		for j := range n {
+			t[j][i] = matrix[i][j]
+		}
+	}
+	return t
+}
+```
+
+```console
+$ go test .
+--- FAIL: TestVazifaTranspose (0.00s)
+    tekshiruv_test.go:135: 2 mahsulot × 3 kun: [[5 0 2] [1 4 0]] uchun panic: runtime error: index out of range [2] with length 2.
+        	Indeks chegaradan chiqdimi? Natija jadvali n×m: m×n emas (TASK.md, 1-maslahat)
+FAIL
+FAIL	dsa	0.002s
+FAIL
+```
+
+`tekshiruv_test.go:135` is the line in the checker; `index out of range [2] with length 2` means "index 2, length 2" (the indexes are 0 and 1). The checker adds a hint in Uzbek ("2 mahsulot × 3 kun … uchun panic" means "2 products × 3 days … panic"; "Indeks chegaradan chiqdimi? Natija jadvali n×m: m×n emas" means "Did the index leave the bounds? The result table is n×m, not m×n"). The number of rows of the result is the number of **columns** of the input: `make([][]int, n)`, and for each row `make([]int, m)`. In a square table `m == n`, so the mistake stays hidden.
+
+**4. "I will swap the loops and be done".** This mistake showed up with `ustunlab`: one side still walks down a column, and the difference is small (7.85 % at n = 4096). Blocking helps. The explanation is above: "Transpose: two loop orders" and "Why both are slow: blocking".
+
+## Check yourself
+
+**1.** Why can the same linear loop take from 0.3 ns to more than 100 ns per element?
+
+<details>
+<summary>Answer</summary>
+
+The access order decides which cache level answers. In a sequential walk, one cache line brings 8 `int64` and the prefetcher loads the next line ahead of time: 0.3–0.55 ns. In a shuffled walk, each read needs a new line: 8.5 ns at 128 MiB. In a chain each read waits for the previous one, and the latency of each level shows: 1.5 ns in L1, 98–140 ns in DRAM.
+
+</details>
+
+**2.** For `s := []int64{2, 3, 1, 0}`, which indexes does `Zanjir(s)` read, in what order, and what does it return? (Think before looking at the output.)
+
+<details>
+<summary>Answer</summary>
+
+The indexes: 0, 2, 1, 3. The values: 2, 1, 3, 0. The sum is 6. The `go run .` output above showed this. Each next index comes from the previous read: that is why reads in a chain cannot be waited for at the same time.
+
+</details>
+
+**3.** The table `m` has 3 rows and 5 columns (`len(m) = 3`, `len(m[0]) = 5`). What are `len(t)` and `len(t[0])` for `t := transpose(m)`?
+
+<details>
+<summary>Answer</summary>
+
+`len(t) = 5` and `len(t[0]) = 3`. The number of rows of the result is the number of columns of the input, and the length of each row is the number of rows of the input (`n×m`). If you swap them on a non-square table, you get the panic from the example above.
+
+</details>
+
+**4.** Why is changing the loop order not enough in a transpose?
+
+<details>
+<summary>Answer</summary>
+
+One side still walks down a column: `t` in `qatorlab`, `m` in `ustunlab`. Each step down a column lands in a different array and takes a new cache line. At n = 4096 the difference is only 7.85 %. Blocking (`b × b`) helps: inside a block the rows of both sides stay in the cache.
+
+</details>
+
+**5.** (DSA-A.02) Does the preparation before the `for b.Loop() { … }` loop (for example `tayyorla(n)`) count in the benchmark time?
+
+<details>
+<summary>Answer</summary>
+
+No. `b.Loop` resets the timer on its first call, so the preparation before the loop is not timed ([`testing.B.Loop`](https://pkg.go.dev/testing#B.Loop)).
+
+</details>
+
+**6.** (GB-2.01) Which three fields are in a slice header, and what does that mean for a `[][]int` table?
+
+<details>
+<summary>Answer</summary>
+
+A pointer (to the start of the array), `len` and `cap`. In a `[][]int`, the outer slice stores such a header for each row, while the row's elements lie in the row's own array: so reading `m[i][j]` along `j` is sequential, and reading along `i` is a jump to a different array.
+
+</details>
+
+## Homework
+
+The course folder: [lessons/dsa-a-01-kesh](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-01-kesh). The task: [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-01-kesh/TASK.md). The file: `transpose.go`; the check: `go test .`. Do not change `qatorlab`, `ustunlab`, `nusxa`, `bench_test.go` and `tekshiruv_test.go`.
+
+**🟢 1. `transpose(matrix [][]int) [][]int`** — LeetCode 867. Return a new `n×m` table for any `m×n` table. Do not change the input table and do not reuse its rows in the result. The function name and type are as in LeetCode.
+
+```go
+func transpose(matrix [][]int) [][]int {
+	return nil
+}
+```
+
+Right now the check fails like this:
+
+```console
+$ go test .
+--- FAIL: TestVazifaTranspose (0.00s)
+    tekshiruv_test.go:135: 2 mahsulot × 3 kun: [[5 0 2] [1 4 0]] uchun nil qaytdi, [[5 1] [0 4] [2 0]] kutilgan. Funksiya hali yozilmagan (TASK.md)
+FAIL
+FAIL	dsa	0.002s
+FAIL
+```
+
+The message is in Uzbek: "2 products × 3 days: for [[5 0 2] [1 4 0]] nil was returned, [[5 1] [0 4] [2 0]] was expected. The function is not written yet (TASK.md)".
+
+**🟡 2. Optional: `transposeBlok(matrix [][]int, b int) [][]int`.** The result is the same as `transpose`, but walk the table in `b×b` blocks. If you do not write it (it returns `nil`), this check is a `SKIP`; a panic is an error.
+
+Hints: (1) the number of rows of the result = the number of columns of the input: `m, n := len(matrix), len(matrix[0])`, then `make([][]int, n)` and `make([]int, m)` for each row; (2) write the loops as in the video: outer `i` (`m` times), inner `j` (`n` times); (3) 🟡 the block bound: `for i := i0; i < min(i0+b, m); i++`; `min` is a built-in Go function (since Go 1.21).
+
+<details>
+<summary>Answer and explanation</summary>
+
+The solution is the course's [`solution/transpose.go`](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-01-kesh/solution/transpose.go). To check it: `go test ./solution/`.
+
+```go filename="solution/transpose.go" showLineNumbers
+// Package dsa — DSA-A.01: LeetCode 867 (Transpose Matrix) va kesh. YECHIM (TASK.md).
+package dsa
+
+// nusxa: m'ni t'ga xuddi oʻzidek koʻchiradi (t[i][j] = m[i][j]): ikkala jadval ham
+// qator boʻylab ketma-ket. Transpose bilan solishtirish uchun asos.
+func nusxa(m, t [][]int) {
+	for i := range m {
+		for j := range m[i] {
+			t[i][j] = m[i][j]
+		}
+	}
+}
+
+// qatorlab: m'ni t'ga aylantiradi (t[j][i] = m[i][j]). Ichki sikl j:
+// m qator boʻylab ketma-ket oʻqiladi, t ustun boʻylab yoziladi. Faqat n×n uchun.
+func qatorlab(m, t [][]int) {
+	for i := range m {
+		for j := range m[i] {
+			t[j][i] = m[i][j]
+		}
+	}
+}
+
+// ustunlab: xuddi shu natija, lekin ichki sikl i:
+// m ustun boʻylab oʻqiladi, t qator boʻylab ketma-ket yoziladi. Faqat n×n uchun.
+func ustunlab(m, t [][]int) {
+	for j := range m {
+		for i := range m {
+			t[j][i] = m[i][j]
+		}
+	}
+}
+
+// yangi: rows×cols oʻlchamli yangi jadval, har qator oʻz make'i bilan.
+func yangi(rows, cols int) [][]int {
+	t := make([][]int, rows)
+	for i := range t {
+		t[i] = make([]int, cols)
+	}
+	return t
+}
+
+// transpose: LeetCode 867. m×n jadvaldan yangi n×m jadval qaytaradi.
+// Natijada qatorlar soni = kiruvchining ustunlar soni. Kiruvchi jadval oʻzgarmaydi.
+func transpose(matrix [][]int) [][]int {
+	m, n := len(matrix), len(matrix[0])
+	t := yangi(n, m)
+	for i := range m {
+		for j := range n {
+			t[j][i] = matrix[i][j]
+		}
+	}
+	return t
+}
+
+// transposeBlok: xuddi shu natija, jadvalni b×b bloklarga boʻlib.
+func transposeBlok(matrix [][]int, b int) [][]int {
+	t := yangi(len(matrix[0]), len(matrix))
+	blokla(matrix, t, b)
+	return t
+}
+
+// blokla: m'ni t'ga b×b bloklab aylantiradi. Bitta blok ichida m'ning b qatori va
+// t'ning b qatori ishlatiladi: b ni kichik tanlasak, ikkala tomon ham keshda qoladi.
+// Chetdagi bloklar kichikroq boʻladi (min).
+func blokla(m, t [][]int, b int) {
+	rows, cols := len(m), len(m[0])
+	for i0 := 0; i0 < rows; i0 += b {
+		for j0 := 0; j0 < cols; j0 += b {
+			for i := i0; i < min(i0+b, rows); i++ {
+				for j := j0; j < min(j0+b, cols); j++ {
+					t[j][i] = m[i][j]
+				}
+			}
+		}
+	}
+}
+```
+
+- `yangi(rows, cols)` ("new") — a table of `rows` rows, each row created with its own `make` (the `[][]int` picture from the video).
+- `transpose`: `m, n := len(matrix), len(matrix[0])`; the result is `yangi(n, m)`; the outer loop `i` (`m` times), the inner loop `j` (`n` times); `t[j][i] = matrix[i][j]`.
+- `transposeBlok` and `blokla`: the two outer loops move the top-left corner of the block (`i0`, `j0`) by `b`, the two inner loops walk inside the block. The edge blocks are smaller: `min(i0+b, rows)`.
+- One `make([]int, m*n)` array sliced into rows is also correct and common; it changes the memory layout, so it was not measured here.
+
+```console
+$ go test ./solution/
+ok  	dsa/solution	0.015s
+```
+
+`go test` does not check the speed of the blocked version (time is noisy). To measure: `cd solution && taskset -c 2 go test -run '^$' -bench Blok -count 1`.
+
+</details>
+
+## Sources
+
+- The original problem: [LeetCode 867. Transpose Matrix](https://leetcode.com/problems/transpose-matrix/).
+- The RAM model: Cormen, Leiserson, Rivest, Stein, [*Introduction to Algorithms*](https://mitpress.mit.edu/9780262033848/introduction-to-algorithms/), 3rd edition, §2.2.
+- The memory hierarchy and blocking: Bryant & O'Hallaron, *CS:APP*, 3rd edition, ch. 6; CMU 15-213: [The Memory Hierarchy](https://www.cs.cmu.edu/~213/lectures/09-memory-hierarchy.pdf), [Cache Memories](https://www.cs.cmu.edu/~213/lectures/10-cache-memories.pdf).
+- Ulrich Drepper, [What Every Programmer Should Know About Memory](https://lwn.net/Articles/252125/) (2007), §3.3.2, §6.2, §6.3.
+- Hennessy & Patterson, *Computer Architecture*, 6th edition, §2.3 (nonblocking caches).
+- Igor Ostrovsky, [Gallery of Processor Cache Effects](https://igoro.com/archive/gallery-of-processor-cache-effects/), example 1.
+- Go: [`testing.B.Loop`](https://pkg.go.dev/testing#B.Loop), [`testing.B.ReportMetric`](https://pkg.go.dev/testing#B.ReportMetric), [`runtime.GC`](https://pkg.go.dev/runtime#GC), [Go spec: Slice types](https://go.dev/ref/spec#Slice_types), [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat).
+- Go source, go1.27.4: [`runtime/malloc.go`, L10–L15](https://github.com/golang/go/blob/go1.27.4/src/runtime/malloc.go#L10-L15) and [L967–L985](https://github.com/golang/go/blob/go1.27.4/src/runtime/malloc.go#L967-L985), [`runtime/mgc.go`, L5–L10](https://github.com/golang/go/blob/go1.27.4/src/runtime/mgc.go#L5-L10).
+- Linux: [sysfs `cpu*/cache`](https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-devices-system-cpu), [`taskset(1)`](https://man7.org/linux/man-pages/man1/taskset.1.html).
+- All measurements from the video, the medians and the spread: the course folder's [`natija/`](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-01-kesh/natija) directory (`olchov.sh`, `muhit.txt`, `benchstat.txt`).
+
+Results are from `go1.27.4 linux/amd64`, Intel i5-12450H, 2026-12-01. The measurements from `natija/` are quoted from the saved files; the outputs with `$ go test`, `$ go run` and `taskset` were run on that day.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-01-kesh)
+
+---
+
+← Previous lesson: [DSA-A.03](/lab/youtube/dsa/dsa-a-03/en) · Next lesson: [DSA-A.07](/lab/youtube/dsa/dsa-a-07/en) → · [All lessons](/lab/youtube/dsa)
+
+</div>
