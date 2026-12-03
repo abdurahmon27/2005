@@ -1,0 +1,669 @@
+---
+title: "Backpressure: честный отказ при исчерпании ёмкости"
+date: "2026/12/03"
+description: "Ограничьте общую ёмкость и срок работы перед медленной зависимостью; измерьте 503, Retry-After, p99, горутины и RSS."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 1
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-08/ru"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-08"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-08/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-08/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-08"
+---
+
+<div lang="ru">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-9-08) · **Русский** · [English](/lab/youtube/gb/gb-9-08/en)  
+Урок GB-9.08 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-08) · ▶️ видео скоро · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-08-bosim)
+
+> Это полная письменная версия видеоурока: по ней можно учиться, не смотря (и не слушая) видео. Само видео на узбекском языке.
+
+## Что вы узнаете
+
+Сервис подготовки текста уведомлений в bozor замедлился. Когда ожидающие запросы занимают память, в какой момент нужно отклонять новую работу?
+
+**Одна идея:** ограничьте общую ёмкость и время жизни работы до начала дорогой операции. Не накапливайте лишние запросы в бесконечном ожидании.
+
+После урока вы сможете:
+
+- ограничить параллельную работу восемью общими местами;
+- вернуть `503` и `Retry-After` до выделения payload, если свободных мест нет;
+- задать принятой работе срок context на основе родительского запроса;
+- измерить p99 успешных ответов, память и отказы вместе.
+
+| Слово | Простой смысл | Английский термин |
+|---|---|---|
+| backpressure | принимать работу с учётом доступной ёмкости | backpressure |
+| семафор | считать места для параллельной работы | semaphore |
+| сброс нагрузки | отклонять лишнюю работу до её дорогой части | load shedding |
+
+Два измерения: **p99** — 99-й перцентиль времени успешных ответов; **RSS** — резидентная память процесса.
+Для времени жизни работы повторно используем правило срока context из GB-7.03.
+
+## Что нужно знать заранее
+
+- [GB-9.07 · Cache-aside](/lab/youtube/gb/gb-9-07/ru), [GB-7.04 · Ограниченные worker'ы](/lab/youtube/gb/gb-7-04/ru): зависимости из плана; повторное использование результатов и ограничение параллельной работы.
+- [GB-9.06 · Курсорная пагинация](/lab/youtube/gb/gb-9-06/ru): этот snapshot продолжает его `solution/`. Кода кэша из GB-9.07 в этой папке нет.
+- [GB-7.01 · Горутина](/lab/youtube/gb/gb-7-01/ru), [GB-7.02 · Канал](/lab/youtube/gb/gb-7-02/ru), [GB-7.03 · Context и select](/lab/youtube/gb/gb-7-03/ru): ожидание, буфер и отмена.
+- [GB-1.05 · Условия](/lab/youtube/gb/gb-1-05/ru), [GB-1.06 · Циклы](/lab/youtube/gb/gb-1-06/ru), [GB-1.07 · Функции и error](/lab/youtube/gb/gb-1-07/ru), [GB-1.08 · Тесты](/lab/youtube/gb/gb-1-08/ru), [GB-2.01 · Слайсы](/lab/youtube/gb/gb-2-01/ru), [GB-2.03 · Структуры](/lab/youtube/gb/gb-2-03/ru), [GB-2.04 · Указатели](/lab/youtube/gb/gb-2-04/ru), [GB-2.05 · Методы](/lab/youtube/gb/gb-2-05/ru), [GB-2.06 · Пакеты](/lab/youtube/gb/gb-2-06/ru), [GB-2.07 · Интерфейсы](/lab/youtube/gb/gb-2-07/ru), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/ru): типы, получатель метода и очистка при возврате.
+- [GB-4.03 · HTTP-обработчик](/lab/youtube/gb/gb-4-03/ru), [GB-4.05 · Mux](/lab/youtube/gb/gb-4-05/ru), [GB-6.02 · Problem JSON](/lab/youtube/gb/gb-6-02/ru), [GB-6.07 · Rate limit](/lab/youtube/gb/gb-6-07/ru): обёртки обработчиков, формат ошибки и `429`.
+- [GB-9.02 · Retry](/lab/youtube/gb/gb-9-02/ru), [GB-9.03 · Идемпотентность](/lab/youtube/gb/gb-9-03/ru), [GB-9.05 · Webhook](/lab/youtube/gb/gb-9-05/ru): повторные попытки и заключительный вопрос на повторение.
+- [GB-5.02 · Docker и Postgres](/lab/youtube/gb/gb-5-02/ru), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/ru), [GB-8.04 · Образ Docker](/lab/youtube/gb/gb-8-04/ru): среда полных тестов и настройки сборки Go.
+
+**Вспомните:** у двух заказов одинаковое значение `created_at`. Что возможно, если курсор хранит только время?
+**A)** ничего не потеряется · **B)** строка с этим временем пропадёт из выдачи · **C)** повторится всё.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Одно время не различает строки с одинаковой меткой. Граница `(created_at, id)` делает порядок однозначным; A не гарантировано, C не обязательно.
+
+</details>
+
+Начните в `go-backend-uz/lessons/gb-9-08-bosim`. Нужны Go, Linux и shell; для полных тестов bozor также нужен Docker Compose.
+Go Playground не предоставляет нужные процессы, измерения Linux RSS и Postgres.
+Скрипт измерений записывает `_video/*.json`. Чтобы сохранить исходные результаты, работаем в новой копии под `/tmp/gb908-doc-sol`.
+Следующий `cd` меняет рабочую папку; эта вспомогательная копия — дополнительная лабораторная среда вне курса.
+
+```bash
+mkdir -p /tmp/gb908-doc-sol
+cp -a . /tmp/gb908-doc-sol/course
+cd /tmp/gb908-doc-sol/course
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4
+```
+
+`GOTOOLCHAIN` выбирает версию Go; `CGO_ENABLED=0` убирает требование gcc. Следующие команды выполняйте в этом окружении и копии.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+## Ожидание медленной зависимости тоже расходует ресурсы
+
+`GET /notification-preview` лишь имитирует подготовку текста уведомления. Сообщение не отправляется, заказ не создаётся, внешних вызовов нет.
+**Зависимость**, или dependency, — сервис, от которого зависит наша работа; здесь его заменяет `internal/notice.Client`.
+Он выполняет восемь работ параллельно; каждый таймер выставлен на 80 ms.
+Из-за планирования фактическое ожидание может быть дольше.
+Каждый вызов `Preview` выделяет и заполняет 128 KiB **payload**, то есть обрабатываемых байтов.
+`runtime.KeepAlive` сохраняет их живыми до возврата функции. Искусственный размер делает расход памяти заметным; реальный сервис измеряйте отдельно.
+KiB = 1024 байта; MiB = 1024 KiB.
+
+| Состояние | Работа зависимости | Ожидающая работа | Payload |
+|---|---|---|---|
+| пришли 8 работ | 8 заняты | 0 | 8 × 128 KiB |
+| пришла 9-я без защиты | всё ещё 8 заняты | 1 | 9 × 128 KiB |
+| пришла 9-я с защитой | всё ещё 8 заняты | новой очереди нет | только предыдущие 8 работ |
+
+`cmd/bosimlab` и `cmd/yuk` — отдельные процессы. Сервер получает динамический порт `127.0.0.1`; память генератора не входит в RSS сервера.
+Генератор **open-loop** начинает запросы по расписанию, не ожидая ответов.
+Каждый этап 80/s, 240/s, 480/s запускает запросы три секунды, затем ждёт завершения всех начатых.
+На каждом этапе запускается новый сервер. Скрипт собирает binary во временной папке и закрывает созданные им процессы.
+
+`qabul` («принято») на самом деле считает успешные `204`, а не все допущенные работы.
+`rad` («отказ») считает `503` с `Retry-After: 1`. Это может быть переполнение до допуска или ошибка после допуска.
+`xato` («ошибка») считает ошибки транспорта и неожиданный статус или заголовок; сюда попадает и starter-ответ 503 по сроку/отмене без `Retry-After`. Во всех трёх повторных запусках `xato=0`. В этих запусках ошибок по истечении срока не наблюдалось.
+p99 берётся по индексу `ceil(n × 0.99) - 1` в отсортированном времени успешных ответов.
+Отсчёт идёт от запланированного начала до возврата `client.Get`, то есть получения заголовков ответа; тело читается позже.
+У `204` тела нет. `kechikish` («задержка») — максимальное отставание фактического старта горутины от запланированного времени.
+
+Каждые 10 ms сервер опрашивает `runtime.NumGoroutine()` и `VmRSS` в `/proc/self/status`.
+Первый считает все живые горутины сервера, включая работу вне зависимости.
+RSS — приблизительное наблюдение резидентной памяти, а не только Go heap или payload. Пик по выборкам может пропустить короткий всплеск между замерами.
+
+## Принять всё не значит ответить быстро
+
+`cheksiz` («без ограничения») практически не отказывает: ёмкость Gate равна 100000, защитный срок — 12 s.
+У зависимости по-прежнему восемь мест. После выделения payload остальные работы ждут перед ней.
+Этот эксперимент не вызывает OOM, то есть нехватку памяти. Длительная перегрузка может исчерпать память; точка отказа зависит от среды.
+
+**Предскажите:** что вырастет при 480/s?
+**A)** p99 и память · **B)** всё завершится за 80 ms · **C)** сервер сам вернёт 503.
+
+<details>
+<summary>Ответ</summary>
+
+**A.** Дополнительные горутины не увеличивают ёмкость зависимости. B забывает ожидание в очереди; для C нужно явное решение об отказе.
+
+</details>
+
+Ниже результаты наших повторных запусков 2026-12-03. Числа из видео отдельно приведены в таблице далее.
+Машина показала 12 логических CPU; начальный load average был `10.10 / 8.68 / 6.27`.
+К концу нагрузочных запусков он достиг `12.33 / 9.76 / 6.86`; это не проценты использования CPU.
+Очередь рендера и другие агенты занимали CPU; эти значения не являются универсальной гарантией.
+
+```console
+$ ./_video/olchash.sh cheksiz
+tezlik=80 jami=240 qabul=240 rad=0 xato=0
+p99=85ms goroutine=17 RSS=12MiB kechikish=3.7ms
+tezlik=240 jami=720 qabul=720 rad=0 xato=0
+p99=4283ms goroutine=860 RSS=84MiB kechikish=3.6ms
+tezlik=480 jami=1440 qabul=1440 rad=0 xato=0
+p99=11460ms goroutine=2294 RSS=189MiB kechikish=5.3ms
+```
+
+При 480/s все 1440 ответов успешны, но p99 равен 11460 ms. Принятие всех запросов не устраняет время очереди и расход памяти.
+
+## Ограничьте допуск до выделения payload
+
+**Допуск**, или admission, — решение начать работу. Создайте Gate один раз: все запросы разделяют его `slots`.
+Каждое значение в канале обозначает занятое место; достаточно `struct{}{}`, поскольку данные передавать не нужно.
+Это **семафор**: когда восемь мест заняты, девятая работа не допускается.
+**Non-blocking try-acquire** — попытка занять место без ожидания. Если `select` не может отправить значение, `default` сразу отказывает: это сброс нагрузки.
+
+| Шаг | `len(slots)` | Результат |
+|---|---:|---|
+| начало | 0 | 8 свободных мест |
+| завершились 8 отправок | 8 | 8 работ продолжаются |
+| 9-й запрос, `default` | 8 | 503; `next` не вызывается |
+| один обработчик вернулся | 7 | `defer` освободил место |
+| новая отправка | 8 | началась новая работа |
+
+Полный файл общей защиты:
+
+```go filename="internal/admission/admission.go" showLineNumbers
+// Package admission cheklangan parallel ish: joy yoʻq boʻlsa kutmasdan 503.
+package admission
+
+import (
+	"context"
+	"net/http"
+	"time"
+)
+
+type Gate struct {
+	slots   chan struct{}
+	timeout time.Duration
+	reject  http.Handler
+}
+
+// reject — ixtiyoriy API format adapteri; konstruktor faqat bitta handler oladi.
+func New(limit int, timeout time.Duration, reject ...http.Handler) *Gate {
+	if limit < 1 || timeout <= 0 {
+		panic("sigʻim va muddat musbat boʻlsin")
+	}
+	if len(reject) > 1 {
+		panic("bitta rad handler kerak")
+	}
+	g := &Gate{slots: make(chan struct{}, limit), timeout: timeout}
+	if len(reject) == 1 {
+		g.reject = reject[0]
+	}
+	return g
+}
+
+// Wrap ichida goroutine ochilmaydi. next context bekor boʻlishini hurmat qilishi shart.
+// Bu limit — bitta jarayondagi expensive ishlar; TCP ulanishlari sonining limiti emas.
+func (g *Gate) Wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case g.slots <- struct{}{}:
+			defer func() { <-g.slots }()
+		default:
+			if g.reject != nil {
+				g.reject.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "sigʻim toʻldi", http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), g.timeout)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+```
+
+| Строка | Код | Что делает |
+|---|---|---|
+| 1–8 | `package`, `import` | Комментарий описывает пакет; подключаются API context, HTTP и времени. |
+| 10–14 | `Gate` | `slots` — общая занятость; `timeout` — время жизни работы; `reject` — необязательный обработчик отказа. |
+| 16–20 | `New`, `...http.Handler`, `panic` | `...` принимает ноль или несколько аргументов как слайс; ёмкость и срок должны быть положительными. |
+| 21–23 | `len(reject) > 1` | Несколько адаптеров отказа считаются ошибкой программирования. |
+| 24 | `&Gate`, `make` | Создаёт Gate, указатель на который вернётся, и пустой канал ёмкостью `limit`. |
+| 25–29 | `reject[0]`, `return g` | Сохраняет единственный адаптер, если он передан, и возвращает общий Gate. |
+| 31–34 | `Wrap`, `*Gate`, `HandlerFunc` | Pointer receiver (получатель-указатель) использует тот же Gate; функция становится HTTP-обработчиком; `w` — ответ, `r` — запрос. |
+| 35–37 | `select`, `<-`, `defer` | Занимает место, если отправка возможна сейчас; при возврате получает значение и освобождает место. |
+| 38–42 | `default`, `g.reject` | При заполнении пишет специальный ответ и возвращается. `nil` означает отсутствие адаптера. |
+| 43–46 | `Header().Set`, `http.Error` | Сначала пишет заголовок, затем стандартные 503 и текст; `return` не допускает дорогую работу. |
+| 47–49 | `WithTimeout`, `cancel`, `WithContext` | Создаёт срок от родительского запроса, откладывает очистку и вызывает `next` с новым context. |
+| 50–51 | `})`, `}` | Закрывает функцию обработчика и `Wrap`; пустые строки разделяют код. |
+
+`Wrap` не запускает новую горутину. `net/http` уже передал запрос обработчику.
+Создание Gate внутри каждого запроса даёт каждому отдельные восемь мест и уничтожает общую защиту.
+
+`503 Service Unavailable` подходит для временной перегрузки или обслуживания.
+`429 Too Many Requests` подходит, когда пользователь превысил число запросов за интервал времени: rate limiting.
+RFC 6585 не предписывает способ определения пользователя и подсчёта запросов; ограничение одним IP не обязательно.
+Контракт этого API использует 503 для общей ёмкости зависимости и 429 для квоты частоты запросов клиента.
+
+`Retry-After: 1` рекомендует подождать секунду перед повторной попыткой.
+RFC допускает дату или неотрицательное целое число секунд; заголовок необязателен и успеха не обещает.
+`http.Error` пишет обычный текст; для API выбираем адаптер problem JSON ниже.
+
+## Срок должен включать ожидание зависимости
+
+**Вопрос:** восемь мест заняты; один обработчик вернул ошибку, и его `defer` выполнился. Что произойдёт со следующим запросом?
+**A)** займёт освобождённое место · **B)** получит 503 из-за предыдущей ошибки · **C)** канал закроется.
+
+<details>
+<summary>Ответ</summary>
+
+**A.** `defer` выполняется при возврате обработчика независимо от успеха. B путает ошибку и занятость; для C нет вызова `close`.
+
+</details>
+
+`context.WithTimeout(r.Context(), g.timeout)` начинается после допуска. Сам допуск не ждёт, поэтому всё дальнейшее ожидание зависимости входит в срок.
+Если родительский context закончится раньше, дочерний тоже завершится; `WithContext(ctx)` передаёт сигнал в `next`.
+Сервер отменяет контекст запроса при закрытии клиентского соединения, отмене HTTP/2-запроса и возврате `ServeHTTP`.
+`defer cancel()` своевременно освобождает связанные ресурсы. Context не убивает горутину принудительно; зависимость должна наблюдать сигнал.
+
+В следующем файле `Client.Preview` наблюдает `Done()` и при ожидании места, и при ожидании рабочего таймера.
+`Client.Handler` — простой лабораторный HTTP-адаптер; намеренно пропущенный заголовок вы исправите в домашнем задании.
+
+```go filename="internal/notice/notice.go" showLineNumbers
+// Package notice — bildirishnoma matnini tayyorlashning boshqariladigan simulyatsiyasi.
+// Haqiqiy xabar yubormaydi, buyurtma yaratmaydi, tashqi xizmatga ulanmaydi.
+package notice
+
+import (
+	"context"
+	"net/http"
+	"runtime"
+	"time"
+)
+
+type Client struct {
+	slots chan struct{}
+	delay time.Duration
+}
+
+func New(capacity int, delay time.Duration) *Client {
+	if capacity < 1 || delay <= 0 {
+		panic("sigʻim va kechikish musbat boʻlsin")
+	}
+	return &Client{slots: make(chan struct{}, capacity), delay: delay}
+}
+
+func (c *Client) Preview(ctx context.Context) error {
+	// Ataylab real ish hajmi: admission'dan keyin ajratiladigan 128 KiB payload.
+	payload := make([]byte, 128*1024)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	defer func() { runtime.KeepAlive(payload) }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case c.slots <- struct{}{}:
+		defer func() { <-c.slots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	timer := time.NewTimer(c.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := c.Preview(r.Context()); err != nil {
+			// TASK.md: vaqtinchalik deadline xatosiga ham qayta urinish tavsiyasini qoʻshing.
+			http.Error(w, "dependency muddati tugadi", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+```
+
+| Строка | Код | Что делает |
+|---|---|---|
+| 1–10 | пакет и импорты | Описывает границы имитации; подключает context, HTTP, runtime и time. |
+| 12–22 | `Client`, `New` | Хранит отдельный канал зависимости и задержку; проверяет положительные параметры и возвращает указатель. |
+| 24–30 | `Preview`, `make`, `range`, `KeepAlive` | Выделяет payload `[]byte`, пишет `byte(i)` в каждый байт и сохраняет живым до возврата. |
+| 31–33 | `ctx.Err()` | Возвращает ошибку для уже отменённой работы. |
+| 34–39 | первый `select` | Ждёт место зависимости или отмену; `defer` освобождает занятое место. |
+| 40–41 | `NewTimer`, `Stop` | Создаёт таймер с сигналом после `delay`; останавливает при возврате. |
+| 42–48 | второй `select` | Ждёт `timer.C` или `ctx.Done()`; на обоих путях проверяет ошибку context. |
+| 50–52 | `Handler`, `Preview(r.Context())` | Превращает метод Client в HTTP-обработчик и передаёт контекст запроса. |
+| 53–56 | ветка ошибки | Пишет текст 503; starter здесь пропускает `Retry-After`. |
+| 57–59 | `StatusNoContent` | При успехе пишет 204 без тела; закрывает адаптер и метод. |
+
+У неотменённого context `Err()` равен `nil`; срабатывание таймера тогда означает успех.
+Если готовы оба `case`, `select` не отдаёт приоритет отмене.
+Проверка `ctx.Err()` на пути таймера позволяет не потерять уже наблюдаемую отмену.
+Атомарной гарантии против отмены сразу после проверки это не даёт.
+Передавайте тот же context реальному HTTP-вызову зависимости; игнорирующая сигнал работа удерживает место до возврата.
+
+## Подключите bozor и измерьте снова
+
+Новый маршрут mux:
+
+```go
+mux.Handle("GET /notification-preview",
+	protectPreview(previewWork(notice.New(8, 80*time.Millisecond)),
+		8, 250*time.Millisecond))
+```
+
+Первая строка регистрирует путь. Вторая создаёт восемь мест зависимости с задержкой 80 ms и вызывающий её `previewWork`.
+Третья задаёт восемь мест допуска и срок 250 ms.
+В starter `protectPreview` только возвращает `next`; **защита API не подключена до выполнения домашнего задания**.
+Лаборатория `cmd/bosimlab` без базы уже подключает Gate, поэтому измерения можно выполнить сейчас.
+
+**Предскажите:** что будет с p99 успешных ответов при той же нагрузке, если отказывать сразу, до выделения payload?
+**A)** вырастет с очередью · **B)** останется близким ко времени зависимости · **C)** упадёт до нуля.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** В этом опыте восемь мест допуска соответствуют восьми местам зависимости. A предполагает бесконечных ожидающих; C забывает реальную работу 80 ms.
+
+</details>
+
+```console
+$ ./_video/olchash.sh chegara
+tezlik=80 jami=240 qabul=240 rad=0 xato=0
+p99=84ms goroutine=17 RSS=12MiB kechikish=2.5ms
+tezlik=240 jami=720 qabul=288 rad=432 xato=0
+p99=83ms goroutine=21 RSS=13MiB kechikish=2.5ms
+tezlik=480 jami=1440 qabul=296 rad=1144 xato=0
+p99=84ms goroutine=23 RSS=13MiB kechikish=3.9ms
+```
+
+При 480/s успешно завершились 296 работ, 1144 запроса получили 503. Отказы не входят в успешный p99, но остаются в отчёте.
+
+Ниже каждая пара — **видео / наш повторный запуск**. Значения видео процитированы из сохранённых результатов и не выданы за новые измерения.
+
+| Режим | Запросов/s | 204 | 503 | 204 p99 ms | Пик горутин | RSS MiB | Задержка запуска ms |
+|---|---:|---:|---:|---|---|---|---|
+| cheksiz | 80 | 240 / 240 | 0 / 0 | 91 / 85 | 19 / 17 | 13 / 12 | 5.2 / 3.7 |
+| cheksiz | 240 | 720 / 720 | 0 / 0 | 4280 / 4283 | 859 / 860 | 83 / 84 | 3.3 / 3.6 |
+| cheksiz | 480 | 1440 / 1440 | 0 / 0 | 11469 / 11460 | 2291 / 2294 | 196 / 189 | 3.5 / 5.3 |
+| chegara | 80 | 240 / 240 | 0 / 0 | 82 / 84 | 17 / 17 | 12 / 12 | 1.1 / 2.5 |
+| chegara | 240 | 288 / 288 | 432 / 432 | 83 / 83 | 22 / 21 | 13 / 13 | 4.2 / 2.5 |
+| chegara | 480 | 296 / 296 | 1144 / 1144 | 82 / 84 | 22 / 23 | 13 / 13 | 2.4 / 3.9 |
+| kutish | 80 | 240 / 240 | 0 / 0 | 82 / 84 | 17 / 17 | 12 / 12 | 1.1 / 3.4 |
+| kutish | 240 | 720 / 720 | 0 / 0 | 4289 / 4295 | 861 / 861 | 28 / 28 | 1.4 / 3.4 |
+| kutish | 480 | 1440 / 1440 | 0 / 0 | 11471 / 11510 | 2292 / 2297 | 52 / 52 | 1.0 / 14.5 |
+
+Защита не сократила работу зависимости; она остановила накопление ожидающих. Общий пик горутин по выборкам закономерно больше восьми.
+В этом диапазоне успешный p99 около 83–84 ms; строгой гарантии ответа за 250 ms при любой сетевой нагрузке нет.
+Защитный срок 12 s ограничивает опыт `cheksiz` сверху; более длинная очередь дала бы другой результат.
+
+Прочитайте последний `chegara.json` из копии без новой нагрузки:
+
+```console
+$ ./_video/natija.sh chegara
+qabul=296 rad=1144
+p99=84ms
+goroutine=23
+RSS=13MiB
+```
+
+## Глубже (необязательно): локальный лимит и повторные попытки
+
+Gate ограничивает дорогую работу одного процесса. Глобального лимита всех HTTP-горутин или TCP-соединений он не даёт.
+Reverse proxy и таймауты сервера обеспечивают отдельную защиту. Для каждой зависимости выбирайте отдельный Gate.
+Три копии сервера по восемь мест могут допустить в сумме 24 активные работы.
+Учитывайте общую ёмкость зависимости; локальный семафор не является общей квотой.
+
+Если нужна отдельная очередь worker'ов, ограничьте и её ёмкость. Создайте context до постановки в очередь и наблюдайте `Done` во время ожидания.
+В `golang.org/x/sync/semaphore` метод `Acquire(ctx, n)` ждёт места; `TryAcquire(n)` не ждёт и возвращает bool.
+Различие соответствует нашей обычной отправке и `select/default`. Сегодняшний код этот пакет не импортирует.
+
+`Retry-After` не обещает восстановления сервиса. Нужны backoff, jitter и ограниченные попытки из GB-9.02; одновременные повторы снова заполнят ёмкость.
+Preview — операция чтения. Для повторных записей с побочными эффектами применяйте правила идемпотентности GB-9.03.
+Время успешных ответов, память и отказы должны быть видны в одном отчёте. Следующий урок по порядку публикации — DSA-A.05: рекурсия и стек вызовов; затем GB-10.01: метрики.
+
+## Частые ошибки
+
+**1. Добавить только буферизованный канал.** Ошибочный фрагмент из видео:
+
+```go
+slots <- struct{}{}
+defer func() { <-slots }()
+ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
+```
+
+Это не ошибка компиляции. Обычная отправка ждёт свободного места; обработчики накапливаются вне канала.
+Срок 250 ms начинается после ожидания. Что будет с p99?
+**A)** не превысит 250 ms · **B)** снова вырастет вместе с очередью · **C)** сразу 503.
+
+<details>
+<summary>Ответ</summary>
+
+**B.** Срок не учитывает очередь. A принимает внутренний timeout работы за общее время; для C нет ветки `default`.
+
+</details>
+
+```console
+$ ./_video/olchash.sh kutish
+tezlik=80 jami=240 qabul=240 rad=0 xato=0
+p99=84ms goroutine=17 RSS=12MiB kechikish=3.4ms
+tezlik=240 jami=720 qabul=720 rad=0 xato=0
+p99=4295ms goroutine=861 RSS=28MiB kechikish=3.4ms
+tezlik=480 jami=1440 qabul=1440 rad=0 xato=0
+p99=11510ms goroutine=2297 RSS=52MiB kechikish=14.5ms
+```
+
+При 480/s p99 равен 11510 ms: таймер 250 ms не исправил бесконечное ожидание.
+RSS — 52 MiB: payload выделяется после получения места, но ожидающие обработчики остаются.
+Исправление: верните `select/default` из Gate. Если очередь нужна, совместите ограниченную ёмкость, ранний context и отмену при ожидании.
+
+**2. Забыть заголовок при истечении срока.** Ветка ошибки `Client.Handler` показана в полном файле выше.
+Проверим эту ошибку отдельно; база не нужна:
+
+```console
+$ go test ./internal/notice -run '^TestDeadlineRetryAfter$' -count=1
+--- FAIL: TestDeadlineRetryAfter (0.01s)
+    tekshiruv_test.go:21: deadline javobida Retry-After: 1 boʻlishi kerak, hozir ""
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/notice	0.007s
+FAIL
+```
+
+`FAIL` означает провал теста; `tekshiruv_test.go:21` — место проверки, которая сообщила об ошибке.
+Сообщение говорит, что в ответе по истечении срока нет `Retry-After: 1`. Это не адрес ошибочной строки рабочего кода.
+Правильная последовательность:
+
+```go
+w.Header().Set("Retry-After", "1")
+http.Error(w, "dependency muddati tugadi", http.StatusServiceUnavailable)
+return
+```
+
+Вызов `Header().Set` после `http.Error` тоже опоздает: обычные заголовки ответа уже записаны.
+Тест читает `rec.Result().Header`, снимок заголовков, отправляемых клиенту.
+
+**3. Считать, что context остановит работу сам.** Зависимость, игнорирующая отмену, продолжает работать.
+Место Gate освобождается только при возврате обработчика. Нужно наблюдать `Done` и передавать context реальному вызову.
+
+## Проверьте себя
+
+**1.** Почему буфер на восемь мест не защищает от неограниченного числа ожидающих?
+
+<details>
+<summary>Ответ</summary>
+
+Буфер хранит восемь отправок; остальные отправляющие обработчики могут ждать снаружи. `default` отклоняет лишние запросы без ожидания.
+
+</details>
+
+**2.** Почему родитель — `r.Context()`? Что потеряется с `context.Background()`?
+
+<details>
+<summary>Ответ</summary>
+
+Отмена родительского запроса доходит до ребёнка. С `Background` отключение клиента автоматически не доходит до этого ребёнка; остаётся только новый timeout.
+
+</details>
+
+**3.** Обработчик за Gate на одно место вернул ошибку. Другой работы нет. Что произойдёт с новым запросом?
+**A)** займёт место · **B)** вечный 503 · **C)** panic закрытого канала.
+
+<details>
+<summary>Ответ</summary>
+
+**A.** `defer` вернул место несмотря на ошибку. Канал не закрыт; 503 пишется только при невозможности занять место.
+
+</details>
+
+**4.** GB-9.05: подпись webhook проверяется по заново закодированному JSON или по исходному body?
+
+<details>
+<summary>Ответ</summary>
+
+По точным исходным байтам. Повторное кодирование может изменить подписанные байты.
+
+</details>
+
+## Домашнее задание
+
+[Папка курса](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-08-bosim), [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-9-08-bosim/TASK.md), [ответы](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-08-bosim/solution).
+В README уровней сложности нет; эти уровни назначены для письменного урока.
+
+1. 🟡 Оберните `protectPreview(next, limit, timeout)` через `admission.New` и `Wrap`. Используйте параметры; создайте Gate один раз при построении обработчика.
+2. 🟡 Передайте `http.HandlerFunc(previewUnavailable)` как необязательный адаптер отказа в `New`. Сохраните `503 application/problem+json`, `request_id` и `Retry-After`.
+3. 🟢 Добавьте `Retry-After: 1` в ветку ошибки `internal/notice/notice.go`. До `http.Error`; сохраните текст 503 и успешный 204.
+4. 🟢 Не меняйте тесты; выполняйте задание до их прохождения. Preview не отправляет сообщение, поэтому повторять эту операцию чтения безопасно.
+
+Для полных тестов создайте отдельную базу. Следующие вспомогательные файлы не входят в курс; порт `15598` должен быть свободен.
+`COMPOSE_FILE` выбирает файл, `COMPOSE_PROJECT_NAME` — имена ресурсов; `DATABASE_URL` направляет тесты в эту базу.
+Исходный проект Compose `gb908` и порт `5598` в этих командах не используются.
+
+```bash
+cat > /tmp/gb908-doc-sol/compose.yaml <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_PASSWORD: bozor-lab
+      POSTGRES_DB: bozor
+    ports: ["127.0.0.1:15598:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      interval: 1s
+      retries: 30
+YAML
+cat > /tmp/gb908-doc-sol/env.sh <<'ENV'
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4
+export COMPOSE_FILE=/tmp/gb908-doc-sol/compose.yaml
+export COMPOSE_PROJECT_NAME=gb908-doc-sol
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:15598/bozor
+ENV
+source /tmp/gb908-doc-sol/env.sh
+docker compose up -d --wait db
+```
+
+`up -d --wait db` запускает базу в фоне и ждёт готовности. У нас работал `postgres (PostgreSQL) 18.7`.
+В каждом новом терминале выполняйте `source /tmp/gb908-doc-sol/env.sh` из копии.
+
+```console
+$ gofmt -l .
+```
+
+```console
+$ go vet ./...
+```
+
+Вывод обеих команд пуст. Полная проверка; `cd solution` переходит в модуль решения:
+
+```bash
+./_video/vazifa.sh
+(cd solution && go test ./...)
+```
+
+Мы повторно выполнили `./_video/vazifa.sh` из starter и `go test ./...` из решения.
+В starter упали три теста задания: `TestPreviewAdmissionTask`, `TestPreviewDeadlineTask`, `TestDeadlineRetryAfter`.
+Все пакеты решения прошли. Полные логи тестов здесь не цитируются из-за длины; одна настоящая отдельная ошибка показана выше.
+Тесты проверяют отсутствие вызова `next` при заполнении, возврат места, срок ребёнка, отмену родителя и problem JSON.
+`TestWaitingAndActiveCancellation` проверяет отмену в ожидании места зависимости, отмену активной работы и последующее успешное использование.
+
+<details>
+<summary>Разбор решения</summary>
+
+Этот полный файл взят из модуля решения. Строки 1–8 — пакет и импорты; строка 10 описывает формат отказа.
+Строки 11–14 сначала ставят заголовок, затем пишут статус и текст через прежние `newProblem/writeProblem`.
+Строки 16–24 вызывают зависимость с контекстом запроса; при ошибке используют тот же адаптер отказа, при успехе возвращают 204.
+Строки 26–29 создают один общий Gate из параметров и адаптера отказа, затем оборачивают `next`.
+Пустые строки разделяют код; закрывающие скобки завершают вспомогательные функции и границы обработчика.
+
+```go filename="solution/cmd/api/preview.go" showLineNumbers
+package main
+
+import (
+	"github.com/abdurahmon27/bozor/internal/admission"
+	"github.com/abdurahmon27/bozor/internal/notice"
+	"net/http"
+	"time"
+)
+
+// previewUnavailable avval sarlavha, keyin avvalgi problem+json kontraktini yozadi.
+func previewUnavailable(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "1")
+	writeProblem(w, newProblem(http.StatusServiceUnavailable, "Bildirishnoma xizmati vaqtincha band"))
+}
+
+func previewWork(client *notice.Client) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := client.Preview(r.Context()); err != nil {
+			previewUnavailable(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// protectPreview — TASK.md: shu next handler'ni umumiy sigʻim va muddat bilan oʻrang.
+func protectPreview(next http.Handler, limit int, timeout time.Duration) http.Handler {
+	return admission.New(limit, timeout, http.HandlerFunc(previewUnavailable)).Wrap(next)
+}
+```
+
+Исправление `notice` — три строки выше: заголовок → `http.Error` → `return`.
+`previewUnavailable` сохраняет контракт problem JSON и request_id; отличайте его от обычного текста лаборатории.
+
+</details>
+
+После проверки удалите только созданные вами ресурсы `gb908-doc-sol`:
+
+```bash
+docker compose down -v
+```
+
+## Источники
+
+- Точные ссылки на API из видео: [NumGoroutine](https://pkg.go.dev/runtime#NumGoroutine), [Error](https://pkg.go.dev/net/http#Error), [WithTimeout](https://pkg.go.dev/context#WithTimeout), [NewTimer](https://pkg.go.dev/time#NewTimer).
+- [Go spec: каналы](https://go.dev/ref/spec#Channel_types), [отправка](https://go.dev/ref/spec#Send_statements), [select](https://go.dev/ref/spec#Select_statements), [defer](https://go.dev/ref/spec#Defer_statements), [структуры](https://go.dev/ref/spec#Struct_types).
+- [net/http: обработчики, контекст запроса, Error, ResponseWriter](https://pkg.go.dev/net/http), [context: WithTimeout, Done, Err](https://pkg.go.dev/context), [time: NewTimer и Stop](https://pkg.go.dev/time).
+- [runtime: NumGoroutine и KeepAlive](https://pkg.go.dev/runtime), [Linux: приблизительное измерение VmRSS](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html).
+- [RFC 9110 §15.6.4: 503](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6.4), [§10.2.3: Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3), [RFC 6585 §4: 429](https://www.rfc-editor.org/rfc/rfc6585.html#section-4).
+- [semaphore: Acquire и TryAcquire](https://pkg.go.dev/golang.org/x/sync/semaphore), [httptest](https://pkg.go.dev/net/http/httptest), [testing](https://pkg.go.dev/testing).
+- [Автор wrk2: отсчёт от запланированного начала](https://github.com/giltene/wrk2#wrk2).
+
+Результаты: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-12-03. Нагрузка и ограничения среды описаны выше; значения видео явно отмечены как цитаты.
+
+## Видео и код
+
+▶️ Видео скоро выйдет. Эта страница объясняет урок полностью, ждать видео не обязательно.
+
+💻 [Код и ответы к домашнему заданию на GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-08-bosim)
+
+---
+
+← Предыдущий урок: [GB-9.07](/lab/youtube/gb/gb-9-07/ru) · Следующий урок: [GB-10.01](/lab/youtube/gb#gb-10-01) → · [Все уроки](/lab/youtube/gb)
+
+</div>

@@ -1,0 +1,979 @@
+---
+title: "Cache-aside and invalidation: which reads may be stale"
+date: "2026/12/03"
+description: "Define staleness, check Memory and Redis TTL, invalidate after price writes, and measure late SET races and duplicate cache loads."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-9-07/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-9-07"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-9-07/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-9-07/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-9-07"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-9-07) · [Русский](/lab/youtube/gb/gb-9-07/ru) · **English**  
+Lesson GB-9.07 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-9-07) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-07-kesh)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+The price changed in bozor, but the catalogue still shows the old price. Which reads may be stale, and for how long?
+
+**One idea:** a cache is a temporary copy of a database value. Define permitted staleness with a rule and test first.
+
+After this lesson, you can:
+
+- separate the catalogue's staleness budget from stock and private reads;
+- replace in-process Memory with Redis and check the copy's lifetime;
+- invalidate after a price write and reproduce the late SET race;
+- combine overlapping loads of one key with singleflight and count database queries.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| cache-aside | try the copy first; load from the database on a miss | cache-aside |
+| invalidation | discard an old copy after a write | cache invalidation |
+| singleflight | share a key's ongoing work within one process | singleflight |
+
+**TTL** is a copy's time to live. **Thundering herd** means many requests send the same work to the database after a key disappears.
+Redis here is a shared key–value service outside the process. We define p50/p99 read times below.
+
+## Before you start
+
+- [GB-9.06 · Cursor pagination](/lab/youtube/gb/gb-9-06/en): the complete bozor snapshot and `(created_at, id)` ordering.
+- [GB-2.02 · Map](/lab/youtube/gb/gb-2-02/en), [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointer](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Methods](/lab/youtube/gb/gb-2-05/en), [GB-2.07 · Interface](/lab/youtube/gb/gb-2-07/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en): the types and methods below.
+- [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/en), [GB-4.02 · HTTP client](/lab/youtube/gb/gb-4-02/en), [GB-7.02 · Channel](/lab/youtube/gb/gb-7-02/en), [GB-7.03 · Context and select](/lab/youtube/gb/gb-7-03/en), [GB-4.07 · Mutex](/lab/youtube/gb/gb-4-07/en): encoding copies, cancellation, and protecting a shared map.
+- [GB-1.07 · Functions and error](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en), [GB-2.08 · Errors](/lab/youtube/gb/gb-2-08/en), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03/en), [GB-5.02 · Docker and Postgres](/lab/youtube/gb/gb-5-02/en), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.07 · Transaction](/lab/youtube/gb/gb-5-07/en): real SQL and commit.
+- [GB-6.08 · Protected bozor](/lab/youtube/gb/gb-6-08/en), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/en), [GB-8.02 · slog](/lab/youtube/gb/gb-8-02/en), [GB-9.04 · Outbox](/lab/youtube/gb/gb-9-04/en): admin access, logging, and redelivery intent.
+
+**Recall:** two orders have the same `created_at`. What prevents losing one when following a cursor page?
+**A)** time only · **B)** time + id · **C)** increase OFFSET.
+
+<details>
+<summary>Answer</summary>
+
+**B.** WHERE and ORDER BY use the same `(created_at, id)` order. A cannot break ties; C provides no stable boundary.
+
+</details>
+
+Run commands in the `go-backend-uz/lessons/gb-9-07-kesh` folder. Go Playground is insufficient: you need Go, Docker Compose, and Bash.
+Create the two helper files below without changing course files. Ports `15597` and `6397` must be free.
+`cmd/kesh` and the Redis test hard-code `6397`; `REDIS_ADDR` does not change them.
+The original Compose Postgres port is `5597`; ours is `15597`. Project, containers, and volume use the separate name `gb907-doc-sol`.
+
+```bash
+mkdir -p /tmp/gb907-doc-sol
+cat > /tmp/gb907-doc-sol/compose.yaml <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_PASSWORD: bozor-lab
+      POSTGRES_DB: bozor
+    ports: ["127.0.0.1:15597:5432"]
+    volumes: ["pgdata:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      interval: 1s
+      retries: 30
+  redis:
+    image: redis:8.4-alpine
+    command: ["redis-server", "--maxmemory", "16mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    ports: ["127.0.0.1:6397:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      retries: 30
+volumes:
+  pgdata:
+YAML
+cat > /tmp/gb907-doc-sol/env.sh <<'ENV'
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export COMPOSE_FILE=/tmp/gb907-doc-sol/compose.yaml
+export COMPOSE_PROJECT_NAME=gb907-doc-sol
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:15597/bozor
+ENV
+source /tmp/gb907-doc-sol/env.sh
+docker compose up -d --wait db redis
+```
+
+`COMPOSE_FILE` selects the file; `COMPOSE_PROJECT_NAME` selects resource names. `DATABASE_URL` directs tests and experiments to our database.
+`GOTOOLCHAIN` pins the Go version; `CGO_ENABLED=0` removes the gcc requirement.
+`up -d --wait` starts services in the background and waits for readiness. `16mb` and `allkeys-lru` bound Redis memory and allow key eviction.
+Redis does not save a disk copy: `--save ""`, `--appendonly no`. Authoritative data remains in Postgres.
+In each new terminal, run `source /tmp/gb907-doc-sol/env.sh` from this folder. Later, `cd` changes the working folder.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+Each `cmd/kesh` run creates a separate schema, runs migrations and seed, then removes that schema. Public tables stay unchanged.
+Console outputs below are from our 2026-12-03 rerun. The measurement block matches the updated stored video result.
+
+## Define staleness before storing a copy
+
+`AllowedAge("catalog")` is 5 s; `stock`, `order`, and `user` are 0. `TestStalePolicy` checks this decision.
+This helper does not automatically block every read. Route selection and caching only the public Card enforce the policy.
+
+| Read | Source | Decision |
+|---|---|---|
+| catalogue name and price | temporary Card | 5 s staleness budget |
+| stock, order, private data | Postgres | never written to this cache |
+| purchase price and stock check | Postgres transaction | do not trust the catalogue copy |
+
+A **hit** finds a valid copy; a **miss** finds no copy or an unusable one. Cache-aside reads follow this order:
+
+| Step | Cache | Database | Response |
+|---|---|---|---|
+| GET, hit | Card exists | no SELECT | copy |
+| GET, miss | no copy | Card SELECT | database card |
+| PUT / SET | card and expiry stored | authoritative value remains | that card |
+
+The complete file follows. `Price` is in tiyin; `Name` is the product name. There is no Stock or user field.
+
+```go filename="internal/store/card.go" showLineNumbers
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"github.com/jackc/pgx/v5"
+)
+
+// Card — ommaviy narxnoma. Stock va shaxsiy maydonlar ataylab yoʻq.
+type Card struct {
+	ID    int64  `json:"id"`
+	Name  string `json:"name"`
+	Price int64  `json:"price"`
+}
+
+func (s *Store) Card(ctx context.Context, id int64) (Card, error) {
+	var c Card
+	err := s.pool.QueryRow(ctx, "SELECT id, name, price FROM products WHERE id = $1", id).Scan(&c.ID, &c.Name, &c.Price)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Card{}, ErrNotFound
+	}
+	return c, err
+}
+
+// Exec — bitta UPDATE: qaytganida uning implicit transaction'i commit boʻlgan.
+func (s *Store) UpdatePrice(ctx context.Context, id, price int64) error {
+	if price <= 0 || price > maxPrice {
+		return fmt.Errorf("%w: narx chegaradan tashqari", ErrBadProduct)
+	}
+	tag, err := s.pool.Exec(ctx, "UPDATE products SET price = $2 WHERE id = $1", id, price)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1, 3–8 | package, import | store package; context, errors, formatting, and pgx dependencies |
+| 10–15 | Card | three fields; JSON tags select response field names |
+| 17–18 | Card method, `var c` | accesses the database through a `*Store` receiver; declares the result struct |
+| 19 | QueryRow, Scan | `$1` is the id parameter; writes id/name/price columns to addresses such as `&c.ID` |
+| 20–23 | errors.Is, return | no row becomes ErrNotFound; otherwise returns card and error |
+| 26–30 | UpdatePrice, `%w` | checks price bounds and wraps ErrBadProduct |
+| 31 | Exec | writes price `$2` to product `$1`; successful return follows this SQL's commit |
+| 32–38 | err, RowsAffected | returns SQL error; 0 rows means not found; otherwise nil |
+
+Blank lines separate parts; brackets close import, type, and method blocks. The same applies to later files.
+
+## In-process Memory: lock and expiry
+
+First inspect only the Memory part. The complete cache.go appears in the Redis section.
+
+```go
+type entry struct {
+	card  store.Card
+	until time.Time
+}
+type Memory struct {
+	mu    sync.Mutex
+	items map[string]entry
+	now   func() time.Time
+}
+
+func NewMemory() *Memory { return &Memory{items: make(map[string]entry), now: time.Now} }
+func (m *Memory) Get(_ context.Context, key string) (store.Card, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.items[key]
+	if !ok || !m.now().Before(e.until) {
+		delete(m.items, key)
+		return store.Card{}, false
+	}
+	return e.card, true
+}
+func (m *Memory) Put(_ context.Context, key string, card store.Card, until time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.now().Before(until) {
+		return
+	}
+	if _, exists := m.items[key]; !exists && len(m.items) >= Capacity {
+		// Kichik namuna: birini chiqaramiz; LRU va fon goroutine kerak emas.
+		for k := range m.items {
+			delete(m.items, k)
+			break
+		}
+	}
+	m.items[key] = entry{card: card, until: until}
+}
+func (m *Memory) Del(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.items, key)
+	return nil
+}
+```
+
+`entry.card` stores the copy; `entry.until` stores expiry. `items` maps a key to an entry.
+`now` is a time function; tests replace it to check an exact boundary without sleeping.
+NewMemory creates the map with make and returns the `&Memory` address.
+
+Get's Lock/defer Unlock keep map access and expiry checking inside one lock.
+In `e, ok := m.items[key]`, ok reports whether the entry exists. `!ok || !Before` means absent or expired.
+Before returns false at equality: `now == until` is also a miss. delete removes the entry; `store.Card{}` returns a zero card.
+`_ context.Context` means this method does not use the context.
+
+Put also holds the mutex. It does not store an already expired card.
+When inserting a new key with 128 entries already present, range removes one; selection order is unspecified.
+Updating an existing key does not evict another entry. This is not an LRU policy preserving recently used entries.
+Del removes the key from this map. Copies disappear when the process ends; another API process has a separate map.
+Do not copy a mutex after first use: this is why Memory uses a pointer.
+
+| Time | Operation | Result |
+|---|---|---|
+| load begins | `until = now + 5 s` | SELECT consumes this budget too |
+| `now < until` | Get | may be a hit |
+| `now == until` | Get | delete and miss |
+| another process | Get | its own map and separate copy |
+
+Do not restart TTL at SET time. Capture until before the read so a slow SELECT does not extend an old copy's lifetime.
+This does not bound delivery to the client; five seconds is not an absolute freshness guarantee.
+
+## Invalidate the copy after writing a price
+
+The cache contains 1200000, the database now contains 1200100, and TTL has not expired. What does the next catalogue read return?
+**A)** 1200100 · **B)** 1200000 · **C)** a mandatory error.
+
+<details>
+<summary>Answer</summary>
+
+**B.** A hit does not visit the database. A assumes UPDATE also changes the cache; C forgets that stale values usually return silently.
+
+</details>
+
+```console
+$ go run ./cmd/kesh -tajriba xato
+DEL yoq: DB=1200100 cache=1200000
+DEL bor: DB=1200100 cache=1200100
+```
+
+`-tajriba` selects the experiment; `xato` means the error case. DB is the authoritative price; cache is the returned copy.
+The second line performs a fresh SELECT after Invalidate. The experiment calls it explicitly; starter ChangePrice does not yet do so.
+
+The corrected method from `solution/internal/catalog/service.go`:
+
+```go
+func (s *Service) ChangePrice(ctx context.Context, id, price int64) error {
+	if err := s.Repo.UpdatePrice(ctx, id, price); err != nil {
+		return err
+	}
+	s.Invalidate(ctx, id)
+	return nil
+}
+```
+
+The first condition returns immediately on an UpdatePrice error. Only a successful commit is followed by `s.Invalidate(ctx, id)`.
+This is one SQL statement's implicit transaction; if you later add a transaction with several writes, delete after its actual commit.
+`return nil` indicates a successful write. The database write and cache deletion are not one atomic operation.
+
+```go
+func (s *Service) Invalidate(ctx context.Context, id int64) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if err := s.Cache.Del(cleanup, Key(id)); err != nil {
+		slog.Warn("kesh oʻchirilmadi", "product_id", id, "err", err)
+	}
+}
+```
+
+WithoutCancel creates cleanup independent of the cancelled client context; WithTimeout gives it a 1 s deadline.
+`defer cancel` releases resources. A Del error goes to slog.Warn with the product ID.
+Commit has already happened: a DEL error cannot roll it back. TTL reduces the old copy's lifetime.
+Outbox can strengthen redelivery of invalidation intent; it does not itself fix late fill ordering.
+
+**Midpoint question:** what remains cached after `DEL → old SELECT + SET → COMMIT`?
+**A)** new price · **B)** old price · **C)** no key.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The reader restored a price whose update had not committed yet. A assumes commit changes Redis; C forgets the later SET.
+Therefore, the ordinary write path commits first and deletes afterwards.
+
+</details>
+
+## Even post-commit DEL cannot stop a late SET
+
+A reader is a reading request; a writer is a writing request. Every individual map operation may hold a lock.
+The writer can still run between SELECT and SET.
+
+| Step | Reader | Writer | Cache |
+|---|---|---|---|
+| 1 | SELECT 1200000, wait | — | empty |
+| 2 | waiting | COMMIT 1200100 | empty |
+| 3 | waiting | DEL | empty |
+| 4 | SET old card | finished | 1200000 |
+
+What does the next hit return? **A)** 1200100 · **B)** 1200000 · **C)** mutex panic.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The last SET restored the old card. A forgets the post-DEL write; C confuses logical staleness with a data race.
+
+</details>
+
+```console
+$ go run ./cmd/kesh -tajriba poyga
+SELECT eski -> COMMIT -> DEL -> SET eski
+DB=1200100 cache=1200000
+```
+
+`poyga` means race; channels enforce this exact order. This is neither random timing nor concurrent access to an unprotected map.
+A short TTL helps bound how long the old copy stays; singleflight does not fix this race.
+
+Another approach uses a **versioned key**: update price and product version in one commit.
+The old reader fills `catalog:1:v1`. If the current version is 2, a new reader requests `catalog:1:v2`.
+Does the new key hit? **A)** yes, an old copy · **B)** no · **C)** the version breaks the format.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The written and requested keys differ. A fails to separate price and key; C forgets that both keys are valid.
+
+</details>
+
+```console
+$ go run ./cmd/kesh -tajriba versiya
+joriy versiya=2 joriy kalit hit=false
+```
+
+The output checks the **current version 2 key** (`joriy kalit`).
+The old key contains the card; the new one does not. This is a separate experiment, not an addition to the main Service.
+Reading the current version from the database requires another query. Caching the version may make that information stale too.
+
+## Redis: a shared copy and SET EX
+
+When several API instances need one cache, supply Redis backend instead of Memory. This example does not run both layers together.
+The complete file follows; Memory is familiar and Redis is new.
+
+```go filename="internal/catalog/cache.go" showLineNumbers
+// Package catalog: faqat ommaviy katalog kartasi uchun cache-aside.
+package catalog
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/store"
+	"github.com/redis/go-redis/v9"
+)
+
+const MaxAge = 5 * time.Second
+const Capacity = 128
+
+// AllowedAge — biznes shartnomasi: boshqa oʻqishlar umuman keshga tushmaydi.
+func AllowedAge(read string) time.Duration {
+	if read == "catalog" {
+		return MaxAge
+	}
+	return 0
+}
+
+// Backend: deadline yuklash BOSHLANGAN vaqtdan hisoblangan, SET vaqtidan emas.
+type Backend interface {
+	Get(context.Context, string) (store.Card, bool)
+	Put(context.Context, string, store.Card, time.Time)
+	Del(context.Context, string) error
+}
+type entry struct {
+	card  store.Card
+	until time.Time
+}
+type Memory struct {
+	mu    sync.Mutex
+	items map[string]entry
+	now   func() time.Time
+}
+
+func NewMemory() *Memory { return &Memory{items: make(map[string]entry), now: time.Now} }
+func (m *Memory) Get(_ context.Context, key string) (store.Card, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.items[key]
+	if !ok || !m.now().Before(e.until) {
+		delete(m.items, key)
+		return store.Card{}, false
+	}
+	return e.card, true
+}
+func (m *Memory) Put(_ context.Context, key string, card store.Card, until time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.now().Before(until) {
+		return
+	}
+	if _, exists := m.items[key]; !exists && len(m.items) >= Capacity {
+		// Kichik namuna: birini chiqaramiz; LRU va fon goroutine kerak emas.
+		for k := range m.items {
+			delete(m.items, k)
+			break
+		}
+	}
+	m.items[key] = entry{card: card, until: until}
+}
+func (m *Memory) Del(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.items, key)
+	return nil
+}
+
+// Redis — Memory'ning oʻrniga ishlaydi; ikkita qatlamni birga qoʻymaymiz.
+// Prefix faqat ushbu xizmatga tegishli. Foydalanuvchi maʼlumoti bu turga sigʻmaydi.
+type Redis struct {
+	Client *redis.Client
+	Prefix string
+}
+
+func (r Redis) Get(ctx context.Context, key string) (store.Card, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	raw, err := r.Client.Get(ctx, r.Prefix+key).Bytes()
+	var card store.Card
+	if err != nil || json.Unmarshal(raw, &card) != nil {
+		return store.Card{}, false
+	}
+	return card, true
+}
+func (r Redis) Put(ctx context.Context, key string, card store.Card, until time.Time) {
+	raw, err := json.Marshal(card)
+	if err != nil {
+		return
+	}
+	// EX butun soniya oladi; muddat Redis SETni bajarganda boshlanadi.
+	seconds := int64(time.Until(until) / time.Second)
+	if seconds < 1 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	// Do: aniq SET ... EX. Kutubxonaning Duration yaxlitlashiga bogʻlanmaymiz.
+	_ = r.Client.Do(ctx, "SET", r.Prefix+key, raw, "EX", seconds).Err()
+}
+func (r Redis) Del(ctx context.Context, key string) error {
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	return r.Client.Del(ctx, r.Prefix+key).Err()
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–12 | package, import | context, JSON, sync, time, Card, and Redis client |
+| 14–23 | MaxAge, Capacity, AllowedAge | 5 s, 128 cards, and catalogue policy; 0 for another name |
+| 25–30 | Backend | Get returns card/hit; Put takes card/deadline; Del returns an error |
+| 31–41 | entry, Memory, NewMemory | card, deadline, mutex, map, and replaceable clock |
+| 42–51 | Memory.Get | lock; remove absent or expired entry; otherwise hit |
+| 52–66 | Memory.Put | lock; return for expired deadline; make space for a new key; write |
+| 67–72 | Memory.Del | delete under lock, nil error |
+| 74–79 | Redis | client pointer and this service's Prefix string |
+| 81–89 | Redis.Get | creates 100 ms context; reads GET bytes into Card; error or invalid JSON becomes a miss |
+| 91–95 | Marshal | converts card to JSON bytes; does not write on error |
+| 96–100 | seconds | rounds positive remaining time down to a whole number of seconds; skips writes with less than 1 remaining |
+| 101–105 | WithTimeout, Do | sends SET value and EX expiry in one command; discards write error |
+| 106–110 | Redis.Del | creates context; returns DEL error |
+
+r is the Redis receiver; raw contains bytes. `json.Unmarshal(raw, &card)` writes to the card's address.
+A GET error may mean a missing key, connection failure, or another error. This code combines them into a miss.
+Valid JSON syntax does not validate business fields; clients must write the same format to a key.
+
+`Prefix+key` separates service keys. v1 in the main `catalog:v1:1` is the **response format** version.
+It is not the product update version used above. The API prefix is `bozor:public:`; experiments use their separate schema name.
+
+EX is SET's expiry option in seconds; no separate EXPIRE call is needed.
+EXPIRE sets an existing key's expiry separately. GET returns nil for an absent key; DEL returns the number of deleted keys.
+The commands below run consecutively in `_video/redis.sh`. `exec -T` runs inside the container without a terminal; redis-cli is the Redis client.
+
+```bash
+docker compose exec -T redis redis-cli SET catalog:v1:1 1200000 EX 5
+docker compose exec -T redis redis-cli GET catalog:v1:1
+docker compose exec -T redis redis-cli DEL catalog:v1:1
+```
+
+If TTL has not expired, what is the output sequence? **A)** OK / 1200000 / 1 · **B)** OK / 1200000 / 0 · **C)** OK / nil / 1.
+
+<details>
+<summary>Answer</summary>
+
+**A.** SET wrote, GET read, and DEL deleted one key. B forgets that the key exists; C fits an already expired key.
+Do not wait five seconds between commands: the script runs them quickly.
+
+</details>
+
+```console
+$ bash _video/redis.sh
+OK
+1200000
+1
+```
+
+The API and experiment clients disable retries and set dial/read/write timeouts to 100 ms.
+Their redis.Options also enables the context deadline for socket I/O:
+
+```go
+ContextTimeoutEnabled: true,
+```
+
+The wrapper gives each Redis command a 100 ms context. A deadline is cooperative cancellation, not a guarantee that server-side work stops.
+
+Another limit: seconds is calculated on the client, while EX begins when Redis executes SET.
+Rounding down does not strictly cover SET delay or process suspension. The Card does not contain until.
+Memory.Get checks the deadline; Redis.Get relies on Redis's relative TTL.
+Therefore, do not treat 5 s as a proven hard bound for every response visible to the client.
+
+## Measure database work as well as time
+
+A load generator is a program that sends and measures HTTP requests. `olchov`, meaning measurement, sends 800 requests through 16 concurrent workers.
+The product is the same, each variant starts with an empty application cache, and there is no artificial SQL delay.
+Generator and small handler run in one process over loopback TCP. This does not measure the complete API auth/log chain.
+Migrations partly used the Postgres pool already: “empty cache” does not mean every system cache is cold.
+
+**p50** is the 400th of 800 sorted times; **p99** is the 792nd, using nearest rank.
+Times are measured on the client until the body is fully read, in ms.
+DB counts only Card SELECT calls, excluding migrations and seed. `xato`, meaning error, counts unsuccessful HTTP reads.
+
+One key, with no TTL expiry during the test. How many SELECTs may suffice when misses are combined?
+**A)** 800 · **B)** 1 · **C)** 0.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The first miss loads; others receive its result or a cached copy. A does not use the cache; C forgets the initial absence.
+This is a possible result; expiry and other writes change the query count.
+
+</details>
+
+```console
+$ go run ./cmd/kesh -tajriba olchov
+DB p50=0.397ms p99=18.013ms DB=800 xato=0
+map p50=0.068ms p99=1.084ms DB=1 xato=0
+Redis p50=0.273ms p99=4.490ms DB=1 xato=0
+```
+
+| Method | p50/p99, ms | DB | Errors |
+|---|---|---:|---:|
+| DB | 0.397 / 18.013 | 800 | 0 |
+| map | 0.068 / 1.084 | 1 | 0 |
+| Redis | 0.273 / 4.490 | 1 | 0 |
+
+These timings were remeasured after enabling ContextTimeoutEnabled. This shared machine has 12 logical CPUs; session load average was 2.02/3.46/4.47 before, 3.40/3.21/3.93 afterwards.
+Those are 1/5/15-minute loads, not CPU percentages. The experiment did not isolate other workloads.
+For this workload, SQL count fell from 800 to 1. Times do not promise universal speed or capacity.
+Redis performs JSON and network work; this measurement does not isolate their individual contributions.
+
+## Overlapping misses: singleflight is not a cache
+
+If 32 requests see the same miss after TTL expiry, an ordinary mutex only serializes map operations.
+SELECT runs outside the lock: 32 loads are possible. This pressure is called a thundering herd.
+**singleflight.Group** shares a key's ongoing work within one process. Storing completed copies remains the separate cache's responsibility.
+
+| State | Group | Cache |
+|---|---|---|
+| first miss | starts one fill | empty |
+| overlapping miss | waits for that work | still empty |
+| fill completes | returns result to waiters | copy stored |
+| next call | may start new work | check cache first |
+
+The complete solution service follows. Its difference from the starter is one Invalidate call inside ChangePrice.
+
+```go filename="solution/internal/catalog/service.go" showLineNumbers
+package catalog
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/store"
+	"golang.org/x/sync/singleflight"
+)
+
+type Repository interface {
+	Card(context.Context, int64) (store.Card, error)
+	UpdatePrice(context.Context, int64, int64) error
+	Delete(context.Context, int64) error
+}
+type Service struct {
+	Repo  Repository
+	Cache Backend
+	Group singleflight.Group
+}
+
+func Key(id int64) string { return fmt.Sprintf("catalog:v1:%d", id) }
+func (s *Service) Get(ctx context.Context, id int64) (store.Card, error) {
+	key := Key(id)
+	if card, ok := s.Cache.Get(ctx, key); ok {
+		return card, nil
+	}
+	// DoChan: kutuvchi bekor boʻlsa oʻzi ketadi. Toʻldirish hammaga umumiy, lekin 1 s bilan chegaralangan.
+	result := s.Group.DoChan(key, func() (any, error) {
+		fill, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		// Birinchi miss bilan guruhga kirish orasida boshqa yuklovchi toʻldirgan boʻlishi mumkin.
+		if card, ok := s.Cache.Get(fill, key); ok {
+			return card, nil
+		}
+		until := time.Now().Add(MaxAge)
+		card, err := s.Repo.Card(fill, id)
+		if err == nil {
+			s.Cache.Put(fill, key, card, until)
+		}
+		return card, err
+	})
+	select {
+	case <-ctx.Done():
+		return store.Card{}, ctx.Err()
+	case r := <-result:
+		if r.Err != nil {
+			return store.Card{}, r.Err
+		}
+		return r.Val.(store.Card), nil
+	}
+}
+
+// Invalidate: DB allaqachon commit boʻlgan. DEL xatosi yozuvni bekor qilmaydi;
+// log orqali koʻrinadi, TTL eskilikni cheklaydi. Kontekst bekor boʻlsa ham urinamiz.
+func (s *Service) Invalidate(ctx context.Context, id int64) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if err := s.Cache.Del(cleanup, Key(id)); err != nil {
+		slog.Warn("kesh oʻchirilmadi", "product_id", id, "err", err)
+	}
+}
+func (s *Service) ChangePrice(ctx context.Context, id, price int64) error {
+	if err := s.Repo.UpdatePrice(ctx, id, price); err != nil {
+		return err
+	}
+	s.Invalidate(ctx, id)
+	return nil
+}
+func (s *Service) Delete(ctx context.Context, id int64) error {
+	if err := s.Repo.Delete(ctx, id); err != nil {
+		return err
+	}
+	s.Invalidate(ctx, id)
+	return nil
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–11 | package, import | context, key formatting, log, time, Store, and singleflight |
+| 13–17 | Repository | interface for reading Card, writing price, and deleting |
+| 18–22 | Service | Repo is database, Cache is copy backend, Group holds ongoing work |
+| 24 | Key | `%d` inserts id into the `catalog:v1:<id>` string |
+| 25–29 | first Cache.Get | returns a hit without visiting the database |
+| 30–33 | DoChan, fill | function for this key; WithoutCancel + 1 s context; defer cancel |
+| 34–37 | second Cache.Get | reuses a copy filled between the first miss and entering the group |
+| 38–43 | until, Card, Put | deadline before SELECT; caches only a successful card |
+| 44–48 | select | waiter leaves on its own context cancellation, otherwise waits for result |
+| 49–52 | r.Err, r.Val | returns error or extracts Card from any with a type assertion |
+| 56–64 | Invalidate | post-commit DEL with separate deadline and log |
+| 65–71 | ChangePrice | return on write error; then Invalidate and nil |
+| 72–78 | Delete | same invalidation after database deletion |
+
+DoChan returns a result channel; `<-result` receives one result. The channel is not closed: do not range over it waiting for closure.
+`ctx.Done()` belongs to the waiter. `WithoutCancel(ctx)` separates shared filling from one client's disconnection.
+WithTimeout provides a deadline for cooperative cancellation; each dependency must respect it.
+TestCanceledWaiter checks that one waiter leaving does not break remaining reads. Errors and 404 are not cached.
+
+After expiry, 32 misses enter one Group; a barrier, a test waiting point, holds the fill.
+How many SELECTs? **A)** 32 · **B)** 1 · **C)** 0.
+
+<details>
+<summary>Answer</summary>
+
+**B.** While the work is running, the other 31 calls join it. A is the case without Group; C forgets the required database read.
+
+</details>
+
+```console
+$ go run ./cmd/kesh -tajriba tolp
+singleflight=false DB=32
+singleflight=true DB=1
+```
+
+`tolp` starts with a card that genuinely expired; both cases perform real SELECTs.
+The barrier enforces overlap, not a speed measurement. The main Service also rechecks the cache inside Group.
+Each API process has its own Group: several instances may each send one SELECT.
+Singleflight limits neither late SET nor streams of different keys. If Redis fails, misses fall back to the database.
+Bounding overall database pressure is the subject of [GB-9.08 · Backpressure](/lab/youtube/gb/gb-9-08/en).
+
+## Connect to bozor and verify with tests
+
+| Route | Behaviour |
+|---|---|
+| `GET /catalog/{id}` | public ID/Name/Price; Memory or Redis |
+| `GET /products` and `/products/{id}` | stock from database |
+| `PATCH /admin/products/{id}/price` | admin access, ChangePrice; commit → DEL after the exercise |
+| `DELETE /admin/products/{id}` | admin access, database deletion → DEL |
+| `/orders`, `/me` | existing authorization preserved |
+
+REDIS_ADDR selects the API backend; Compose gives the API `redis:6379`. For a host API use `127.0.0.1:6397`.
+cmd/kesh prepares its own schema; the complete API needs the earlier public migrations/seed procedure.
+The handler and service tests below run without starting a separate server.
+Will the starter fail two tests with an old price, or pass everything? **A)** two FAILs · **B)** all ok · **C)** Redis skip.
+
+<details>
+<summary>Answer</summary>
+
+**A.** The service test and admin handler test both catch the missing invalidation call.
+B forgets the unfinished exercise; C forgets that these tests do not skip when services are missing.
+
+</details>
+
+```console
+$ go test ./...
+?   	github.com/abdurahmon27/bozor	[no test files]
+--- FAIL: TestCatalogPriceWriteThroughAdmin (0.16s)
+    catalog_test.go:61: narx yozilgach ommaviy keshni oʻchiring: kutilgan 1200100, hozir 1200000
+FAIL
+FAIL	github.com/abdurahmon27/bozor/cmd/api	5.400s
+?   	github.com/abdurahmon27/bozor/cmd/bosim	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/dualwrite	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/kesh	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/olchov	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/qaytakod	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/relay	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/sms	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/tekshir	0.428s
+?   	github.com/abdurahmon27/bozor/cmd/tolov	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/worker	(cached)
+?   	github.com/abdurahmon27/bozor/cmd/xatolar	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/yetkazish	0.442s
+--- FAIL: TestChangePriceInvalidates (0.23s)
+    catalog_test.go:56: narx commit boʻlgach kesh oʻchirilsin: 1200100 tiyin kutilgan, hozir 1200000; ChangePrice ichida Invalidate chaqiring
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/catalog	0.413s
+ok  	github.com/abdurahmon27/bozor/internal/cursor	(cached)
+ok  	github.com/abdurahmon27/bozor/internal/events	(cached)
+ok  	github.com/abdurahmon27/bozor/internal/idem	0.617s
+ok  	github.com/abdurahmon27/bozor/internal/jobs	2.065s
+ok  	github.com/abdurahmon27/bozor/internal/outbox	1.311s
+ok  	github.com/abdurahmon27/bozor/internal/password	(cached)
+?   	github.com/abdurahmon27/bozor/internal/pgtest	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/retry	(cached)
+?   	github.com/abdurahmon27/bozor/internal/sms	[no test files]
+?   	github.com/abdurahmon27/bozor/internal/smsfake	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/store	2.021s
+ok  	github.com/abdurahmon27/bozor/internal/webhook	(cached)
+FAIL
+```
+
+The solution adds the call, so price tests should pass. The other TTL and race limitations remain.
+
+```console
+$ (cd solution && go test ./...)
+?   	github.com/abdurahmon27/bozor	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/api	5.357s
+?   	github.com/abdurahmon27/bozor/cmd/bosim	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/dualwrite	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/kesh	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/olchov	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/qaytakod	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/relay	[no test files]
+?   	github.com/abdurahmon27/bozor/cmd/sms	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/tekshir	0.354s
+?   	github.com/abdurahmon27/bozor/cmd/tolov	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/worker	(cached)
+?   	github.com/abdurahmon27/bozor/cmd/xatolar	[no test files]
+ok  	github.com/abdurahmon27/bozor/cmd/yetkazish	0.429s
+ok  	github.com/abdurahmon27/bozor/internal/catalog	0.355s
+ok  	github.com/abdurahmon27/bozor/internal/cursor	(cached)
+ok  	github.com/abdurahmon27/bozor/internal/events	(cached)
+ok  	github.com/abdurahmon27/bozor/internal/idem	0.566s
+ok  	github.com/abdurahmon27/bozor/internal/jobs	2.057s
+ok  	github.com/abdurahmon27/bozor/internal/outbox	1.280s
+ok  	github.com/abdurahmon27/bozor/internal/password	(cached)
+?   	github.com/abdurahmon27/bozor/internal/pgtest	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/retry	(cached)
+?   	github.com/abdurahmon27/bozor/internal/sms	[no test files]
+?   	github.com/abdurahmon27/bozor/internal/smsfake	[no test files]
+ok  	github.com/abdurahmon27/bozor/internal/store	1.972s
+ok  	github.com/abdurahmon27/bozor/internal/webhook	(cached)
+```
+
+```console
+$ go vet ./...
+```
+
+go vet printed nothing. With CGO_ENABLED=0, the race detector was not run; these tests do not claim to replace it.
+
+## Common mistakes
+
+**1. Assuming UPDATE updates the cache automatically.** The starter's broken path:
+
+```go
+if err := s.Repo.UpdatePrice(ctx, id, price); err != nil {
+	return err
+}
+return nil
+```
+
+This is not a compile error. The price committed, and a valid old copy remained. The earlier xato experiment showed this silent bug.
+The exact test output:
+
+```console
+$ go test ./internal/catalog -run '^TestChangePriceInvalidates$'
+--- FAIL: TestChangePriceInvalidates (0.10s)
+    catalog_test.go:56: narx commit boʻlgach kesh oʻchirilsin: 1200100 tiyin kutilgan, hozir 1200000; ChangePrice ichida Invalidate chaqiring
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/catalog	0.102s
+FAIL
+```
+
+`catalog_test.go:56` is the assertion line. `kutilgan 1200100, hozir 1200000` means “expected 1200100, now 1200000”: the result is stale.
+FAIL means the test failed. Fix: `s.Invalidate(ctx, id)` before return nil; do not call it on a database error.
+
+**2. Deleting before commit.** The midpoint question in the invalidation section showed an old copy returning.
+Fix with commit → DEL; also document the remaining late fill from the following section.
+
+**3. Promising freshness through mutex or singleflight.** Mutex manages the map; Group manages overlapping work.
+Neither creates a transaction between price and copy. Keep the race demonstration and TTL limits.
+
+**4. Treating v1 as a product version.** In the main key it is a schema/format version. The version experiment uses a different key shape.
+
+**5. Writing a private response to a shared key.** Use only Card's public fields; do not bypass session or ownership checks.
+
+## Check yourself
+
+1. Which data received a 5 s staleness budget?
+
+<details>
+<summary>Answer</summary>
+
+The public catalogue name and price. Stock, orders, private data, and checkout decisions do not come from this cache.
+
+</details>
+
+2. Why is post-commit DEL not an absolute freshness guarantee?
+
+<details>
+<summary>Answer</summary>
+
+A reader may pause after an old SELECT and execute an old SET after DEL. TTL delay and response delivery have limits too.
+
+</details>
+
+3. Predict: Memory has `now == until`. Does it return the card?
+
+<details>
+<summary>Answer</summary>
+
+No. Before returns false, the key is deleted, and Get returns a miss. The next load may visit the database.
+
+</details>
+
+4. GB-9.04: when is outbox intent stored?
+
+<details>
+<summary>Answer</summary>
+
+In the same transaction as the business write, with one commit. Later delivery is separate and may retry.
+
+</details>
+
+5. Two API processes each have one ongoing Group job for the same key. How many SELECTs are possible overall?
+
+<details>
+<summary>Answer</summary>
+
+Two. Group is not shared across processes; sharing Redis does not share Group.
+
+</details>
+
+## Homework
+
+[Course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-07-kesh), [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-9-07-kesh/TASK.md), and [answers](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-07-kesh/solution).
+The single modification exercise from README and TASK:
+
+- 🟢 Add `s.Invalidate(ctx, id)` after successful UpdatePrice inside ChangePrice in `internal/catalog/service.go`.
+- 🟢 Do not touch the cache on database errors; change no other files or tests. Do not move DEL before commit.
+- 🟢 With Docker services running, execute `go test ./...`; both price failures above should disappear. Check `go vet ./...` too.
+
+<details>
+<summary>Answer and verification</summary>
+
+The corrected method in the invalidation section is the answer. Delete uses the same order.
+TestChangePriceInvalidates checks sequential reading; TestCatalogPriceWriteThroughAdmin checks the admin route.
+TestLateFillIsStillPossible expects that **the race remains**: do not change it to require the new price.
+TestMemoryBoundAndExpiry, TestRedisBackend, TestCanceledWaiter, and TestCatalogProjection check capacity, TTL, shared work, and access boundaries.
+
+</details>
+
+Remove the resources we created when finished:
+
+```bash
+source /tmp/gb907-doc-sol/env.sh
+docker compose down -v
+```
+
+down -v removes this project's containers, network, and volume. Other projects are unaffected.
+Use the same sequence at work: rule → test → measurement; then bound accepted work when a dependency slows down.
+
+## Sources
+
+- [Redis cache-aside](https://redis.io/docs/latest/develop/use-cases/cache-aside/): reading a copy and database fallback.
+- [GET](https://redis.io/docs/latest/commands/get/), [SET and EX](https://redis.io/docs/latest/commands/set/), [DEL](https://redis.io/docs/latest/commands/del/), [EXPIRE](https://redis.io/docs/latest/commands/expire/): value, expiry, and deletion reply.
+- [go-redis guide](https://redis.io/docs/latest/develop/clients/go/), [v9.17.2 options.go](https://github.com/redis/go-redis/blob/v9.17.2/options.go), [redis.go](https://github.com/redis/go-redis/blob/v9.17.2/redis.go): client and context limitations.
+- [singleflight v0.25.0](https://pkg.go.dev/golang.org/x/sync@v0.25.0/singleflight): Group, DoChan, and the result channel that is not closed.
+- [sync.Mutex](https://pkg.go.dev/sync#Mutex), [WithoutCancel](https://pkg.go.dev/context#WithoutCancel), [Time.Before](https://pkg.go.dev/time#Time.Before), [Until](https://pkg.go.dev/time#Until): lock and time semantics.
+- [PostgreSQL transactions](https://www.postgresql.org/docs/18/tutorial-transactions.html): one SQL statement's implicit transaction.
+- [Lesson code and README](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-07-kesh): policy, experiments, nearest-rank calculation, and tests.
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-12-03; PostgreSQL 18.7, Redis 8.4.8, go-redis v9.17.2, x/sync v0.25.0.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-9-07-kesh)
+
+---
+
+← Previous lesson: [GB-9.06](/lab/youtube/gb/gb-9-06/en) · Next lesson: [GB-9.08](/lab/youtube/gb/gb-9-08/en) → · [All lessons](/lab/youtube/gb)
+
+</div>
