@@ -1,0 +1,1079 @@
+---
+title: "Queue, deque and ring buffer: a channel does not fit every queue"
+date: "2026/12/03"
+description: "Solve LeetCode 622 with a ring buffer and 239 with a monotonic deque; measure slice retention and read the channel's internal ring."
+tag: "youtube, dsa, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-07/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-07"
+    ru: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-07/ru"
+    en: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-07/en"
+    x-default: "https://www.haywan.uz/lab/youtube/dsa/dsa-b-07"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/dsa/dsa-b-07) · [Русский](/lab/youtube/dsa/dsa-b-07/ru) · **English**  
+Lesson DSA-B.07 · [DSA + LeetCode (Go'da)](/lab/youtube/dsa#dsa-b-07) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-07-ring-buffer)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+An importer removed 1024 orders from its queue. Each occupied 64 KiB; the queue length is now zero. Why might 64 MiB remain after GC?
+
+**One idea:** manage a fixed-capacity queue with an array and two numbers. Clear removed slots; a buffered channel adds synchronization and waiting to that ring.
+
+After this lesson, you can:
+
+- implement LeetCode 622 as a FIFO queue with circular indices;
+- measure memory retained by a slice queue separately from time per operation;
+- locate the buffered channel ring, lock and waiters in `runtime/chan.go`;
+- use a monotonic deque to solve LeetCode 239 and the last-minute minimum in O(n).
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| **ring buffer** | an index reaching the end of a fixed array wraps around; first in, first out | ring buffer; queue / FIFO |
+| **monotonic deque** | a queue of candidates with ordered values and removal at both ends | monotonic deque |
+| **buffered channel internals** | a ring, a runtime lock and lists of waiting goroutines | buffered channel internals |
+
+## Before you start
+
+- [DSA-B.06 · Stack and GC](/lab/youtube/dsa/dsa-b-06/en), [DSA-B.04 · Sliding window](/lab/youtube/dsa/dsa-b-04/en): clearing slots, the monotonic stack and time boundaries.
+- [DSA-A.04 · Amortized append](/lab/youtube/dsa/dsa-a-04/en), [DSA-A.02 · Benchmark](/lab/youtube/dsa/dsa-a-02/en), [DSA-A.03 · Doubling](/lab/youtube/dsa/dsa-a-03/en), [DSA-A.01 · Cache](/lab/youtube/dsa/dsa-a-01/en), [DSA-A.07 · Oracle](/lab/youtube/dsa/dsa-a-07/en).
+- [GB-1.01 · Go programs](/lab/youtube/gb/gb-1-01/en), [GB-1.02 · Types](/lab/youtube/gb/gb-1-02/en), [GB-1.03 · Numbers](/lab/youtube/gb/gb-1-03/en), [GB-1.05 · Conditions](/lab/youtube/gb/gb-1-05/en), [GB-1.06 · Loops](/lab/youtube/gb/gb-1-06/en), [GB-1.07 · Functions](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en).
+- [GB-2.01 · Slices](/lab/youtube/gb/gb-2-01/en), [GB-2.02 · Maps](/lab/youtube/gb/gb-2-02/en), [GB-2.03 · Structs](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Receivers](/lab/youtube/gb/gb-2-05/en), [GB-3.04 · Generics](/lab/youtube/gb/gb-3-04/en).
+- [GB-4.07 · Mutex](/lab/youtube/gb/gb-4-07/en), [GB-7.02 · Channels](/lab/youtube/gb/gb-7-02/en), [GB-7.03 · Select](/lab/youtube/gb/gb-7-03/en), [GB-9.08 · Backpressure](/lab/youtube/gb/gb-9-08/en).
+
+[Course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-07-ring-buffer): `go-backend-uz/lessons/dsa-b-07-ring-buffer`. Run commands in this multi-file module; `solution/` is a separate module. `cd solution` enters the answer folder.
+
+```bash
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4 GOMAXPROCS=1
+```
+
+No C compiler is required. `GOTOOLCHAIN` selects the version; `GOMAXPROCS=1` limits simultaneous Go execution to one processor. Console commands were re-run in this environment, inside a shell pinned with `taskset -c 0`.
+
+**Recall, DSA-B.06:** if `Pop` leaves a pointer slot uncleared, what happens to the removed object after GC while the array remains live? **A)** freed immediately · **B)** remains live · **C)** panic.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The array's pointer retains the object. Reducing length does not clear the slot; no panic is required either.
+
+</details>
+
+## Slice queue: zero length, live objects
+
+FIFO means removing items in insertion order. A slice needs three operations:
+
+```go
+q = append(q, x) // oxiriga qoʻshish
+x = q[0]         // birinchisi
+q = q[1:]        // boshidan olish
+```
+
+Store the header returned by `append`. `q[0]` reads the value; `q[1:]` moves the header boundaries. Under the [slice rules](https://go.dev/ref/spec#Slice_expressions), the new slice shares its backing array with the old one.
+
+| Operation | Slice header | Old slot |
+|---|---|---|
+| before removal | points to array start | order pointer |
+| `q = q[1:]` | points to next slot | pointer unchanged |
+| `q[0] = nil`, then reslice | points to next slot | nil |
+
+Here is the complete `_video/qoldiq/main.go` experiment. `qoldiq` means “remainder”; `tirik` means “live”, here the heap delta after GC. This small package also contains a copy of `ring.go`.
+
+```go filename="_video/qoldiq/main.go" showLineNumbers
+// qoldiq: 1024 ta buyurtma (har biri aniq 64 KiB) navbatga kiradi va hammasi chiqadi; GC dan keyin qancha
+// heap tirik qoladi? Rejim: slice | slice-nol | ring | chan. Har rejim alohida jarayonda ishlaydi.
+// ring.go — paket ildizidagi ring.go ning aynan nusxasi (alohida main paket uni import qila olmaydi).
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+)
+
+type Order struct {
+	ID      int64
+	payload [64<<10 - 8]byte // jami 64 KiB
+}
+
+func heapMiB(base uint64) float64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return float64(int64(m.HeapAlloc)-int64(base)) / (1 << 20)
+}
+
+func main() {
+	const N = 1024
+	mode := os.Args[1]
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	base := m.HeapAlloc
+	var keep any
+	length := 0
+	switch mode {
+	case "slice", "slice-nol":
+		var q []*Order
+		for i := range N {
+			q = append(q, &Order{ID: int64(i)})
+		}
+		for len(q) > 0 {
+			if mode == "slice-nol" {
+				q[0] = nil
+			}
+			q = q[1:]
+		}
+		keep, length = &q, len(q)
+	case "ring":
+		r := NewRing[*Order](N) // ring.go: darsdagi Ring nusxasi
+		for i := range N {
+			r.Push(&Order{ID: int64(i)})
+		}
+		for r.Len() > 0 {
+			r.Pop()
+		}
+		keep, length = &r, r.Len()
+	case "chan":
+		ch := make(chan *Order, N)
+		for i := range N {
+			ch <- &Order{ID: int64(i)}
+		}
+		for len(ch) > 0 {
+			<-ch
+		}
+		keep, length = ch, len(ch)
+	default:
+		fmt.Fprintln(os.Stderr, "rejim: slice | slice-nol | ring | chan")
+		os.Exit(2)
+	}
+	fmt.Printf("%-9s len=%d tirik=%.2f MiB\n", mode, length, heapMiB(base))
+	runtime.KeepAlive(keep)
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–10 | comments, package, imports | modes, `fmt`, `os` for arguments, `runtime` for GC |
+| 12–15 | `Order` | an 8-byte ID and `64<<10 - 8` payload bytes: 65,536 bytes total |
+| 17–22 | `heapMiB` | runs GC, reads `HeapAlloc`, divides the delta from baseline by 2²⁰ |
+| 24–32 | `N`, `mode`, `base`, `keep` | 1024 objects, mode argument, initial heap, queue to retain |
+| 33–45 | slice modes | appends `&Order` pointers, optionally clears before removal; `&q` retains the header |
+| 46–54 | ring mode | fills and drains a capacity-N ring; `Pop` clears slots |
+| 55–63 | channel mode | sends to a buffered channel, receives everything with `<-ch` |
+| 64–67 | `default` | unknown-mode message and exit code 2 |
+| 68–70 | `Printf`, `KeepAlive` | prints mode in a 9-character column, length and MiB to two decimals; retains queue through measurement |
+
+`1<<20` is 1,048,576 for MiB. Conversion to `int64` makes subtraction signed. `HeapAlloc` is not RSS: we compare heap object bytes after GC against a baseline.
+
+**Predict:** how much does `slice` retain after all removals? **A)** almost zero · **B)** about 64 MiB · **C)** only the pointer array.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The slice still points inside the array. GC sees the uncleared pointers throughout that array; the array itself is not the only remaining allocation. `slice-nol` removes the references to orders.
+
+</details>
+
+```console
+$ go run ./_video/qoldiq slice
+slice     len=0 tirik=64.01 MiB
+$ go run ./_video/qoldiq slice-nol
+slice-nol len=0 tirik=0.01 MiB
+```
+
+The video reported 64.02 and 0.02 MiB; this run gives 64.01 and 0.01. These are rounded heap deltas; a near-zero result does not mean the queue array itself disappeared.
+
+**Header prediction:** what remains at the end? **A)** a nil slice · **B)** `len=0`, with a pointer inside the array · **C)** `len=1024`.
+
+<details>
+<summary>Answer</summary>
+
+**B.** We only resliced from the front. We never replaced the slice with nil, and its length decreased on every removal.
+
+</details>
+
+The program printing the header:
+
+```go filename="_video/sarlavha/main.go" showLineNumbers
+// sarlavha: 1024 ta buyurtmani q = q[1:] bilan olgandan keyin slice sarlavhasi qayerga ishora qiladi?
+package main
+
+import (
+	"fmt"
+	"unsafe"
+)
+
+type Order struct {
+	ID      int64
+	payload [64<<10 - 8]byte
+}
+
+func main() {
+	var q []*Order
+	for i := range 1024 {
+		q = append(q, &Order{ID: int64(i)})
+	}
+	base := unsafe.SliceData(q)
+	c := cap(q)
+	for len(q) > 0 {
+		q = q[1:]
+	}
+	fmt.Println("array slots", c, "bytes", c*8, "len", len(q), "cap", cap(q), "offset slots", (uintptr(unsafe.Pointer(unsafe.SliceData(q)))-uintptr(unsafe.Pointer(base)))/8)
+}
+```
+
+Lines 1–12 contain the comment, package, imports and the same `Order` type. Lines 14–18 build the slice with those 1024 pointers. Lines 19–20 save the original array address and capacity; `unsafe.SliceData` supplies the backing array pointer. Lines 21–23 remove everything by reslicing the front. Lines 24–25 print the header and end the function: `uintptr` permits address subtraction; dividing by 8 converts the byte distance into pointer slots. This calculation is specific to the 64-bit experiment.
+
+```console
+$ go run ./_video/sarlavha
+array slots 1535 bytes 12280 len 0 cap 511 offset slots 1024
+```
+
+This `append` sequence created an array of 1535 pointers occupying 12,280 bytes. The pointer addresses slot 1024; capacity is 511. These growth numbers are toolchain results, not language guarantees.
+
+## Circular indices and the first implementation
+
+With fixed capacity, reuse earlier slots. For a **ring buffer**, `head` identifies the first element and `n` counts elements. Although `buf` is a slice, its backing array size never changes.
+
+| State | `buf[0]` | `buf[1]` | `buf[2]` | `head` | `n` | Logical queue |
+|---|---|---|---|---|---|---|
+| initial | 900 | 600 | 800 | 0 | 3 | 900, 600, 800 |
+| `Pop` | 0 | 600 | 800 | 1 | 2 | 600, 800 |
+| `Push(1000)` | 1000 | 600 | 800 | 1 | 3 | 600, 800, 1000 |
+
+`(head+n)%len(buf)` finds the insertion slot; `(head+1)%len(buf)` finds the next head. `%` is remainder: `(1+2)%3=0`.
+
+Start with `%`. The folder keeps this version as `RingMod` for benchmarking:
+
+```go filename="ringmod.go" showLineNumbers
+package main
+
+// RingMod — videoda birinchi yozilgan versiya: indeks % bilan. Faqat oʻlchov uchun saqlangan
+// (BenchmarkQueue/impl=ring-mod); asosiy Ring at() bilan ishlaydi.
+type RingMod[T any] struct {
+	buf  []T
+	head int
+	n    int
+}
+
+func (r *RingMod[T]) Push(x T) bool {
+	if r.n == len(r.buf) {
+		return false
+	}
+	r.buf[(r.head+r.n)%len(r.buf)] = x
+	r.n++
+	return true
+}
+
+func (r *RingMod[T]) Pop() (T, bool) {
+	var zero T
+	if r.n == 0 {
+		return zero, false
+	}
+	x := r.buf[r.head]
+	r.buf[r.head] = zero
+	r.head = (r.head + 1) % len(r.buf)
+	r.n--
+	return x, true
+}
+
+// badBack — ataylab xato (video, umumiy xato): oxirgi indeksni halqaga qaytarmaslik.
+func (r *RingMod[T]) badBack() T { return r.buf[r.head+r.n-1] }
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–9 | package, comments, `RingMod[T any]` | generic type with a type parameter; `[]T` holds elements, `head` and `n` initially zero |
+| 11–14 | pointer receiver, full check | `*RingMod[T]` updates the original fields; returns `false` when full |
+| 15–18 | write, `n++`, result | wraps the index; success returns `true` |
+| 20–24 | `Pop`, `var zero T` | zero value and success flag; does not access the array when empty |
+| 25–30 | read, clear, advance | saves value, writes zero to slot, advances head, decrements count |
+| 32–33 | `badBack` | intentionally broken: last index does not wrap |
+
+For `T=*Order`, zero is nil; for `T=int`, it is 0. This structure is not inherently safe for multiple goroutines. A copy shares its array but copies its counters: do not copy an active queue.
+
+## LeetCode 622: the contract and a broken Rear
+
+The [622 contract](https://leetcode.com/problems/design-circular-queue/), in our words: create a capacity-k queue. Insertions and removals report success. `Front` and `Rear` read without removing; return `-1` when empty. `IsEmpty` and `IsFull` report state.
+
+Constraints: `1≤k≤1000`, values 0…1000, at most 3000 calls. Capacity is known; no growth is needed. For `int` elements, subsequent queue operations are O(1).
+
+Creating the capacity-k queue requires O(k) storage and initialization.
+
+With `head=1`, `n=3`, what does `badBack` do? **A)** returns 1000 · **B)** returns 800 · **C)** panics.
+
+<details>
+<summary>Answer</summary>
+
+**C.** `head+n-1=3`, but valid indices are 0…2. 1000 is in slot 0; 800 was the previous last value. Without wrapping we read neither.
+
+</details>
+
+```console
+$ go run -trimpath . xato
+head: 1 n: 3
+panic: runtime error: index out of range [3] with length 3
+
+goroutine 1 [running]:
+main.(*RingMod[...]).badBack(...)
+	dsa/ringmod.go:33
+main.main()
+	dsa/main.go:43 +0xdac
+exit status 2
+```
+
+`-trimpath` replaces local paths in the stack trace with module paths. `ringmod.go:33` identifies the broken method, `main.go:43` its caller. `index out of range` means the index exceeds its bounds. `with length 3` says the length is three; index three is invalid.
+
+Fix: check emptiness first, then read `(head+n-1)%len(buf)`. The final `Ring.Back` performs the same calculation through `at()` below.
+
+`queue.go` connects the contract to ring methods; its `SliceQueue` is the simple comparison queue:
+
+```go filename="queue.go" showLineNumbers
+package main
+
+// LeetCode 622 (Design Circular Queue) kontrakti, Ring[int] ustida.
+type MyCircularQueue struct{ r Ring[int] }
+
+func Constructor(k int) MyCircularQueue {
+	return MyCircularQueue{r: NewRing[int](k)}
+}
+
+func (cq *MyCircularQueue) EnQueue(value int) bool { return cq.r.Push(value) }
+
+func (cq *MyCircularQueue) DeQueue() bool {
+	_, ok := cq.r.Pop()
+	return ok
+}
+
+func (cq *MyCircularQueue) Front() int {
+	if x, ok := cq.r.Front(); ok {
+		return x
+	}
+	return -1
+}
+
+func (cq *MyCircularQueue) Rear() int {
+	if x, ok := cq.r.Back(); ok {
+		return x
+	}
+	return -1
+}
+
+func (cq *MyCircularQueue) IsEmpty() bool { return cq.r.Len() == 0 }
+func (cq *MyCircularQueue) IsFull() bool  { return cq.r.Len() == cq.r.Cap() }
+
+// SliceQueue — oddiy slice navbat: q = q[1:]. Taqqoslash va xotira tajribasi uchun.
+type SliceQueue[T any] struct{ q []T }
+
+func (s *SliceQueue[T]) Push(x T) { s.q = append(s.q, x) }
+
+func (s *SliceQueue[T]) Pop() (T, bool) {
+	var zero T
+	if len(s.q) == 0 {
+		return zero, false
+	}
+	x := s.q[0]
+	s.q = s.q[1:]
+	return x, true
+}
+
+func (s *SliceQueue[T]) Len() int { return len(s.q) }
+```
+
+| Line | New or significant part |
+|---|---|
+| 1–8 | `r Ring[int]`; `Constructor` returns a value with a backing array of length k |
+| 10–15 | `EnQueue` delegates to Push; `DeQueue` discards the value with `_` and returns `ok` |
+| 17–29 | `if x, ok := …; ok` reads; returns x on success and −1 when empty |
+| 31–32 | state queries `Len()==0` and `Len()==Cap()` |
+| 34–37 | generic `SliceQueue`, storing append's result in the original field |
+| 39–49 | empty check, first value, header advance, length; slot remains uncleared |
+
+**Demo prediction:** after two removals and adding 1000, 950, what are `Front/Rear/IsFull`? **A)** `800 950 true` · **B)** `1000 950 false` · **C)** `900 800 true`.
+
+<details>
+<summary>Answer</summary>
+
+**A.** We removed 900 and 600; 800 remains. New values occupy slots 0 and 1, filling all three slots again. B assumes an extra removal; C describes the old state.
+
+</details>
+
+```console
+$ go run . demo
+-1 true
+true true true false
+true true true true
+800 950 true
+oyna: [900 800 800 950]
+```
+
+The first line checks the empty queue. Three insertions succeed; 700 is rejected. The third line reports two successful removals and two insertions. The last `oyna` (“window”) line is the window result taught below; the video displays only the first four lines.
+
+## Measure first: ring-mod, slice and channel
+
+`BenchmarkQueue` runs in one goroutine. There are 1024 elements at each iteration's start and end; Push temporarily increases this to 1025. One op is Push+Pop; channel capacity is also 1025.
+
+**Predict:** which of the first three is fastest? **A)** ring-mod · **B)** slice · **C)** chan. This is a measurement hypothesis, not an answer derived from Big O.
+
+<details>
+<summary>Answer</summary>
+
+**B**, in both the video and fresh medians. A ring is not automatically fastest. A overlooks division cost; C overlooks channel synchronization.
+
+</details>
+
+| Variant | Video 200ms, ns/op | Video 500ms, ns/op | Fresh 200ms, ns/op | Fresh 500ms, ns/op | B/op: video → fresh |
+|---|---|---|---|---|---|
+| ring-mod | 7.442 ±8% | 7.653 ±13% | 7.778 ±10% | 7.895 ±13% | 0 |
+| ring-at | 2.327 ±7% | 2.344 ±11% | 2.696 ±22% | 2.808 ±51% | 0 |
+| slice | 3.475 ±8% | 3.549 ±7% | 4.043 ±97% | 4.297 ±47% | 24/23.5 → 23.5/23 |
+| chan | 30.660 ±2% | 31.975 ±3% | 36.700 ±10% | 36.460 ±47% | 0 |
+
+Video numbers in the table are **quoted** from `natija/`; fresh columns were re-measured. `±` is benchstat's representation of the median's 95% confidence interval, not a maximum-to-minimum spread. The fresh slice interval is especially wide: one median does not establish a strict speed guarantee.
+
+2026-12-03, i5-12450H: CPU 0, HT sibling 1. A one-second `/proc/stat` check found them 3% and 2% busy. No userspace process with narrow affinity was found. The render/TTS queue remained active, and other agents were working; the core was not guaranteed to remain idle.
+
+First run load 2.56→3.43, repeat 3.43→3.32; backlog check 3.32→3.21. The video used CPU 2 under different load. Each variant has 10 interleaved samples; main benchtime 200ms, repeat 500ms, backlog 100ms.
+
+The scripts overwrite `natija/`. I ran them in an unchanged scratch copy, preserving the course's video numbers:
+
+```bash
+bash olchov.sh 0
+bash natija/repeat.sh 0
+bash natija/backlog.sh 0
+```
+
+`0` is the selected logical CPU, not a universal recommendation. Scripts alternate variant order with `taskset`, `-test.count 1` and `-test.benchmem`. `benchstat` version: `golang.org/x/perf v0.0.0-20261117185222-4febdb082b2c`.
+
+The slice does not allocate every op: allocating a new array and copying 1024 values happens periodically. B/op averages bytes; rounded 0.000 allocs/op does not mean absolutely no allocations.
+
+## The ring inside a buffered channel
+
+The Go [specification](https://go.dev/ref/spec#Channel_types) describes channels as FIFO. That does not make them suitable for every application queue. A channel synchronizes value transfer between goroutines; our `Ring` does not.
+
+[go1.27.4 hchan](https://github.com/golang/go/blob/go1.27.4/src/runtime/chan.go#L34-L55) contains the following. This is not its entire struct:
+
+| Field | Meaning |
+|---|---|
+| `qcount uint` | buffered element count |
+| `dataqsiz uint` | ring capacity; `uint` is an unsigned integer type |
+| `buf unsafe.Pointer` | array address without an element type expressed by this pointer |
+| `sendx`, `recvx` | send and receive indices |
+| `recvq`, `sendq` (`waitq`) | lists of waiting receivers and senders |
+| `lock mutex` | runtime internal lock, not a `sync.Mutex` field |
+
+There are also `elemsize`, `elemtype`, `closed` and other fields. A buffered channel need not pass through its buffer: when a receiver is waiting, [chansend](https://github.com/golang/go/blob/go1.27.4/src/runtime/chan.go#L213-L283) transfers the value directly.
+
+The ordinary buffered receive path, with `qcount>0` and without taking the separate waiting-sender path:
+
+```go
+qp := chanbuf(c, c.recvx)
+if ep != nil {
+	typedmemmove(c.elemtype, ep, qp)
+}
+typedmemclr(c.elemtype, qp)
+c.recvx++
+if c.recvx == c.dataqsiz {
+	c.recvx = 0
+}
+c.qcount--
+unlock(&c.lock)
+```
+
+This is a [chanrecv excerpt](https://github.com/golang/go/blob/go1.27.4/src/runtime/chan.go#L612-L626). `c` is the channel, `qp` the selected slot address, `ep` the receiver address. `chanbuf` finds the slot. When `ep` is non-nil, `typedmemmove` copies the value; `typedmemclr` clears the slot regardless. `recvx` increments and resets to zero at capacity. Finally the count decreases and the lock is released.
+
+| Path | What happens |
+|---|---|
+| buffer has space | writes and advances `sendx` under the lock |
+| open channel full, plain send | checks under lock, joins `sendq`, waits through `gopark` |
+| one send case plus `default`, open channel full | a fast check can return `false` without locking |
+| receiver waiting | direct transfer bypasses the buffer |
+
+The [compiler's select optimization](https://github.com/golang/go/blob/go1.27.4/src/cmd/compile/internal/walk/select.go#L99-L119) lowers one send case plus `default` to `selectnbsend`. [selectnbsend](https://github.com/golang/go/blob/go1.27.4/src/runtime/chan.go#L770-L786) calls `chansend(..., false, ...)`. A ready send may still acquire the lock; sending on a closed channel panics. `default` does not make all channel operations lock-free. For multiple communication cases, [selectgo](https://github.com/golang/go/blob/go1.27.4/src/runtime/select.go#L251-L307) locks the channels even when default exists.
+
+GB-9.08's `slots <- struct{}{}` can wait on an open, full channel; the `select` default branch avoids that wait. Channels have no `Front` or back removal. For a single-goroutine queue or a deque, implement the operations you need directly.
+
+## at(): wrapping without division, then measuring again
+
+`go tool objdump` of the fresh benchmark binary showed `IDIVQ` at `ringmod.go:15` and `:27`. One occurrence at `:15` belongs to initial filling; the other two belong to timed Push/Pop. No `IDIVQ` was found in the `ring-at` closure.
+
+This applies to this binary and a variable divisor; not every `%` becomes hardware division. The check performed:
+
+```bash
+run_dir=$(mktemp -d)
+go test -c -o "$run_dir/bench.test" .
+go tool objdump -s 'dsa.BenchmarkQueue.func1' "$run_dir/bench.test"
+go tool objdump -s 'dsa.BenchmarkQueue.func2' "$run_dir/bench.test"
+```
+
+For valid internal calls to `at(i)`, `0≤i<2·len(buf)`. One subtraction is enough. Push checks fullness first; Pop and Back check emptiness. At zero capacity, they never call `at`.
+
+```go filename="ring.go" showLineNumbers
+package main
+
+// Ring sigʻimi oldindan berilgan FIFO navbat: halqa (ring buffer).
+// head — birinchi element indeksi, n — elementlar soni; keyingi boʻsh joy at(head+n).
+// Nusxalab ishlatmang: buf backing array umumiy (DSA-B.06 Stack bilan bir xil qoida).
+// Bir nechta goroutine uchun xavfsiz emas: buning uchun channel yoki mutex kerak.
+type Ring[T any] struct {
+	buf  []T
+	head int
+	n    int
+}
+
+// NewRing sigʻimi capacity boʻlgan boʻsh halqa qaytaradi; buf bir marta ajratiladi.
+func NewRing[T any](capacity int) Ring[T] {
+	return Ring[T]{buf: make([]T, capacity)}
+}
+
+// at halqa indeksini qaytaradi: i < 2·len(buf) boʻlgani uchun bitta ayirish yetadi.
+// runtime/chan.go ham % ishlatmaydi: recvx++ va recvx == dataqsiz boʻlsa 0.
+func (r *Ring[T]) at(i int) int {
+	if i >= len(r.buf) {
+		i -= len(r.buf)
+	}
+	return i
+}
+
+// Push oxiriga qoʻshadi; joy yoʻq boʻlsa false (oʻsmaydi, kutmaydi).
+func (r *Ring[T]) Push(x T) bool {
+	if r.n == len(r.buf) {
+		return false
+	}
+	r.buf[r.at(r.head+r.n)] = x
+	r.n++
+	return true
+}
+
+// Pop boshidan oladi va boʻshagan slotni nol qiymat bilan tozalaydi (GC, DSA-B.06).
+func (r *Ring[T]) Pop() (T, bool) {
+	var zero T
+	if r.n == 0 {
+		return zero, false
+	}
+	x := r.buf[r.head]
+	r.buf[r.head] = zero
+	r.head = r.at(r.head + 1)
+	r.n--
+	return x, true
+}
+
+// Len elementlar soni.
+func (r *Ring[T]) Len() int { return r.n }
+
+// Cap sigʻim (oʻzgarmaydi).
+func (r *Ring[T]) Cap() int { return len(r.buf) }
+
+// Front birinchi elementni olmasdan oʻqiydi.
+func (r *Ring[T]) Front() (T, bool) {
+	if r.n == 0 {
+		var zero T
+		return zero, false
+	}
+	return r.buf[r.head], true
+}
+
+// Back oxirgi elementni olmasdan oʻqiydi.
+func (r *Ring[T]) Back() (T, bool) {
+	if r.n == 0 {
+		var zero T
+		return zero, false
+	}
+	return r.buf[r.at(r.head+r.n-1)], true
+}
+```
+
+| Line | Change from the previous version or new method |
+|---|---|
+| 1–16 | comments and `NewRing`; `make([]T,capacity)` creates length covering the entire capacity |
+| 18–25 | subtracts length if `i>=len`, otherwise keeps i; not modulo for arbitrary integers |
+| 27–48 | same Push/Pop order, calling `at` for indices |
+| 50–54 | `Len` returns logical count, `Cap` returns fixed array length |
+| 56–63 | `Front` checks emptiness and returns the head value with `true` |
+| 65–72 | `Back` checks emptiness and reads the last index through `at` |
+
+**Predict:** where does the ring with `at` land? **A)** slower than slice · **B)** faster than slice · **C)** equal to chan.
+
+<details>
+<summary>Answer</summary>
+
+**B**, in both sets of medians. Video: 2.327/2.344 ns; fresh: 2.696/2.808 ns. Fresh channel/ring ratios are about 13.6/13.0; this is a single-goroutine benchmark. Lock cost was not measured in isolation.
+
+</details>
+
+For backlog 16/1024/65536, video medians were 3.619/3.856/4.118 ns; fresh medians are 2.434/2.522/2.526 ns. Fresh confidence intervals are ±37/18/16%. Benchstat reported `~` (`p=0.644`, `0.393`): no statistically significant difference detected. This does not prove equality; the O(1) argument is the code's bounded work for `int`.
+
+**Memory prediction:** do ring and channel retain the orders too? **A)** both 64 MiB · **B)** both almost zero · **C)** only ring 64 MiB.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `Ring.Pop` writes zero; channel receive calls `typedmemclr`. In this experiment no other references to removed objects remain.
+
+</details>
+
+```console
+$ go run ./_video/qoldiq ring
+ring      len=0 tirik=0.00 MiB
+$ go run ./_video/qoldiq chan
+chan      len=0 tirik=0.01 MiB
+```
+
+The video showed ring 0.02, chan 0.01 MiB; this run gives 0.00 and 0.01. The fresh ten-process measurement also left about 64 MiB for slice and near zero for the others.
+
+## LeetCode 239: from rescanning to a monotonic deque
+
+The [239 contract](https://leetcode.com/problems/sliding-window-maximum/), in our words: a length-k window advances one index per step. Return each full window's maximum. `n≤100000`, `−10000≤nums[i]≤10000`, `1≤k≤n`.
+
+For `[900 600 800 700 650 950]`, k=3, the four maxima are `[900 800 800 950]`. DSA-B.04 subtracted a departing element's contribution from counts. With only the maximum, we cannot recover the next maximum when it leaves.
+
+First, `maxBrute`: k−1 comparisons per window. Exact count: `(n−k+1)(k−1)`; at n=100000, k=50000 it is **2,499,999,999**. This is arithmetic, not a time measurement.
+
+We need a candidate queue with two ends: expired indices leave the front; values no greater than the new value leave the back. In a **monotonic deque**, indices increase and values strictly decrease. A new greater or equal value stays in the window longer than the older candidate; the older one can no longer be needed for the maximum.
+
+| i | x | Remove at front | Remove at back | `dq[head:]` indices | Maximum |
+|---|---|---|---|---|---|
+| 2 | 800 | none | 1 (600) | 0, 2 | 900 |
+| 3 | 700 | 0 (900) | none | 2, 3 | 800 |
+| 4 | 650 | none | none | 2, 3, 4 | 800 |
+| 5 | 950 | 2 (800) | 4 (650), 3 (700) | 5 | 950 |
+
+Complete `window.go`, with the slow oracle first:
+
+```go filename="window.go" showLineNumbers
+package main
+
+// maxBrute — sekin, lekin toʻgʻri oracle: har oynani boshidan koʻradi, O(n·k).
+func maxBrute(nums []int, k int) []int {
+	out := make([]int, 0, len(nums)-k+1)
+	for i := k - 1; i < len(nums); i++ {
+		m := nums[i]
+		for j := i - k + 1; j < i; j++ {
+			m = max(m, nums[j])
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// maxSlidingWindow — LeetCode 239, monotonic deque: dq[head:] indekslar, qiymatlari kamayib boradi.
+// Har indeks bir marta kiradi va koʻpi bilan bir marta chiqadi: O(n).
+func maxSlidingWindow(nums []int, k int) []int {
+	out := make([]int, 0, len(nums)-k+1)
+	dq := make([]int, 0, len(nums))
+	head := 0
+	for i, x := range nums {
+		if head < len(dq) && dq[head] <= i-k {
+			head++ // oynadan chiqqan indeks: oldidan
+		}
+		for len(dq) > head && nums[dq[len(dq)-1]] <= x {
+			dq = dq[:len(dq)-1] // x dan katta boʻlmagani: orqadan
+		}
+		dq = append(dq, i)
+		if i >= k-1 {
+			out = append(out, nums[dq[head]])
+		}
+	}
+	return out
+}
+```
+
+| Line | What it does |
+|---|---|
+| 1–5 | package, oracle, n−k+1 capacity for `out` |
+| 6–10 | i is the window end; m starts at that value; j checks the other k−1 elements |
+| 11–14 | appends the maximum and returns results |
+| 16–21 | fast solution, `out`, capacity-n index slice `dq`, initial `head=0` |
+| 22–25 | i and x; `&&` prevents indexing an empty deque; `<=i-k` expires an index |
+| 26–28 | B.06's back reslicing; `nums[dq[len(dq)-1]]` is the last candidate's value |
+| 29–32 | appends i; `i>=k-1` means a full window exists, head value is the answer |
+| 33–35 | finishes the traversal and returns results |
+
+For 239, `if` suffices: the window advances one index, so at most one previously valid index expires. This does not apply to time jumps in the homework.
+
+**Predict:** for `[5 4 3 2 1]`, k=3, what values remain in the active deque? **A)** `[1]` · **B)** `[3 2 1]` · **C)** all of them.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Nothing leaves the back; 5 and 4 expire at the front. A incorrectly removes smaller elements from descending input; C forgets expiry.
+
+</details>
+
+Active `dq[head:]` holds at most k indices. The complete `dq` never shrinks at the front; capacity n was allocated, so this code uses **O(n)** auxiliary memory. A capacity-k ring deque could use O(k).
+
+Each index enters once and leaves at most once. Each successful back comparison removes one index; each new index causes at most one unsuccessful comparison. Total value comparisons are `<2n` for n>0; time is O(n).
+
+## Counts, time and doubling
+
+**Predict:** with n=65536 fixed and k growing 16→1024, what happens to deque comparisons? **A)** ×64 · **B)** same order, `<2n` · **C)** ×6.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The bound depends on n, not k; the exact count may change slightly. A assumes brute-force rescanning; C has no basis for that ratio.
+
+</details>
+
+```console
+$ go run . counts
+n k brute deque-cmp push pop
+65536 16 982815 122932 65536 65533
+65536 32 2030655 127023 65536 65532
+65536 64 4124799 129028 65536 65532
+65536 128 8306943 130035 65536 65531
+65536 256 16646655 130545 65536 65531
+65536 512 33227775 130813 65536 65530
+65536 1024 65996799 130931 65536 65530
+```
+
+Counts exactly match the video. `deque-cmp` counts value comparisons; `push` counts insertions; `pop` combines removals at both ends. At k=1024, brute/deque comparison ratio is about 504.
+
+**Time prediction:** do 500 times fewer comparisons mean 500 times faster? **A)** always ×500 · **B)** different operation costs require measurement · **C)** equal elapsed time.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The deque also performs indexing, conditions and bookkeeping. The video found about ×50; the fresh run finds ×45–46. Comparison count is not elapsed time.
+
+</details>
+
+| Variant | Video 200ms, ms | Video 500ms, ms | Fresh 200ms, ms | Fresh 500ms, ms |
+|---|---|---|---|---|
+| brute | 31.5479 ±4% | 32.77 ±2% | 35.6426 ±14% | 35.4840 ±17% |
+| deque | 0.6506 ±10% | 0.6617 ±1% | 0.7865 ±10% | 0.7632 ±25% |
+
+Brute allocated 512 KiB for one `out`; deque allocated 1024 KiB for `out` and `dq`: 1 and 2 allocs/op respectively. Allocation-class rounding makes `out` bytes slightly larger than its logical length requires.
+
+Now set `k=n/4`. **Predict:** when n doubles, what happens to brute? **A)** ×2 · **B)** about ×4 · **C)** ×8.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `(n−k+1)(k−1)` is quadratic in this regime. The deque's aggregate work bound is linear. A forgets k grows too; C adds a third factor of n.
+
+</details>
+
+```bash
+go run . doubling brute
+go run . doubling deque
+```
+
+The table gives medians of ten runs per n, in ms. Video columns quote saved measurements; fresh columns come from new runs of the scripts:
+
+| n | Brute, video | Brute, fresh | Deque, video | Deque, fresh |
+|---|---|---|---|---|
+| 1024 | 0.088598 | 0.101683 | 0.004151 | 0.004869 |
+| 2048 | 0.371227 | 0.411118 | 0.007759 | 0.009014 |
+| 4096 | 1.508680 | 1.673550 | 0.024408 | 0.028930 |
+| 8192 | 6.199050 | 6.741510 | 0.067489 | 0.077853 |
+| 16384 | 24.820200 | 27.465600 | 0.148176 | 0.173073 |
+| 32768 | 100.424000 | 110.498000 | 0.303721 | 0.363564 |
+| 65536 | 403.081000 | 446.739000 | 0.621745 | 0.749243 |
+
+Fresh brute ratios are 4.02–4.07; the deque's final two increases are 2.10 and 2.06. The video's last two were 2.05. The transition to n=16384 was 2.20, versus 2.22 in the fresh run.
+
+At small n, deque cost changed from roughly 4 to 9 ns/element; fresh values are about 4.4 to 9.5. This is consistent with changing cache working sets: `nums+dq+out` occupies roughly 22n bytes. However, this experiment does not count hardware misses or isolate “definitely L1→L2” as the cause. The O(n) argument is the aggregate operation count above.
+
+<details>
+<summary>Complete main.go running the modes</summary>
+
+```go filename="main.go" showLineNumbers
+package main
+
+import (
+	"dsa/bigo"
+	"flag"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"testing"
+)
+
+// randomNums — LeetCode 239 oraligʻida (−10⁴ … 10⁴) qatʼiy seed'li sonlar.
+func randomNums(n int) []int {
+	r := rand.New(rand.NewPCG(239, uint64(n)))
+	a := make([]int, n)
+	for i := range a {
+		a[i] = r.IntN(20001) - 10000
+	}
+	return a
+}
+
+func main() {
+	mode := "demo"
+	if len(os.Args) > 1 {
+		mode = os.Args[1]
+	}
+	switch mode {
+	case "demo":
+		q := Constructor(3)
+		fmt.Println(q.Front(), q.IsEmpty())
+		fmt.Println(q.EnQueue(900), q.EnQueue(600), q.EnQueue(800), q.EnQueue(700))
+		fmt.Println(q.DeQueue(), q.DeQueue(), q.EnQueue(1000), q.EnQueue(950))
+		fmt.Println(q.Front(), q.Rear(), q.IsFull())
+		fmt.Println("oyna:", maxSlidingWindow([]int{900, 600, 800, 700, 650, 950}, 3))
+	case "xato":
+		r := RingMod[int]{buf: make([]int, 3)}
+		r.Push(900)
+		r.Push(600)
+		r.Push(800)
+		r.Pop()
+		r.Push(1000)
+		fmt.Println("head:", r.head, "n:", r.n)
+		fmt.Println("Back:", r.badBack())
+	case "counts":
+		n := 1 << 16
+		nums := randomNums(n)
+		fmt.Println("n k brute deque-cmp push pop")
+		for k := 16; k <= 1024; k *= 2 {
+			_, b := bruteCounts(nums, k)
+			_, c, p, q := dequeCounts(nums, k)
+			fmt.Println(n, k, b, c, p, q)
+		}
+	case "doubling":
+		testing.Init()
+		flag.Set("test.benchtime", "100ms")
+		impl := "deque"
+		if len(os.Args) > 2 {
+			impl = os.Args[2]
+		}
+		f := maxSlidingWindow
+		if impl == "brute" {
+			f = maxBrute
+		}
+		// k = n/4: brute ≈ (3n/4)·(n/4) solishtirish, deque < 2n.
+		bigo.Doubling(os.Stdout, 1024, randomNums, func(a []int) bool {
+			return len(f(a, len(a)/4)) == len(a)-len(a)/4+1
+		})
+	default:
+		fmt.Fprintln(os.Stderr, "rejim: demo | xato | counts | doubling [brute|deque]")
+		os.Exit(2)
+	}
+}
+```
+
+| Line | Purpose |
+|---|---|
+| 1–10 | package, `bigo`, benchmark `flag`/`testing`, output `fmt`, generator `rand/v2`, arguments `os` |
+| 12–20 | PCG takes two seeds; fixed input depending on n, `IntN(20001)-10000` stays within problem bounds |
+| 22–27 | demo without arguments, otherwise the first argument selects the mode |
+| 28–34 | queue calls and the five output lines explained earlier |
+| 35–43 | three-slot ring, one Pop, another Push, intentionally broken Back |
+| 44–52 | `1<<16` elements; doubles k, discards returned slices through `_`, prints counters |
+| 53–63 | enables benchmark flags, selects 100ms; a function value chooses brute or deque |
+| 64–67 | A.03's `bigo.Doubling`; callback checks result length, timed loops exclude input generation |
+| 68–72 | unknown mode goes to stderr, exit code 2 |
+
+</details>
+
+## Going deeper (optional): boundaries and reuse
+
+`at()` does not wrap arbitrary large indices: it relies on its internal invariant. At capacity 0, Push returns false and Pop/Front/Back return zero and false; negative capacity is invalid for `make`.
+
+TASK.md and the answer assume realistic timestamps: `now-60` fits in `int64`. Negative seconds remain valid within that domain.
+
+Other Go runtime rings use constant divisors. The [P queue](https://github.com/golang/go/blob/go1.27.4/src/runtime/runtime2.go#L807) has 256 entries; its [indexing](https://github.com/golang/go/blob/go1.27.4/src/runtime/proc.go#L7632) uses `% uint32(len(pp.runq))`. Modulo by a constant power of two can be optimized differently from a variable divisor.
+
+[container/ring](https://pkg.go.dev/container/ring) is a circular linked list, not this array-based ring buffer. Equal `head` and `tail` can leave empty/full ambiguous; our `n` and the runtime's `qcount` resolve that ambiguity.
+
+For the edge case where a slice header's capacity reaches zero, the [compiler](https://github.com/golang/go/blob/go1.27.4/src/cmd/compile/internal/ssagen/ssa.go#L5869-L5882) has a special path to avoid producing a pointer beyond the object. Our 64 MiB experiment does not rely on this case: its cap is 511.
+
+## Common mistakes
+
+1. **Assuming an empty slice freed the objects.** The first experiment silently gives len=0 while 64 MiB remains live. Write nil to the pointer slot before reslicing; use zero for a generic type in `Ring.Pop`.
+2. **Failing to wrap the last index.** `badBack` produced a real panic above. Check emptiness, then use `%len` or `at` under its invariant.
+3. **Calling every `default` path lock-free.** Only the open/full channel's nonblocking fast check works this way; a successful send may acquire the lock.
+4. **Confusing the active deque with the allocated slice.** `dq[head:]≤k` active indices, but this code allocates capacity n. Memory is O(n).
+5. **Expiring only one quote in a time window.** The `if` for 239 does not transfer to time windows; several quotes may expire in one jump. Use `for`.
+6. **Keeping the old index on a price tie.** The homework requires the newest index; remove the last candidate when the new price is `<=` it.
+
+## Check yourself
+
+1. Why can GC retain orders after `q=q[1:]`?
+
+<details>
+<summary>Answer</summary>
+
+The header points inside the array; the entire backing array remains live with pointers in old slots. Clearing a slot removes that reference to its order.
+
+</details>
+
+2. How does circular indexing work without remainder?
+
+<details>
+<summary>Answer</summary>
+
+For successive increments, reset to 0 at capacity. Our index such as `head+n` stays below `2·cap`, so one subtraction of capacity suffices.
+
+</details>
+
+3. GB-9.08: where does a plain send to open, full `slots` wait? What about `default`?
+
+<details>
+<summary>Answer</summary>
+
+The runtime can enqueue a waiter in `sendq` and park the goroutine. One send case plus `default` chooses a nonblocking send; if there is no space, default runs.
+
+</details>
+
+4. For `[5 4 3 2 1]`, k=3, what is the final maximum? **A)** 1 · **B)** 3 · **C)** 5.
+
+<details>
+<summary>Answer</summary>
+
+**B: 3.** Active candidates are `[3 2 1]`, with the maximum at the front. 1 is the newest element; 5 has expired.
+
+</details>
+
+5. Why can nested `for` loops still be O(n)?
+
+<details>
+<summary>Answer</summary>
+
+Each successful back-loop step permanently removes one previously inserted index. Total insertions are n, total removals at most n; no index re-enters.
+
+</details>
+
+## Homework
+
+🟢 The single task in [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-b-07-ring-buffer/TASK.md): finish `minute.go` in the [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-07-ring-buffer). No other levels are specified. This is our market task.
+
+`times` contains nondecreasing seconds; `times[i]−60` must fit in `int64`. For each i, return the cheapest quote's index among `j≤i` with `times[j]>times[i]−60`. On ties, choose the newest. Compare prices only through `noMore(a,b)`: is a's price no greater than b's?
+
+Result length is n; empty input may return nil or an empty slice. Do not change the input; callback indices must stay in `[0,n)`. Total callback calls must be `≤4n`. The window is `(now−60,now]`: exactly 60 seconds old means expired.
+
+| `times` | Prices | Answer indices |
+|---|---|---|
+| `[0 10 30 65 70 100]` | `[900 600 800 700 950 990]` | `[0 1 1 1 3 3]` |
+
+At 65, 600 remains valid; at 70, the quote from second 10 expires, leaving 700 at index 3 as the answer.
+
+**Starter prediction:** what happens to the first example test? **A)** passes · **B)** fails with a TASK.md message · **C)** compile error.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The starter is syntactically valid but returns only zeros. A overlooks its missing behavior; C confuses an unfinished algorithm with invalid syntax.
+
+</details>
+
+```console
+$ go test -run '^TestCheapestLastMinute$' -count=1 .
+--- FAIL: TestCheapestLastMinute (0.00s)
+    tekshiruv_test.go:178: TASK.md: vaqt [0 10 30 65 70 100], narx [900 600 800 700 950 990] uchun [0 1 1 1 3 3] kutilgan, [0 0 0 0 0 0] qaytdi
+FAIL
+FAIL	dsa	0.001s
+FAIL
+```
+
+`tekshiruv_test.go:178` is the assertion location. `kutilgan` means “expected”, `qaytdi` means “returned”; fix `minute.go`, not the test. This block isolates the first example; finish by passing all tests.
+
+The checker covers boundaries, ties, multiple expirations in one step, and negative times/prices. There are 3000 fixed-seed inputs checked against an oracle. Work is counted on 4096 quotes in two time regimes: 0…40 seconds and one quote per second. Each uses equal, rising, falling and sawtooth prices. No timing verdict is used; the `4n` count is not a general proof of speed or use of a deque.
+
+[Answer folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-07-ring-buffer/solution) · [answer file](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-b-07-ring-buffer/solution/minute.go).
+
+<details>
+<summary>Answer</summary>
+
+```go filename="solution/minute.go" showLineNumbers
+package main
+
+// cheapestLastMinute — TASK.md. times kamaymaydi (soniya). Har i uchun (times[i]−60, times[i]]
+// oraligʻidagi va i dan oldingi yoki i ning oʻzi boʻlgan takliflardan eng arzonining indeksini qaytaring;
+// teng narxlarda eng yangisi (kattaroq indeks). noMore(a, b) — a narxi b narxidan katta emasmi (≤).
+// Narxlarning oʻzi berilmaydi: solishtirish faqat noMore orqali; times[i]−60 int64 ga sigʻadi.
+//
+// Yechim: monotonic deque. dq[head:] — oynadagi nomzod indekslar, narxlari qatʼiy oʻsib boradi.
+// Har indeks bir marta kiradi, koʻpi bilan bir marta chiqadi: noMore chaqiruvlari < 2n.
+func cheapestLastMinute(times []int64, noMore func(a, b int) bool) []int {
+	out := make([]int, len(times))
+	dq := make([]int, 0, len(times))
+	head := 0
+	for i, now := range times {
+		for head < len(dq) && times[dq[head]] <= now-60 {
+			head++ // bir daqiqadan eski: oldidan
+		}
+		for len(dq) > head && noMore(i, dq[len(dq)-1]) {
+			dq = dq[:len(dq)-1] // yangisi arzonroq yoki teng: eskisi hech qachon javob boʻlmaydi
+		}
+		dq = append(dq, i)
+		out[i] = dq[head]
+	}
+	return out
+}
+```
+
+Lines 10–14 create the output, deque and head, then traverse i and now. Lines 15–17 expire old quotes using **for**. Lines 18–20 use `noMore(i,last)` to remove back candidates more expensive than or equal to the new one. Lines 21–24 append i and store the head index in the output. The result is an index, not a price.
+
+For `times=[0 1 100]`, both older quotes must expire. With equal prices, the new index removes the old one. One insertion and at most one removal per index gives O(n); callback calls are `<2n` for n>0.
+
+```console
+$ (cd solution && go test -count=1 ./...)
+ok  	dsa	0.057s
+?   	dsa/bigo	[no test files]
+?   	dsa/stress	[no test files]
+```
+
+`-count=1` bypasses cached test results; `./...` includes helper packages. `[no test files]` means those packages have no separate tests. Your implementation must also pass `go test ./...` in the root module.
+
+</details>
+
+Formatting and static checks:
+
+```console
+$ gofmt -l .
+
+$ go vet ./...
+```
+
+Neither command printed anything.
+
+Next in `publish_order`: [DSA-B.08 · Linked list: reversal, fast/slow and pointer-chasing cost](/lab/youtube/dsa#dsa-b-08).
+
+## Sources
+
+- [LeetCode 622 · Design Circular Queue](https://leetcode.com/problems/design-circular-queue/).
+- [LeetCode 239 · Sliding Window Maximum](https://leetcode.com/problems/sliding-window-maximum/).
+- [Go spec · slice expressions](https://go.dev/ref/spec#Slice_expressions).
+- [Go spec · channel types](https://go.dev/ref/spec#Channel_types).
+- [Go spec · send statements](https://go.dev/ref/spec#Send_statements).
+- [runtime.ReadMemStats](https://pkg.go.dev/runtime@go1.27.4#ReadMemStats).
+- [Go GC guide](https://go.dev/doc/gc-guide).
+- [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat).
+- [go1.27.4 · hchan](https://github.com/golang/go/blob/go1.27.4/src/runtime/chan.go#L34-L55).
+- [go1.27.4 · chansend](https://github.com/golang/go/blob/go1.27.4/src/runtime/chan.go#L213-L283).
+- [go1.27.4 · chanrecv](https://github.com/golang/go/blob/go1.27.4/src/runtime/chan.go#L612-L626).
+- [go1.27.4 · selectgo](https://github.com/golang/go/blob/go1.27.4/src/runtime/select.go#L251-L307).
+- [go1.27.4 · selectnbsend](https://github.com/golang/go/blob/go1.27.4/src/runtime/chan.go#L770-L786).
+- [go1.27.4 · select lowering](https://github.com/golang/go/blob/go1.27.4/src/cmd/compile/internal/walk/select.go#L99-L119).
+- [go1.27.4 · slice compiler](https://github.com/golang/go/blob/go1.27.4/src/cmd/compile/internal/ssagen/ssa.go#L5869-L5882).
+- [go1.27.4 · runq](https://github.com/golang/go/blob/go1.27.4/src/runtime/runtime2.go#L807).
+- [go1.27.4 · runq indexing](https://github.com/golang/go/blob/go1.27.4/src/runtime/proc.go#L7632).
+- [container/ring](https://pkg.go.dev/container/ring).
+- [CLRS · Introduction to Algorithms, §10.1](https://mitpress.mit.edu/9780262046305/introduction-to-algorithms/).
+- [README](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-b-07-ring-buffer/README.md).
+- [JADVAL.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-b-07-ring-buffer/JADVAL.md).
+- [natija/](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-07-ring-buffer/natija).
+
+Results: `go1.27.4 linux/amd64`, 2026-12-03. Installed GOROOT sources were checked directly. Console blocks are fresh runs; video columns quote saved data. Measurement scripts ran in a scratch copy to preserve the course folder. `gofmt -l .` and `go vet ./...` also completed without output.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-b-07-ring-buffer)
+
+---
+
+← Previous lesson: [DSA-B.06](/lab/youtube/dsa/dsa-b-06/en) · Next lesson: [DSA-B.08](/lab/youtube/dsa#dsa-b-08) → · [All lessons](/lab/youtube/dsa)
+
+</div>
