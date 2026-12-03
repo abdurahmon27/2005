@@ -1,0 +1,777 @@
+---
+title: "Honest load testing: p99, coordinated omission and baseline"
+date: "2026/12/03"
+description: "Preserve scheduled waiting in a local load test, compare client percentiles with server histograms, and validate a repeatable baseline."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-10-03/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-10-03"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-10-03/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-10-03/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-10-03"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-10-03) · [Русский](/lab/youtube/gb/gb-10-03/ru) · **English**  
+Lesson GB-10.03 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-10-03) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-03-yuk)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Bozor’s notification handlers paused briefly, yet almost every measured request looked fast. Where did the waiting go?
+
+**The one idea:** the distribution of client waiting depends on which requests the generator schedules and when. A report that loses scheduled waiting can hide a server stall.
+
+After this lesson you can:
+
+- choose an arrival model that matches the workload;
+- read p50, p99, p99.9 and max together with sample and failure counts;
+- distinguish a client observation from a server histogram estimate;
+- save all repeats and implement a baseline acceptance rule.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| arrival model and coordinated omission | waiting for responses can remove arrivals and their waiting from a report | closed-loop / open-loop; coordinated omission |
+| nearest-rank percentile | an observation selected by its position in sorted durations | nearest-rank percentile |
+| baseline | a recorded starting measurement for later comparisons | baseline |
+
+Two helpers: **start lag** is actual start minus scheduled start; **warmup** exercises the server before measurement.
+
+## Before you start
+
+- [GB-10.02 · OpenTelemetry trace](/lab/youtube/gb/gb-10-02/en) and [GB-10.01 · Metrics](/lab/youtube/gb/gb-10-01/en): track prerequisites and the inherited bozor snapshot.
+- [GB-9.08 · Backpressure](/lab/youtube/gb/gb-9-08/en): admission, load shedding and the notification preview workload.
+- [GB-1.06 · Loops](/lab/youtube/gb/gb-1-06/en), [GB-1.07 · Functions](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en), [GB-2.01 · Slices](/lab/youtube/gb/gb-2-01/en), [GB-2.03 · Structs](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en): the Go constructs in the code.
+- [GB-7.01 · Goroutines](/lab/youtube/gb/gb-7-01/en), [GB-7.02 · Channels](/lab/youtube/gb/gb-7-02/en), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/en), [GB-7.05 · Mutex](/lab/youtube/gb/gb-7-05/en), [GB-4.03 · HTTP handlers](/lab/youtube/gb/gb-4-03/en), [GB-5.02 · Docker and Postgres](/lab/youtube/gb/gb-5-02/en): concurrency and the test environment.
+
+Recall GB-10.02: what did we preserve for the outbox relay? **A)** trace context · **B)** only HTTP status · **C)** only total duration.
+
+<details>
+<summary>Answer</summary>
+
+**A.** Trace context preserves parentage. Status and duration cannot reconstruct it. A trace shows operations within a request; today we examine waiting and requests a generator never issued.
+
+</details>
+
+Start in `go-backend-uz/lessons/gb-10-03-yuk`. Use Linux, Go, Python 3 and `taskset`; Docker Compose is needed for the full inherited test suite. Playground cannot run this multiprocess experiment.
+
+The folder continues the complete GB-10.02 solution. `cmd/yuklab` uses existing `notice`, `admission` and `metrics` packages without Postgres. It does not export traces. The full API snapshot still contains tracing, SQL, outbox and worker code.
+This timer-controlled notification simulation does not establish order-processing, database, TLS or whole-marketplace capacity.
+
+The harness rewrites `natija/`. Make a fresh private copy first; all commands below refer to that copy. `cd` changes the working directory.
+The following preparation code is additional to the course. We ran the equivalent copy operation for this page.
+
+```bash
+work_dir=$(mktemp -d /tmp/gb1003-doc-XXXXXXXX)
+cp -a . "$work_dir/course"
+cd "$work_dir/course"
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+Our copy was `/tmp/gb1003-doc-jq6u54_d/course`. `GOTOOLCHAIN` selects the version; `CGO_ENABLED=0` avoids a gcc dependency.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+## Responses or the schedule: who starts the next request?
+
+A **closed-loop** generator has N workers. Each waits for client handling, including body close, to finish before issuing another request.
+When the server stalls, those workers wait too. Fewer requests arrive during the stall.
+An **open-loop** generator follows a schedule independent of previous responses. Here **constant-arrival-rate** means evenly spaced planned starts.
+It does not guarantee perfectly spaced actual starts: the operating system and generator can run late.
+
+| State | Closed-loop | Open-loop |
+|---|---|---|
+| before the stall | worker sends, waits, repeats | schedule starts independent requests |
+| during the stall | busy workers cannot send again | scheduled deadlines keep arriving |
+| after the stall | workers resume their loops | outstanding requests finish; schedule continues |
+
+The following fragments come from `internal/loadtest/load.go`. In closed mode, `workers` sets concurrency; `deadline` is the end of the start window.
+`Before` checks the current time; scheduling can still delay the subsequent HTTP call beyond that boundary.
+`planned` is set to now immediately before each request. `save` appends under a mutex.
+
+```go
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for time.Now().Before(deadline) {
+					planned := time.Now()
+					save(request(client, url, epoch, planned))
+				}
+			}()
+		}
+		wg.Wait()
+		scheduled = len(samples)
+```
+
+In open mode, `Nanoseconds()` returns an integer nanosecond count. The scheduled count multiplies it by requests per second and divides by nanoseconds per second.
+Integer division discards a fractional request. At 400/s for 8 seconds, the plan contains 3200 requests.
+`epoch` is the run's origin; index `i` gives a deadline at `epoch + i/rate`. `Time.Add` adds a duration.
+`time.Until(planned)` returns the remaining duration. `Sleep` waits at least that long; a nonpositive duration returns immediately.
+
+```go
+		scheduled = int(duration.Nanoseconds() * int64(rate) / int64(time.Second))
+		// Shu tajribaning umumiy chegarasi — 30 000 soʻrov; cheksiz generator emas.
+		for i := range scheduled {
+			planned := epoch.Add(time.Duration(i) * time.Second / time.Duration(rate))
+			time.Sleep(time.Until(planned))
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				save(request(client, url, epoch, planned))
+			}()
+		}
+		wg.Wait()
+```
+
+`wg.Add(1)` registers work before launching the goroutine. `defer wg.Done()` releases that registration when the request finishes.
+`wg.Wait()` is outside the scheduling loop. It also waits for responses ending after the 8-second start window.
+A `time.Ticker` sends periodic time messages but can drop ticks for slow receivers. Indexed deadlines preserve each planned index instead.
+See [time](https://pkg.go.dev/time) and [WaitGroup](https://pkg.go.dev/sync#WaitGroup).
+
+Predict: the next deadline arrives while the previous response is unfinished. What does this open loop do?
+**A)** launches another goroutine · **B)** waits for that response · **C)** drops the deadline.
+
+<details>
+<summary>Answer</summary>
+
+**A.** The request runs in a separate goroutine. B changes the arrival model; C loses planned work.
+If the generator itself runs late, the index remains and its start lag is recorded.
+
+</details>
+
+**Coordinated omission** occurs when the measurement process omits waiting that belongs to the intended workload, for example by reducing sampling during a stall.
+Closed-loop is appropriate for a genuinely closed workflow. It misrepresents independent external arrivals when substituted for their schedule.
+Adding max reveals a slow observed request but cannot reconstruct unissued arrivals.
+[Gil Tene's talk](https://www.youtube.com/watch?v=0b3sR32m0nU) and [slides](https://qconsf.com/sf2015/system/files/presentation-slides/hownottomeasurelatency_nov2015_qconsf.pdf) explain this measurement problem.
+
+## What the generator records and how it selects percentiles
+
+A `Sample` records one logical request's timing and status. The number of samples is n. `Report` holds counts, distributions and all samples.
+The client reads the full body with `io.Copy(io.Discard, resp.Body)`, closes it, and retains read or close errors.
+`end` follows that handling, including failed requests. Reading to EOF and closing enables connection reuse; it does not guarantee reuse.
+`Get` errors include HTTP, timeout and client-policy failures as well as network failures; a non-2xx status alone is not an error.
+
+| Boundary | Calculation | Meaning |
+|---|---|---|
+| `LagNS` | start − planned | generator start lag |
+| `WireNS` | end − start | complete client HTTP exchange |
+| `LatencyNS` | end − planned | scheduled waiting, including lag |
+| identity per sample | latency = lag + wire | durations share the same boundaries |
+
+`WireNS` includes transport/pool/connection waiting and body reading; it is not pure network time.
+`All` includes failures and observed timeout durations. `OK` includes only 2xx responses. A timeout caps the observation; read its error count.
+The client disables redirects and has no application or 503 retries. Standard `http.Transport` may retry an idempotent GET after certain network errors on a previously successful connection.
+Thus sample count is not a count of low-level HTTP attempts; see [net/http](https://pkg.go.dev/net/http).
+
+The complete implementation follows, unchanged from the course:
+
+```go filename="internal/loadtest/load.go" showLineNumbers
+// Package loadtest — cheklangan lokal tajriba; barcha rejalangan soʻrovlar saqlanadi.
+package loadtest
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+)
+
+type Sample struct {
+	PlannedNS int64  `json:"planned_ns"`
+	LagNS     int64  `json:"lag_ns"`
+	LatencyNS int64  `json:"latency_ns"`
+	WireNS    int64  `json:"wire_ns"`
+	Status    int    `json:"status"`
+	Error     string `json:"error,omitempty"`
+}
+
+type Quantiles struct {
+	N    int     `json:"n"`
+	P50  float64 `json:"p50_ms"`
+	P99  float64 `json:"p99_ms"`
+	P999 float64 `json:"p999_ms"`
+	Max  float64 `json:"max_ms"`
+}
+
+type Report struct {
+	Mode      string    `json:"mode"`
+	Scheduled int       `json:"scheduled"`
+	Completed int       `json:"completed"`
+	Success   int       `json:"success"`
+	Rejected  int       `json:"rejected_503"`
+	Errors    int       `json:"errors"`
+	Other     int       `json:"other_status"`
+	All       Quantiles `json:"all"`
+	OK        Quantiles `json:"ok"`
+	Wire      Quantiles `json:"wire"`
+	Lag       Quantiles `json:"lag"`
+	Samples   []Sample  `json:"samples"`
+}
+
+// Nearest-rank, permille: 500=p50, 990=p99, 999=p99.9.
+// Kichik tajribada barcha namunalarni saqlaymiz; HDR kutubxonasi kerak emas.
+func Percentile(sorted []time.Duration, permille int) time.Duration {
+	if len(sorted) == 0 {
+		return 0
+	}
+	rank := (permille*len(sorted) + 999) / 1000
+	rank = max(1, min(rank, len(sorted)))
+	return sorted[rank-1]
+}
+
+func quantiles(values []time.Duration) Quantiles {
+	slices.Sort(values)
+	ms := func(p int) float64 { return float64(Percentile(values, p)) / float64(time.Millisecond) }
+	return Quantiles{len(values), ms(500), ms(990), ms(999), ms(1000)}
+}
+
+func Summarize(mode string, scheduled int, samples []Sample) Report {
+	r := Report{Mode: mode, Scheduled: scheduled, Completed: len(samples), Samples: samples}
+	var all, ok, wire, lag []time.Duration
+	for _, s := range samples {
+		all = append(all, time.Duration(s.LatencyNS))
+		wire = append(wire, time.Duration(s.WireNS))
+		lag = append(lag, time.Duration(s.LagNS))
+		switch {
+		case s.Error != "":
+			r.Errors++
+		case s.Status >= 200 && s.Status < 300:
+			r.Success++
+			ok = append(ok, time.Duration(s.LatencyNS))
+		case s.Status == http.StatusServiceUnavailable:
+			r.Rejected++
+		default:
+			r.Other++
+		}
+	}
+	r.All, r.OK, r.Wire, r.Lag = quantiles(all), quantiles(ok), quantiles(wire), quantiles(lag)
+	return r
+}
+
+func request(client *http.Client, url string, epoch, planned time.Time) Sample {
+	start := time.Now()
+	resp, err := client.Get(url)
+	s := Sample{PlannedNS: planned.Sub(epoch).Nanoseconds()}
+	s.LagNS = start.Sub(planned).Nanoseconds()
+	if err == nil {
+		s.Status = resp.StatusCode
+		_, readErr := io.Copy(io.Discard, resp.Body)
+		closeErr := resp.Body.Close()
+		if readErr != nil {
+			err = readErr
+		} else {
+			err = closeErr
+		}
+	}
+	end := time.Now()
+	s.LatencyNS = end.Sub(planned).Nanoseconds()
+	s.WireNS = end.Sub(start).Nanoseconds()
+	if err != nil {
+		s.Error = err.Error()
+	}
+	return s
+}
+
+func Run(client *http.Client, url, mode string, duration time.Duration, rate, workers int) (Report, error) {
+	if duration <= 0 || duration > 30*time.Second || rate < 1 || rate > 1000 || workers < 1 || workers > 32 {
+		return Report{}, fmt.Errorf("davomiylik 0..30s, rate 1..1000, workers 1..32 boʻlsin")
+	}
+	if mode != "open" && mode != "closed" {
+		return Report{}, fmt.Errorf("usul open yoki closed boʻlsin")
+	}
+	epoch := time.Now()
+	deadline := epoch.Add(duration)
+	var mu sync.Mutex
+	var samples []Sample
+	var wg sync.WaitGroup
+	save := func(s Sample) { mu.Lock(); samples = append(samples, s); mu.Unlock() }
+	scheduled := 0
+	if mode == "closed" {
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for time.Now().Before(deadline) {
+					planned := time.Now()
+					save(request(client, url, epoch, planned))
+				}
+			}()
+		}
+		wg.Wait()
+		scheduled = len(samples)
+	} else {
+		// Ticker sekin isteʼmolchida tick tashlashi mumkin. Indeksdan muddat hisoblaymiz.
+		scheduled = int(duration.Nanoseconds() * int64(rate) / int64(time.Second))
+		// Shu tajribaning umumiy chegarasi — 30 000 soʻrov; cheksiz generator emas.
+		for i := range scheduled {
+			planned := epoch.Add(time.Duration(i) * time.Second / time.Duration(rate))
+			time.Sleep(time.Until(planned))
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				save(request(client, url, epoch, planned))
+			}()
+		}
+		wg.Wait()
+	}
+	return Summarize(mode, scheduled, samples), nil
+}
+```
+
+| Lines | Role |
+|---|---|
+| 1–11 | package and imports: formatting errors, draining bodies, HTTP, sorting, synchronization and time |
+| 13–20 | `Sample`: planned offset, three durations, status and optional error; JSON tags set serialized names |
+| 22–28 | `Quantiles`: sample count and millisecond values; `P999` means p99.9 |
+| 30–43 | `Report`: mode, planned/completed/success/rejection/error/other counts, four distributions and raw samples |
+| 45–54 | `Percentile`: empty input returns zero; calculate a one-based rank, constrain it, then use zero-based `rank-1` |
+| 56–60 | sort durations with `slices.Sort`; convert the selected nanoseconds to floating-point milliseconds |
+| 62–68 | initialize the report; append every sample's latency, exchange duration and lag |
+| 69–80 | errors take priority; count 2xx, 503 and other statuses separately; only 2xx without errors enters `ok` |
+| 81–83 | summarize the four duration lists and return the report |
+| 85–89 | capture actual start, call GET, record planned offset and start lag |
+| 90–99 | retain status, drain and close body; prefer the read error when both operations fail; `_` discards byte count |
+| 100–107 | capture end after body handling, calculate both durations, retain error text, return the sample |
+| 109–115 | reject invalid duration, rate, worker count or mode with a reason |
+| 116–122 | origin, deadline, mutex, sample slice, WaitGroup and protected append closure |
+| 123–135 | start N closed workers, wait for them, then count completed samples as the closed schedule |
+| 136–149 | calculate the independent open schedule, sleep to each deadline, start each request, drain all work |
+| 150–152 | return `Summarize` and a nil error |
+
+Blank lines separate parts; braces close the declarations and blocks described above.
+Pointers, slices, conversions, goroutines and `defer` use the prerequisite lessons' rules.
+`max`/`min` constrain the rank to 1…n; callers here use permille values 500, 990, 999 and 1000.
+The duration guard is strictly positive through 30 seconds; rate is 1…1000/s and workers 1…32.
+The 30000-request upper bound applies to the open schedule. Closed-mode count depends on achieved speed.
+
+The list is sorted at nanosecond resolution. **Nearest-rank** selects observation `ceil(p*n)`; the printed values are rounded to 0.001 ms.
+For n=4000, p50 selects rank 2000, p99 rank 3960 and p99.9 rank 3996. Max selects rank 4000.
+With ties, the fraction at or below a selected value can exceed its named percentile. These are observations, not promises about future requests.
+
+If exactly one of 4000 samples is slow, where must that slow sample appear?
+**A)** p50 · **B)** p99.9 · **C)** max.
+
+<details>
+<summary>Answer</summary>
+
+**C.** The slow sample has rank 4000; p99.9 selects 3996. A selects the middle, and B still excludes the last four positions.
+With exactly four slow samples, p99 also selects a fast sample: rank 3960 precedes ranks 3997…4000.
+Always read n and max beside a percentile. Small sample counts provide little evidence about rare delays.
+
+</details>
+
+[HdrHistogram](https://github.com/HdrHistogram/HdrHistogram) compresses counts across a wide range at configurable precision.
+This short lab sorts all observations exactly. Storage choice alone does not repair an arrival schedule.
+HDR expected-interval correction adds synthetic observations under an interval assumption; this lab adds none.
+See its [precision documentation](https://hdrhistogram.github.io/HdrHistogram/) and [correction API](https://www.javadoc.io/doc/org.hdrhistogram/HdrHistogram/latest/org/HdrHistogram/Histogram.html).
+
+## Reproduce the stall without losing scheduled waiting
+
+Every run starts a fresh server process, warms it for 2 seconds, resets server metrics, then measures an 8-second start window.
+Warmup samples are excluded. Measurement uses a new client process and transport; this is server warmup, not a prewarmed client pool.
+`POST /arm` sets a gate beginning two seconds later and ending 1.5 seconds after that.
+A request entering during the gate waits until its common end, so later arrivals wait less than 1.5 seconds at this gate.
+The existing eight-slot `notice` workload then adds its own waiting and 5 ms timer. This is a handler gate, not a frozen OS process.
+
+`_load/lab.py` builds `cmd/yuklab` and `cmd/yuktest` in a temporary directory. `yuk.sh` exports the required Go settings.
+It starts only its own loopback listener at `127.0.0.1:0`, discovers the OS-selected port, and closes its child processes afterward.
+Load-test only your own local bozor.
+
+The server is pinned to logical CPU 8, the generator to CPU 9. They are separate physical cores 4 and 5 on this i5-12450H.
+Each process has `GOMAXPROCS=1`. Choose separate physical cores with `SERVER_CORE`/`CLIENT_CORE` on another machine.
+Affinity is not exclusive ownership. A render queue, other agents and services run on this shared host.
+
+| Stage | load_before (1 / 5 / 15 min) | server / client CPU | GOMAXPROCS |
+| --- | --- | --- | --- |
+| baseline | 3.10 3.82 5.83 | 8 / 9 | 1 |
+| omission | 2.81 3.70 5.65 | 8 / 9 | 1 |
+| shed | 3.48 3.69 5.50 | 8 / 9 | 1 |
+
+The first three values are host load averages over 1, 5 and 15 minutes, not utilization percentages.
+Complete environment records include topology and affinity; each report also records `load_after`.
+
+Predict before running: with four closed workers and a stall, must p99 show the stall?
+**A)** no, too few slow samples can leave p99 fast · **B)** yes, p99 is always max · **C)** yes, independent arrivals are preserved.
+
+<details>
+<summary>Answer</summary>
+
+**A.** Only the occupied workers observe the long wait. B confuses ranks; C describes the open schedule.
+The open experiment schedules 400/s; the closed experiment uses four workers. Throughput is not matched: we are comparing sampling models.
+
+</details>
+
+```bash
+./yuk.sh baseline
+./yuk.sh omission
+./yuk.sh shed
+./yuk.sh summary
+```
+
+We reran all four commands. `baseline` alternates A1/B1/A2/B2/A3/B3; `omission` runs three closed/open pairs; `shed` runs open arrivals with admission.
+Each prints full per-run reports and a summary. The video's terminal cards are excerpts, not their complete stdout.
+`summary` rebuilds `summary.json` and `baseline.csv` from saved JSON; it performs no new measurement.
+
+| Evidence | Run | n | p50 ms | p99 ms | p99.9 ms | max ms | lag max ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Video (quoted) | closed-stall-1 | 4613 | 5.551 | 7.077 | 9.493 | 1503.855 | 0.001 |
+| Rerun | closed-stall-1 | 4602 | 5.524 | 8.403 | 13.093 | 1503.757 | 0.000 |
+| Video (quoted) | open-stall-1 | 3200 | 6.181 | 1728.973 | 1895.542 | 1988.429 | 11.983 |
+| Rerun | open-stall-1 | 3200 | 6.285 | 1731.177 | 1935.488 | 1963.890 | 13.427 |
+| Video (quoted) | closed-stall-2 | 4622 | 5.572 | 6.554 | 10.155 | 1506.353 | 0.007 |
+| Rerun | closed-stall-2 | 4603 | 5.554 | 6.818 | 17.615 | 1506.295 | 0.001 |
+| Video (quoted) | open-stall-2 | 3200 | 6.166 | 1654.719 | 1811.035 | 1837.091 | 10.209 |
+| Rerun | open-stall-2 | 3200 | 6.321 | 1763.525 | 1910.662 | 2003.131 | 15.988 |
+| Video (quoted) | closed-stall-3 | 4618 | 5.572 | 6.379 | 10.024 | 1505.844 | 0.001 |
+| Rerun | closed-stall-3 | 4540 | 5.649 | 7.002 | 16.297 | 1502.078 | 0.001 |
+| Video (quoted) | open-stall-3 | 3200 | 6.411 | 1690.745 | 1899.089 | 1936.515 | 12.465 |
+| Rerun | open-stall-3 | 3200 | 6.296 | 1748.142 | 1954.617 | 1985.868 | 12.963 |
+
+All durations are milliseconds. Each row shows n, p50, p99, p99.9 and max; none of the six fresh stall runs had a 503, transport error or other status.
+Video rows are quoted from the stored capture, not new measurements. Fresh rows are our reruns on 2026-12-03.
+In every pair, closed p99 remains short while max exposes the stall. Open p99 retains the queued waiting.
+Values exceeding 1.5 seconds also include recovery through the bounded notice workload.
+
+The saved first open report prints the complete three-line report:
+
+```console
+$ cat natija/open-stall-1.txt
+open n=3200 503=0 errors=0
+p50=6.285 p99=1731.177 ms
+p99.9=1935.488 max=1963.890 ms
+```
+
+## Server histogram and client waiting; count the 503s
+
+The inherited server histogram measures handler execution and subsequent request/error counter updates.
+Route-label lookup precedes its timer; client scheduling and delivery lie outside it.
+Its cumulative buckets end at a finite bound of 1 second. [Prometheus histogram_quantile](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) estimates within classic buckets using interpolation.
+If the selected rank lies in `+Inf`, its rule returns the last finite bound.
+
+| Evidence | Server estimate p99, ms | Client exact p99, ms |
+| --- | --- | --- |
+| Video (quoted) | 1000.000 | 1728.973 |
+| Rerun | 1000.000 | 1731.177 |
+
+`_load/lab.py:p99_server` applies that rule to this run's saved status=204 buckets. It does not execute a rolling `rate(...[1m])` query in Prometheus.
+Different observation boundaries and bucket information loss both matter. The difference is not a direct measurement of network time.
+
+Predict: admission returns many fast 503s. Is a shorter all-response p99 enough to claim better service?
+**A)** yes · **B)** no, count rejects and successful responses too · **C)** max alone is enough.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Admission protects resources by refusing work. A fast refusal is not completed useful work; max alone says nothing about the success fraction.
+
+</details>
+
+Only `-shed` enables admission. The shed run wraps the stalled handler in `admission.New(4, 6*time.Second)`. It refuses excess requests before allocating the notification payload.
+The generator does not retry 503 responses.
+
+| Evidence | n | 2xx | 503 | all p99, ms | ok p99, ms | p99.9 ms | max ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Video (quoted) | 3200 | 2594 | 606 | 10.354 | 10.728 | 1499.867 | 1506.281 |
+| Rerun | 3200 | 2583 | 617 | 12.321 | 13.135 | 1498.214 | 1505.735 |
+
+Both runs planned and completed 3200 logical requests, with zero transport errors and zero other statuses.
+`all` retains rejected responses; `ok` contains only successful 2xx responses.
+A smaller p99 alongside rejected work cannot establish that the original offered workload was served faster.
+
+## A baseline needs repeats and an acceptance rule
+
+A **baseline** is the saved starting measurement used for later comparison.
+A and B here run identical code in alternating order. Predict their p99 values:
+**A)** identical every time · **B)** allowed to vary · **C)** B must always be lower.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Scheduling, shared-host load and connection startup can vary. A assumes deterministic timings; C invents a code improvement.
+
+</details>
+
+| Evidence | Run | n | p50 ms | p99 ms | p99.9 ms | max ms | lag max ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Video (quoted) | baseline-a-1 | 3200 | 5.941 | 8.841 | 16.285 | 19.997 | 4.299 |
+| Rerun | baseline-a-1 | 3200 | 6.032 | 10.409 | 18.430 | 23.445 | 8.460 |
+| Video (quoted) | baseline-b-1 | 3200 | 5.939 | 7.366 | 9.139 | 10.880 | 3.903 |
+| Rerun | baseline-b-1 | 3200 | 6.038 | 11.704 | 17.265 | 21.661 | 11.203 |
+| Video (quoted) | baseline-a-2 | 3200 | 5.940 | 7.103 | 8.489 | 10.635 | 2.992 |
+| Rerun | baseline-a-2 | 3200 | 6.043 | 9.693 | 12.455 | 13.602 | 6.633 |
+| Video (quoted) | baseline-b-2 | 3200 | 5.939 | 7.341 | 13.242 | 17.879 | 3.019 |
+| Rerun | baseline-b-2 | 3200 | 6.008 | 10.881 | 18.362 | 20.301 | 12.260 |
+| Video (quoted) | baseline-a-3 | 3200 | 5.931 | 7.066 | 9.316 | 9.469 | 2.930 |
+| Rerun | baseline-a-3 | 3200 | 5.951 | 8.857 | 24.304 | 29.314 | 5.986 |
+| Video (quoted) | baseline-b-3 | 3200 | 5.953 | 7.608 | 12.694 | 14.700 | 3.009 |
+| Rerun | baseline-b-3 | 3200 | 5.950 | 7.834 | 10.847 | 13.055 | 3.409 |
+
+```console
+$ cat natija/baseline-a-range.txt natija/baseline-b-range.txt
+A p99: 8.857..10.409 ms
+B p99: 7.834..11.704 ms
+```
+
+At a 10 ms max-lag limit, our B1 and B2 reports would be rejected: 11.203 and 12.260 ms. Keep those reports and investigate the generator or environment; do not discard individual unfavorable repeats.
+
+These are min/max ranges over three repeats, not confidence intervals. The ranges overlap and the code is identical; we declare no winner.
+The video's first exploratory A/B set overlapped integration tests. The author archived the entire set in `natija/exploratory/`, then repeated all six runs.
+Its A3 had p99=119.825 ms and max lag=22.790 ms. Those are quoted historical values; we did not rerun that interference scenario.
+Our six fresh repeats remain together, including their least favorable values.
+
+`natija/*.json` retains each sample and status; `*-metrics.txt` retains server exposition; `baseline.csv` is the evidence carried into the next lesson.
+Do not average p99 values into an aggregate p99. Keep each repeat and its environment.
+Baseline acceptance checks measurement completeness and generator lag; it is not a filter for hiding deliberate stall or shedding results.
+
+## Common mistakes
+
+**“Small p99 means the server never stalled.”** The closed experiment above is a silent analysis error.
+Does adding max fully fix omission? **A)** yes · **B)** no, the schedule is still needed · **C)** p99.9 alone fixes it.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Max exposes an observed long response but cannot add unissued arrivals to the distribution.
+Use a model matching the workload and preserve all scheduled requests. Closed-loop remains valid for closed workflows.
+
+</details>
+
+`tekshir` reads the saved closed/open evidence. Its `XATO` (“error”) is an analysis diagnostic, not a compiler error or failing exit status:
+
+```console
+$ ./yuk.sh tekshir
+XATO: p99 kichik, lekin max bir soniyadan katta
+Tuzatish: open jadvali va barcha namunalarni solishtiring
+```
+
+**“Wire is network time” / “server p99 is client p99.”** Their boundaries differ, and the server value is a bucket estimate.
+Keep `planned`, actual start, client-handling end, server timer boundary and bucket limits in the report.
+
+**“A 503 or timeout is not a latency sample.”** Removing failures hides offered work. Retain `all`, success-only `ok` and explicit error/status counts.
+
+**“return nil accepts only valid baselines.”** The starter actually accepts every report:
+
+```go filename="internal/loadtest/baseline_task.go" showLineNumbers
+package loadtest
+
+// BaselineError — TASK.md: toʻliq, xatosiz va muddatga ulgurgan baseline talab qiling.
+// limitMS — generatorning eng katta ruxsat etilgan start kechikishi, millisekundda.
+func BaselineError(r Report, limitMS float64) error {
+	return nil
+}
+```
+
+Before running its focused test, predict: will a report containing a 503 pass the acceptance tests?
+**A)** tests pass · **B)** tests fail because the function returns nil · **C)** compiler error.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The function compiles, but the test expects a nonempty error for a rejected request. The starter returns nil.
+
+</details>
+
+```console
+$ go test ./internal/loadtest -run '^TestBaselineError/503_rad$' -count=1
+--- FAIL: TestBaselineError (0.00s)
+    --- FAIL: TestBaselineError/503_rad (0.00s)
+        baseline_task_test.go:28: 503 rad: baseline qabul qilinmasligi kerak; sababli xato qaytaring
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/loadtest	0.002s
+FAIL
+```
+
+`baseline_task_test.go:28` identifies the assertion; “baseline qabul qilinmasligi kerak” means “the baseline must not be accepted.”
+The test's nonzero exit is intentional. The homework solution below supplies the missing policy.
+
+## Check yourself
+
+1. With no response yet, what starts the next open-loop request?
+
+<details>
+<summary>Answer</summary>
+
+Its indexed deadline. The previous request can remain active. A late generator retains the deadline and records start lag.
+
+</details>
+
+2. Predict the selected rank: with 4000 samples and four slow ones, is p99 slow? What must accompany it?
+
+<details>
+<summary>Answer</summary>
+
+p99 selects rank 3960, a fast sample. Read n and max beside it; the four slow samples occupy ranks 3997…4000.
+
+</details>
+
+3. From GB-9.08: where does admission refuse work when capacity is full?
+
+<details>
+<summary>Answer</summary>
+
+Before the expensive notification payload allocation. Refused requests still belong in status counts and the all-response distribution.
+
+</details>
+
+4. Does `scheduled == completed` alone establish that a baseline is acceptable?
+
+<details>
+<summary>Answer</summary>
+
+No. The run must be nonempty, every completion must be successful, all rejection/error/other counts must be zero, and max start lag must meet the limit.
+
+</details>
+
+## Homework
+
+🟢 Complete [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-10-03-yuk/TASK.md) in the [lesson folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-03-yuk).
+Implement `BaselineError(r Report, limitMS float64) error` in `internal/loadtest/baseline_task.go`:
+
+1. Require `Scheduled > 0` and `Completed == Scheduled`.
+2. Require `Success == Completed`, with zero `Rejected`, `Errors` and `Other`.
+3. Require `Lag.Max <= limitMS`; equality is accepted. Tests provide a nonnegative limit in milliseconds.
+4. Return a nonempty reason on rejection. Preserve generator code and tests.
+5. Rerun `./yuk.sh baseline`, retain every repeat and environment, and compare with the saved table.
+
+The recorded fixture `internal/loadtest/testdata/baseline.json` must pass at 10 ms and fail at 1 ms.
+Tests use that immutable fixture; they do not require your new live timings to match the video.
+
+<details>
+<summary>Solution and reasoning</summary>
+
+The independent [solution](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-03-yuk/solution) uses this complete file:
+
+```go filename="solution/internal/loadtest/baseline_task.go" showLineNumbers
+package loadtest
+
+import "fmt"
+
+// BaselineError — baseline faqat toʻliq, muvaffaqiyatli va start lag chegarasida boʻlsa qabul qilinadi.
+func BaselineError(r Report, limitMS float64) error {
+	if r.Scheduled <= 0 {
+		return fmt.Errorf("baseline boʻsh: rejalangan soʻrov yoʻq")
+	}
+	if r.Completed != r.Scheduled {
+		return fmt.Errorf("reja %d, tugagan %d: namuna yoʻqolgan", r.Scheduled, r.Completed)
+	}
+	if r.Success != r.Completed || r.Rejected != 0 || r.Errors != 0 || r.Other != 0 {
+		return fmt.Errorf("barcha soʻrov muvaffaqiyatli emas: 2xx=%d 503=%d xato=%d boshqa=%d", r.Success, r.Rejected, r.Errors, r.Other)
+	}
+	if r.Lag.Max > limitMS {
+		return fmt.Errorf("generator start lag %.3f ms, ruxsat %.3f ms", r.Lag.Max, limitMS)
+	}
+	return nil
+}
+```
+
+The first guard rejects emptiness, the second missing completions, the third failed work, and the fourth excessive generator lag.
+`>` deliberately accepts equality. Each `fmt.Errorf` explains the violated condition; nil follows only after all guards pass.
+It validates baseline quality, not a latency service objective. A complete but slow server can still pass these specific checks.
+
+</details>
+
+For the complete snapshot tests, start a database owned by your copy. We used a separate DB-only Compose file and project `gb1003-doc-jq6u54d`.
+Port 15943 was checked free before creation. The following additional setup leaves the course Compose configuration untouched:
+
+```bash
+python3 - <<'PYDB'
+from pathlib import Path
+import socket
+with socket.socket() as s:
+    s.bind(('127.0.0.1', 15943))
+Path('compose.docs.yaml').write_text('services:\n  db:\n    image: postgres:18-alpine\n    environment:\n      POSTGRES_USER: bozor\n      POSTGRES_PASSWORD: bozor-lab\n      POSTGRES_DB: bozor\n    ports: ["127.0.0.1:15943:5432"]\n    healthcheck:\n      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]\n      interval: 1s\n      timeout: 2s\n      retries: 30\n')
+PYDB
+```
+
+`-f` selects our file; `-p` isolates the project; `--wait` waits for healthy startup. `DATABASE_URL` directs inherited tests to this database.
+Run these checks after measurements, so they do not contaminate the load-test comparison:
+
+```bash
+docker compose -f compose.docs.yaml -p gb1003-doc-jq6u54d up -d --wait db
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export DATABASE_URL=postgres://bozor:bozor-lab@localhost:15943/bozor
+gofmt -l .
+go vet ./...
+go test ./...
+(cd solution && go vet ./... && go test ./...)
+docker compose -f compose.docs.yaml -p gb1003-doc-jq6u54d down -v
+```
+
+Checks that printed nothing:
+
+```console
+$ gofmt -l .
+```
+
+```console
+$ go vet ./...
+```
+
+```console
+$ (cd solution && go vet ./...)
+```
+
+We reran these commands: formatting and both vet checks printed nothing; the starter's full suite failed only at the intended baseline tests.
+The independent solution's full suite passed. `down -v` then removed only our project's database resources.
+
+Use the saved schedule, counts and repeats in a work report. Next in publication order is [GB-10.04 · Game day](/lab/youtube/gb#gb-10-04), which uses baseline, metrics and traces to investigate deliberate faults.
+
+## Sources
+
+- [Gil Tene · How NOT to Measure Latency](https://www.youtube.com/watch?v=0b3sR32m0nU)
+- [Gil Tene · QCon slides](https://qconsf.com/sf2015/system/files/presentation-slides/hownottomeasurelatency_nov2015_qconsf.pdf)
+- [HdrHistogram](https://github.com/HdrHistogram/HdrHistogram)
+- [HdrHistogram precision](https://hdrhistogram.github.io/HdrHistogram/)
+- [HdrHistogram expected interval API](https://www.javadoc.io/doc/org.hdrhistogram/HdrHistogram/latest/org/HdrHistogram/Histogram.html)
+- [Prometheus histogram_quantile](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)
+- [time](https://pkg.go.dev/time)
+- [net/http](https://pkg.go.dev/net/http)
+- [io](https://pkg.go.dev/io)
+- [slices.Sort](https://pkg.go.dev/slices#Sort)
+- [sync](https://pkg.go.dev/sync)
+- [WaitGroup](https://pkg.go.dev/sync#WaitGroup)
+- [WaitGroup.Wait](https://pkg.go.dev/sync#WaitGroup.Wait)
+- [net](https://pkg.go.dev/net)
+- [net/url](https://pkg.go.dev/net/url)
+- [flag](https://pkg.go.dev/flag)
+- [fmt](https://pkg.go.dev/fmt)
+- [os](https://pkg.go.dev/os)
+- [encoding/json](https://pkg.go.dev/encoding/json)
+- [context](https://pkg.go.dev/context)
+- [bufio](https://pkg.go.dev/bufio)
+- [testing](https://pkg.go.dev/testing)
+- [httptest](https://pkg.go.dev/net/http/httptest)
+- [Prometheus Go](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus)
+- [Prometheus client_model](https://pkg.go.dev/github.com/prometheus/client_model/go)
+- [Go specification](https://go.dev/ref/spec)
+- [Go integer arithmetic](https://go.dev/ref/spec#Arithmetic_operators)
+- [Go 1.27](https://go.dev/doc/go1.27)
+- [taskset](https://man7.org/linux/man-pages/man1/taskset.1.html)
+- [proc_loadavg](https://man7.org/linux/man-pages/man5/proc_loadavg.5.html)
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-12-03. All new measurements target only our local copy of bozor.
+Raw reruns are in the copy's `natija/`; video values and exploratory history are explicitly quoted.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-03-yuk)
+
+---
+
+← Previous lesson: [GB-10.02](/lab/youtube/gb/gb-10-02/en) · Next lesson: [GB-10.04](/lab/youtube/gb#gb-10-04) → · [All lessons](/lab/youtube/gb)
+
+</div>
