@@ -1,0 +1,944 @@
+---
+title: "OpenTelemetry trace: where the request lost time"
+date: "2026/12/03"
+description: "Connect HTTP, Postgres and outbox relay spans, find slow SQL, and check sampling and export cost."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-10-02/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-10-02"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-10-02/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-10-02/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-10-02"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-10-02) · [Русский](/lab/youtube/gb/gb-10-02/ru) · **English**  
+Lesson GB-10.02 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-10-02) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-02-izlash)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Updating an order note in bozor has become slow. Is time spent in the HTTP handler, SQL, or the relay that starts later?
+
+**One idea:** operations connect through a trace ID and parent span ID. Across process boundaries, explicitly persist and restore this context.
+
+After this lesson, you can:
+
+- inspect the HTTP → Postgres → outbox relay connection through Jaeger;
+- restore the worker's parent after the HTTP response finishes;
+- check a long SQL span against a query plan and remeasure the fix;
+- explain the measurement boundaries of sampling and export cost.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| span and trace | one operation record, and operations connected by a shared ID | span, trace |
+| trace context | identifiers and flags that continue the connection in another process | trace context |
+| sampling | choosing which traces to record | sampling |
+
+Helpers: **instrumentation** is measurement code; an **exporter** sends completed spans to a backend.
+
+## Before you start
+
+- [GB-10.01 · Metrics](/lab/youtube/gb/gb-10-01/en), [GB-9.04 · Outbox](/lab/youtube/gb/gb-9-04/en): track prerequisites; histograms, cardinality, and transactional events.
+- [GB-1.07 · Functions and error](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en), [GB-2.01 · Slice](/lab/youtube/gb/gb-2-01/en), [GB-2.02 · Map](/lab/youtube/gb/gb-2-02/en), [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointer](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Methods](/lab/youtube/gb/gb-2-05/en), [GB-2.06 · Packages](/lab/youtube/gb/gb-2-06/en), [GB-2.07 · Interfaces](/lab/youtube/gb/gb-2-07/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en): Go foundations used below.
+- [GB-4.03 · Handler](/lab/youtube/gb/gb-4-03/en), [GB-4.05 · Mux](/lab/youtube/gb/gb-4-05/en), [GB-6.01 · Middleware](/lab/youtube/gb/gb-6-01/en), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/en): routes, status, and cancellation.
+- [GB-5.02 · Postgres and Docker](/lab/youtube/gb/gb-5-02/en), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03/en), [GB-5.04 · Query](/lab/youtube/gb/gb-5-04/en), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.06 · Migrations](/lab/youtube/gb/gb-5-06/en), [GB-5.07 · Transactions](/lab/youtube/gb/gb-5-07/en): parameters, pools, and goose.
+- [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/en), [GB-6.04 · Sessions](/lab/youtube/gb/gb-6-04/en), [GB-6.06 · Permissions](/lab/youtube/gb/gb-6-06/en), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/en), [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03/en), [GB-9.05 · Webhooks](/lab/youtube/gb/gb-9-05/en): the existing bozor flow.
+- [GB-9.07 · Cache](/lab/youtube/gb/gb-9-07/en): the closing recall question.
+
+**Recall:** what grows if a unique trace ID becomes a metric label? **A)** time-series count · **B)** only the value · **C)** HTTP status.
+
+<details>
+<summary>Answer</summary>
+
+**A.** A new label combination creates a time series. B fits a counter with existing labels; C does not depend on the identifier.
+
+</details>
+
+Start in `go-backend-uz/lessons/gb-10-02-izlash`. You need Go, Linux, Docker Compose, Python 3, `taskset`, goose, and benchstat.
+Playground cannot run this Postgres and separate-relay experiment. The snapshot continues the GB-10.01 solution.
+
+Scripts overwrite evidence and reseed the laboratory database. Use only a fresh copy and database that you own.
+The following preparation code is additional to the course. It preserves the original course; `cd` changes the working folder.
+`/tmp/gb1002-doc-sol` must be new, and the table's ports must be free.
+
+| Service | Video | /tmp/gb1002-doc-sol |
+|---|---|---|
+| Postgres | 15775 | 15762 |
+| API | 18775 | 18762 |
+| Metrics | 19076 | 19062 |
+| Sink | 18875 | 18862 |
+| Jaeger query | 16695 | 16662 |
+| OTLP/HTTP | 14385 | 14362 |
+
+```bash
+python3 - <<'PYSETUP'
+from pathlib import Path
+import shutil, socket
+root = Path('/tmp/gb1002-doc-sol')
+assert not root.exists(), 'Choose a fresh scratch directory'
+ports = {15775:15762, 18775:18762, 19076:19062,
+         18875:18862, 16695:16662, 14385:14362}
+for port in ports.values():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', port))
+shutil.copytree(Path.cwd(), root / 'course')
+for name in ('compose.yaml', '_video/lab.py', 'bench.sh'):
+    path = root / 'course' / name
+    text = path.read_text().replace('name: gb1002', 'name: gb1002-doc-sol')
+    for old, new in ports.items():
+        text = text.replace(str(old), str(new))
+    path.write_text(text)
+PYSETUP
+cd /tmp/gb1002-doc-sol/course
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:15762/bozor
+export PATH="$HOME/go/bin:$PATH"
+```
+
+`Path.cwd()` is the current course folder; three helpers inside the copy receive the new ports.
+The Compose project is `gb1002-doc-sol`; containers are `gb1002-doc-sol-db-1` and `gb1002-doc-sol-jaeger-1`.
+The volume is `gb1002-doc-sol_pgdata`. Published ports use loopback; no other project's database is used.
+`CGO_ENABLED=0` avoids gcc; `GOTOOLCHAIN` selects the Go version.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+```bash
+docker compose up -d --wait db jaeger
+```
+
+`--wait` waits for database readiness. We ran this command; Compose service logs are not quoted here.
+Jaeger `2.23.0` accepts OTLP and provides a query API in one process.
+`monitoring/jaeger.yaml` retains 20000 traces in memory; a restart or the capacity limit removes old evidence.
+
+## Connecting and exporting spans
+
+A histogram shows a request distribution. To locate time inside one request, record individual operations.
+A **span** contains a start, end, name, and relationships. A **trace** groups spans with one trace ID.
+The **parent** is the immediate parent span; every span has its own span ID. It is not merely the previous operation in time.
+
+| Operation | Trace ID | Span ID | Parent span ID |
+|---|---|---|---|
+| HTTP | T | H | none: root |
+| SQL | T | Q | H |
+| relay | T | W | H |
+
+T, H, Q, W are diagram labels, not actual hexadecimal IDs.
+The relay starts later; do not add its duration to HTTP time.
+
+The [SDK](https://opentelemetry.io/docs/specs/otel/trace/sdk/) implements recording and export policy.
+A **tracer provider** holds this shared configuration; a **tracer** obtained from it creates spans.
+**OTLP** is the telemetry transport protocol. Jaeger receives and queries traces in this laboratory.
+
+A fragment from `internal/tracing/tracing.go`:
+
+```go
+exp, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(endpoint), otlptracehttp.WithURLPath("/v1/traces"), otlptracehttp.WithTimeout(2*time.Second))
+```
+
+`New` creates the exporter; `err` is checked. `WithEndpointURL` selects the backend address; `WithURLPath` sets the exact `/v1/traces` path.
+Two seconds bounds export, not the handler deadline.
+The [OTLP/HTTP package](https://pkg.go.dev/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp) defines these options.
+Below, `sdktrace` aliases the `go.opentelemetry.io/otel/sdk/trace` import.
+
+```go
+tp := sdktrace.NewTracerProvider(
+	sdktrace.WithResource(resource.NewSchemaless(attribute.String("service.name", service))),
+	sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))),
+	sdktrace.WithBatcher(exp, sdktrace.WithMaxQueueSize(2048), sdktrace.WithMaxExportBatchSize(512)),
+)
+otel.SetTracerProvider(tp)
+```
+
+1. `NewTracerProvider` creates the provider.
+2. A **resource** describes the service; `NewSchemaless` and `attribute.String` attach `service.name`: `bozor-api` or `bozor-relay`.
+3. `WithSampler` receives the selection rule; we check the parent/ratio relationship below.
+4. `WithBatcher` exports completed spans in groups: a 2048-span queue and batches of at most 512. A full queue can drop spans.
+5. The closing parenthesis finishes configuration. `SetTracerProvider` installs it in the global API; API and relay create separate providers in separate processes.
+
+The name in `otel.Tracer("bozor/http")` identifies the instrumentation source, not `service.name`.
+`bozor/postgres` and `bozor/outbox` are also instrumentation source names.
+
+**Question:** when the process exits, is `End` enough for a span still in the batch queue? **A)** yes · **B)** call `Shutdown` · **C)** `sleep` guarantees delivery.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `End` ends the span. When the process exits, `Shutdown` attempts to export remaining completed spans and closes resources; `sleep` does not replace it.
+
+</details>
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+return tp.Shutdown(ctx)
+```
+
+These three lines in `Stop` create a fresh five-second context, release its timer, and return the `Shutdown` error.
+The signal context may already be cancelled, so it is not reused.
+Delivery is not guaranteed: a network error or deadline can interrupt flushing; the caller logs the error.
+
+## HTTP and Postgres spans
+
+A **propagator** reads the connection from HTTP headers. `propagation.TraceContext{}`, named `W3C`, does this work.
+The central lines of `WithTracer`:
+
+```go
+ctx := W3C.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+ctx, span := tr.Start(ctx, route, trace.WithSpanKind(trace.SpanKindServer))
+defer span.End()
+```
+
+The first line adapts `http.Header` with `HeaderCarrier`. `Extract` returns a new context containing a remote `SpanContext`.
+An invalid header leaves the supplied context unchanged; an empty context can start a new root.
+The second line returns a `SERVER` span and the `ctx` containing it. `route` is the mux pattern: `PATCH /orders/{id}`, not raw `/orders/41`.
+The third line calls `End` when the handler returns.
+
+The [propagator API](https://opentelemetry.io/docs/specs/otel/context/api-propagators/) separates writing context to a carrier from reading it back.
+
+```go
+next.ServeHTTP(rec, r.WithContext(ctx))
+```
+
+`rec` captures response status. `WithContext` attaches the span context to a request copy; plain `r` does not carry the API span.
+`SetAttributes` attaches the response code; `SetStatus(codes.Error, ...)` marks status 500 and above as a span error.
+Body, cookies, and SQL arguments are not exported.
+
+Before creating the pool, API and relay configure its connections:
+
+```go
+poolCfg.ConnConfig.Tracer = tracing.QueryHook{}
+```
+
+The `pgx.QueryTracer` **hooks** run at query start and end. `QueryHook` implements that interface.
+`TraceQueryStart` derives a name such as `postgres.UPDATE` from SQL's first word; it does not attach SQL text.
+`CLIENT` identifies the database call:
+
+```go
+ctx, _ = otel.Tracer("bozor/postgres").Start(ctx, "postgres."+op, trace.WithSpanKind(trace.SpanKindClient))
+return ctx
+```
+
+pgx passes the returned `ctx` to the end hook; `_` discards the separate span result because the context carries it.
+`TraceQueryEnd` retrieves it:
+
+```go
+span := trace.SpanFromContext(ctx)
+if data.Err != nil {
+	span.SetStatus(codes.Error, "Postgres soʻrovi xato")
+}
+span.End()
+```
+
+`data.Err` reports a query error; the code sets its status, then ends the span.
+For `QueryRow`, the boundary includes `Scan` completion; for `Query`, it includes closing rows.
+This is not server SQL CPU time alone: it includes network and result reading. Waiting for a pool connection is outside this hook.
+A **query plan** is PostgreSQL's selected execution operations; below, it helps investigate the long span.
+
+## Continuing through the outbox
+
+A Go context cannot cross into another process as a pointer. Serialize the required trace fields to text.
+A fragment from `Carrier`:
+
+```go
+c := propagation.MapCarrier{}
+W3C.Inject(ctx, c)
+return c
+```
+
+`MapCarrier` creates a string map; `Inject` writes `traceparent` and any `tracestate`; `return` returns the map.
+Migration 00014 adds two columns:
+
+```sql
+-- +goose Up
+ALTER TABLE outbox ADD COLUMN traceparent text NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN tracestate text NOT NULL DEFAULT '';
+-- +goose Down
+ALTER TABLE outbox DROP COLUMN tracestate;
+ALTER TABLE outbox DROP COLUMN traceparent;
+```
+
+`Up` adds the columns. `NOT NULL DEFAULT ''` lets old events be read with empty context.
+`Down` removes the columns. `tracestate` is optional tracing-vendor state and may be empty.
+`outbox.Add` writes these fields inside the business transaction:
+
+```go
+carrier := tracing.Carrier(ctx)
+_, err := tx.Exec(ctx,
+	"INSERT INTO outbox (order_id, type, payload, traceparent, tracestate) VALUES ($1, $2, $3, $4, $5)", orderID, typ, payload, carrier["traceparent"], carrier["tracestate"])
+```
+
+The first line encodes context. `tx.Exec` supplies five INSERT parameters; the last two come from the map.
+`err` is checked; COMMIT persists the business record, event, and trace fields together. ROLLBACK discards them together.
+This preserves GB-9.04 redelivery and deduplication rules.
+
+| Step | Context or persisted state |
+|---|---|
+| HTTP span starts | trace T, span H |
+| `Inject` and INSERT | outbox: T, parent H, flags, tracestate |
+| HTTP response finishes | H has ended; the outbox row remains |
+| worker `Extract` | remote parent H; worker deadline retained |
+| worker `Start` | trace T, new span W, parent H |
+
+**Predict:** what happens without extracting the persisted header in the worker? **A)** same trace as API · **B)** separate trace · **C)** no span is created.
+
+<details>
+<summary>Answer</summary>
+
+**B.** This laboratory's initial worker context has no parent. `Start` creates a new root; storing the header alone is insufficient.
+A skips restoration; C confuses missing parent context with not calling `Start`.
+
+</details>
+
+```console
+$ ./lab.sh xato
+HTTP 204
+postgres.UPDATE 1.254 ms
+PATCH /orders/{id} 8.684 ms
+worker shu trace: yoʻq
+XATO: worker API trace ichida topilmadi
+```
+
+`xato` removes the `WorkerContext` call in a temporary source copy. `HTTP 204` shows API success; the helper also waits for the event’s `sent_at` marker.
+`XATO` is the laboratory assertion text: the worker was not found in the API trace. It does not mean SQL or HTTP failed.
+`lab.sh` starts a separate relay after the API request finishes; processes close through SIGTERM and provider Shutdown.
+
+The fix restores the row's two fields into the worker context:
+
+```go
+return W3C.Extract(ctx, propagation.MapCarrier{"traceparent": parent, "tracestate": state})
+```
+
+The returned `WorkerContext` context receives the parent and retains the initial worker deadline. Persisted headers do not carry API-request cancellation.
+At the start of `deliver`:
+
+```go
+ctx = tracing.WorkerContext(ctx, e.Traceparent, e.Tracestate)
+ctx, span := otel.Tracer("bozor/outbox").Start(ctx, "outbox.deliver", trace.WithSpanKind(trace.SpanKindConsumer))
+defer span.End()
+```
+
+The first line restores context separately for each event; one event's context does not leak into the next.
+The second creates a new `CONSUMER` span for asynchronous event processing. The third ends it.
+Both `Publish` and the `sent_at` update receive this context.
+Ending the API span does not invalidate its parent identifier. Claim cannot know the parent before reading the row; its SQL span remains in a separate trace.
+Starter `Attach` is empty: the worker is measured, while writing tracing headers to outbound HTTP is homework.
+
+## Finding the slow query with evidence
+
+The laboratory adds 600000 orders, giving 600002 rows. `ANALYZE` refreshes statistics.
+`sekin` changes `UpdateNote` in a temporary source copy:
+
+```sql
+UPDATE orders SET note = $3
+WHERE id::text = $1::bigint::text AND user_id = $2
+```
+
+`::` is a SQL cast. `id::text` converts the column to text; `$1::bigint::text` converts the parameter to bigint, then text.
+The bigint step lets pgx encode its `int64` parameter. `user_id = $2` checks ownership.
+An ordinary `id` index does not automatically match the `id::text` expression.
+
+**Predict:** can the ordinary ID index look up this equality after the cast? **A)** equality is enough · **B)** no, the expression differs · **C)** the query always fails.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The indexed value differs: this equality cannot become an `Index Cond` on the ordinary ID index. This does not rule out every possible index scan. A ignores the expression; C is wrong: the query works but examines more rows.
+
+</details>
+
+```console
+$ ./lab.sh sekin
+HTTP 204
+postgres.UPDATE 49.759 ms
+PATCH /orders/{id} 56.581 ms
+worker shu trace: ha
+outbox.deliver 4.198 ms
+```
+
+Run `izlar` **before** the benchmark: later traces may evict the evidence from memory.
+The helper takes the trace ID from the saved slow-run header and sends a real GET to the Jaeger API.
+
+```console
+$ ./lab.sh izlar
+http://127.0.0.1:16662/api/traces/34da32001c89dc313f8cfe75c3b6327a
+PATCH /orders/{id} 56.581 ms
+postgres.UPDATE 49.759 ms
+outbox.deliver 4.198 ms
+postgres.UPDATE 0.647 ms
+```
+
+The first UPDATE takes `49.759 ms`; the UPDATE inside the worker takes `0.647 ms`. Matching names do not make them one operation.
+Jaeger JSON `startTime` and `duration` are in microseconds; the helper divides by 1000 for milliseconds.
+`references[].spanID` identifies the parent; `processID` identifies the service. Full JSON is in `_video/evidence/izlar-jaeger.json`.
+`waterfall.txt` uses these same timestamps; each column approximates 5 ms, rounded:
+
+```text
+HTTP   ├───────────┤
+SQL     ├──────────┤
+worker                                                     ├─┤
+```
+
+HTTP and SQL overlap; the worker starts later. The bars do not sum durations.
+A trace identifies the long operation but does not prove its cause alone.
+This is an **excerpt**, not full output, from the real `EXPLAIN (ANALYZE, BUFFERS)` in `_video/evidence/sekin-plan.txt`:
+
+```text
+->  Seq Scan on orders  (cost=0.00..16412.04 rows=3000 width=38) (actual time=0.022..51.237 rows=1.00 loops=1)
+      Filter: ((user_id = 1) AND ((id)::text = '41'::text))
+      Rows Removed by Filter: 600001
+```
+
+`Seq Scan` reads the table sequentially. The filter discarded 600001 rows; one matched.
+All candidate rows in this seed share `user_id`, so the user index does not narrow the search.
+The plan ran separately: `51.237` and the trace's `49.759` are different measurements.
+The corrected SQL:
+
+```sql
+UPDATE orders SET note = $3
+WHERE id = $1 AND user_id = $2
+```
+
+`id` stays bigint, and the ownership check remains.
+**Predict:** what will the fixed run show? **A)** fast SQL, separate worker · **B)** fast SQL, one trace, API parent · **C)** fast SQL, worker is its own parent.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The typed predicate matches the index. Worker extraction remains; it creates a new span ID with the API span as parent. A confuses this with xato; C confuses parent and new span ID.
+
+</details>
+
+```console
+$ ./lab.sh tuzat
+HTTP 204
+postgres.UPDATE 1.231 ms
+PATCH /orders/{id} 8.325 ms
+worker shu trace: ha
+outbox.deliver 4.717 ms
+```
+
+`tuzat-plan.txt` showed `Index Scan using orders_pkey` and `Index Cond: (id = 41)`.
+`user_id = 1` remains a filter. Our plan execution took `0.233 ms`; the trace UPDATE was a separate execution taking `1.231 ms`.
+`cat` reads evidence from the completed run; it does not make a new request:
+
+```console
+$ cat _video/evidence/tuzat.txt
+HTTP 204
+postgres.UPDATE 1.231 ms
+PATCH /orders/{id} 8.325 ms
+worker shu trace: ha
+outbox.deliver 4.717 ms
+```
+
+| Mode | Video SQL / HTTP / worker, ms | Our SQL / HTTP / worker, ms |
+|---|---|---|
+| xato | 1.231 / 7.370 / separate trace | 1.254 / 8.684 / separate trace |
+| sekin | 53.591 / 61.067 / 4.177 | 49.759 / 56.581 / 4.198 |
+| tuzat | 0.673 / 4.712 / 3.774 | 1.231 / 8.325 / 4.717 |
+
+The video column **quotes** previous evidence; it is not a new measurement. Our column is from the fresh run.
+Both use the same seed, but these are single local observations. They establish neither production p99 nor a fixed speedup factor.
+
+## traceparent fields and sampling
+
+Run this after `tuzat`. It reads the database-derived header saved in `_video/evidence/tuzat-header.txt`; it does not query the database again.
+
+```console
+$ ./lab.sh header # saqlangan dalil
+00-60a795b1e04610730c024a87fe2260b3-b384430511a64ef6-01
+```
+
+| Field | Our value | Meaning |
+|---|---|---|
+| version | `00` | this example's format |
+| trace ID | `60a795b1e04610730c024a87fe2260b3` | 32 hex characters, 16 bytes; shared by spans in the trace |
+| parent ID | `b384430511a64ef6` | 16 hex characters, 8 bytes; the API span that created this header |
+| flags | `01` | sampled bit is set |
+
+Total: 55 ASCII bytes, comprising 2 + 32 + 16 + 2 characters and three hyphens. The worker creates its own span ID.
+The video header `00-170f0d0a8234bab8567c53b145de0e7d-713d82a8f04b4fae-01` is **quoted**; new IDs naturally differ.
+[W3C Trace Context](https://www.w3.org/TR/trace-context/) uses the sampled bit to communicate the caller’s recording decision; it guarantees neither recording nor authentication.
+Do not put business or personal data into `tracestate`.
+
+To continue the parent's decision while selecting approximately one tenth of new roots:
+
+```go
+sdktrace.WithSampler(sdktrace.ParentBased(
+	sdktrace.TraceIDRatioBased(0.1))),
+```
+
+`ParentBased` calls its inner sampler for a span without a parent. For existing parents, its defaults record sampled parents' children and drop unsampled parents' children.
+In this composition, `TraceIDRatioBased` applies only to new roots. The ratio sampler alone does not guarantee respect for the parent flag.
+The ratio does not mean exactly one request in each ten; the decision uses the trace ID.
+
+**Question:** root ratio is `0.1`, and the parent is sampled. Is its child recorded? **A)** another independent 0.1 decision · **B)** recorded · **C)** always dropped.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Default `ParentBased` continues the sampled-parent decision. A forgets when the inner ratio sampler applies; C reverses the meaning of sampled.
+
+</details>
+
+`Ratio("")` normally returns `0.1`; the lab sets `BOZOR_TRACE_RATIO=1` to record every root.
+Lower sampling reduces recording and storage, but can miss a rare slow request.
+An external client can send a sampled parent: root ratio is not an overall cap on external traffic.
+Define how incoming trace context is handled at the trust boundary.
+
+Trace ID is not a metric label. **Exemplars**, which connect metric observations to traces, are not implemented in this lab.
+
+## Going deeper (optional): complete code and collection cost
+
+Here is the complete starter file for the new tracing package. It is not a standalone `main`; API and relay use it.
+Read it to see error branches and the response writer alongside the fragments already discussed.
+
+```go filename="internal/tracing/tracing.go" showLineNumbers
+// Package tracing — GB-10.02: OTLP va W3C kontekst.
+package tracing
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// Faqat traceparent va tracestate; cookie, body va baggage yoʻq.
+var W3C = propagation.TraceContext{}
+
+func New(ctx context.Context, service, endpoint string, ratio float64) (*sdktrace.TracerProvider, error) {
+	if !(ratio >= 0 && ratio <= 1) {
+		return nil, fmt.Errorf("sampling 0..1 boʻlsin")
+	}
+	exp, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(endpoint), otlptracehttp.WithURLPath("/v1/traces"), otlptracehttp.WithTimeout(2*time.Second))
+	if err != nil {
+		return nil, err
+	}
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithResource(resource.NewSchemaless(attribute.String("service.name", service))),
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))),
+		sdktrace.WithBatcher(exp, sdktrace.WithMaxQueueSize(2048), sdktrace.WithMaxExportBatchSize(512)),
+	)
+	otel.SetTracerProvider(tp)
+	return tp, nil
+}
+
+// Signal context'i bekor boʻlgan: Shutdown yangi deadline oladi va batch'ni chiqaradi.
+func Stop(tp *sdktrace.TracerProvider) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return tp.Shutdown(ctx)
+}
+func Ratio(value string) (float64, error) {
+	if value == "" {
+		return .1, nil
+	}
+	r, err := strconv.ParseFloat(value, 64)
+	if err != nil || !(r >= 0 && r <= 1) {
+		return 0, fmt.Errorf("BOZOR_TRACE_RATIO 0..1 boʻlsin")
+	}
+	return r, nil
+}
+func HTTP(mux *http.ServeMux, next http.Handler) http.Handler {
+	return WithTracer(otel.Tracer("bozor/http"), mux, next)
+}
+
+// Qoʻlda middleware: Extract → SERVER span → next → End. Raw URL/ID yozilmaydi.
+func WithTracer(tr trace.Tracer, mux *http.ServeMux, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, route := mux.Handler(r)
+		if route == "" {
+			route = "unmatched"
+		}
+		ctx := W3C.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		ctx, span := tr.Start(ctx, route, trace.WithSpanKind(trace.SpanKindServer))
+		defer span.End()
+		rec := &statusWriter{ResponseWriter: w, status: 200}
+		defer func() {
+			span.SetAttributes(attribute.Int("http.response.status_code", rec.status))
+			if rec.status >= 500 {
+				span.SetStatus(codes.Error, "HTTP server xatosi")
+			}
+		}()
+		next.ServeHTTP(rec, r.WithContext(ctx))
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+	wrote  bool
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *statusWriter) WriteHeader(code int) {
+	if code < 200 {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if w.wrote {
+		return
+	}
+	w.wrote = true
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+func (w *statusWriter) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(200)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+// pgx.QueryTracer: returned context TraceQueryEnd'gacha yetadi.
+// QueryRow'da End Scan tugagach; Query'da rows yopilgach ishlaydi.
+// SQL argumentlari/matni yozilmaydi: faqat operation.
+type QueryHook struct{}
+
+func (QueryHook) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	op := "query"
+	if words := strings.Fields(data.SQL); len(words) > 0 {
+		op = strings.ToUpper(words[0])
+	}
+	ctx, _ = otel.Tracer("bozor/postgres").Start(ctx, "postgres."+op, trace.WithSpanKind(trace.SpanKindClient))
+	return ctx
+}
+func (QueryHook) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	span := trace.SpanFromContext(ctx)
+	if data.Err != nil {
+		span.SetStatus(codes.Error, "Postgres soʻrovi xato")
+	}
+	span.End()
+}
+
+// Carrier biznes transaction bilan birga outbox'ga yoziladi.
+func Carrier(ctx context.Context) propagation.MapCarrier {
+	c := propagation.MapCarrier{}
+	W3C.Inject(ctx, c)
+	return c
+}
+func WorkerContext(ctx context.Context, parent, state string) context.Context {
+	return W3C.Extract(ctx, propagation.MapCarrier{"traceparent": parent, "tracestate": state})
+}
+
+// Attach — TASK.md: consumer kontekstini chiquvchi HTTP sarlavhasiga yozing.
+func Attach(ctx context.Context, header http.Header) {
+	// TODO: W3C.Inject va propagation.HeaderCarrier ishlating.
+}
+```
+
+| Lines | Code | What it does |
+|---|---|---|
+| 1–2 | comment, `package tracing` | package purpose and name |
+| 4–10 | standard imports | context; error text; HTTP; ratio parsing; SQL words; time |
+| 12–21 | external imports | pgx; global API; attributes; status; exporter; propagator; resource; SDK; span API |
+| 23–24 | `W3C` | propagator for traceparent and tracestate only |
+| 26–29 | `New`, ratio condition | returns a pointer and error; rejects out-of-range values, including NaN |
+| 30–33 | exporter and `err` | creates the configured exporter; returns errors to the caller |
+| 34–41 | provider | resource, sampler, batcher; global installation and return |
+| 43–48 | `Stop` | fresh 5 s context, `defer cancel`, checkable Shutdown error |
+| 49–58 | `Ratio` | 0.1 for empty input; `ParseFloat(..., 64)`; error and 0..1 checks; result |
+| 59–61 | `HTTP` | calls `WithTracer` with the global tracer |
+| 63–69 | handler and route | `HandlerFunc`; mux pattern; otherwise `unmatched` |
+| 70–73 | parent and writer | Extract; SERVER Start; deferred End; `&statusWriter` pointer |
+| 74–79 | recording status | deferred function attaches the attribute; `codes.Error` for 5xx |
+| 80–82 | inner handler | passes a request copy containing the span; closes handler boundaries |
+| 84–90 | `statusWriter`, `Unwrap` | original ResponseWriter; status and written flag; access to the original writer |
+| 91–95 | interim status | forwards codes below 200 without marking a final response |
+| 96–102 | final status | ignores repeat writes; stores and forwards the first code |
+| 103–108 | `Write` | sets 200 if no header exists; forwards bytes to the original writer |
+| 110–119 | `QueryHook`, SQL name | interface methods; unused connection `_`; `query` if no words, otherwise uppercase first word |
+| 120–122 | SQL Start | CLIENT span; context returned to pgx |
+| 123–129 | SQL End | span from context; status on `data.Err`; End |
+| 131–136 | `Carrier` | map; Inject; return |
+| 137–139 | `WorkerContext` | restore remote parent from two string columns |
+| 141–144 | `Attach` | empty homework function |
+
+Blank lines separate code; comments do not execute. Closing braces finish their respective blocks.
+`[]byte`, `*`, `&`, `_`, `:=`, map literals, and `defer` come from the prerequisites above.
+
+**Question:** can you trust a cheap batch benchmark without checking lost spans? **A)** yes, the queue is fast · **B)** no · **C)** repetition count is enough.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Dropped spans can make a result cheap by doing less work. Repetitions cannot repair the wrong measurement boundary.
+
+</details>
+
+The benchmark therefore deliberately uses `WithSyncer` instead of production `WithBatcher`.
+`noop` records no spans; `OTLP` waits for a real OTLP/HTTP response on every handler invocation.
+This removes SDK batch-queue drops, but does not prove indefinite retention in Jaeger.
+
+Both use the same GET `/health`, middleware, reused request, and discarding `ResponseWriter`.
+`taskset -c 2` pins to logical CPU index 2 without exclusive use. `GOMAXPROCS=1` limits simultaneous Go execution.
+`-count=10` requests ten repetitions; `-benchtime=300ms` sets measurement duration; `-run '^$'` excludes ordinary tests.
+`b.Loop` controls measured iterations; `ReportAllocs` records allocations. Export failures are counted and fail the benchmark.
+
+Install the pinned benchstat and run in the copy:
+
+```bash
+CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4 GOBIN=/tmp/gb1002-doc-sol/bin go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
+```
+
+```console
+$ BENCHSTAT=/tmp/gb1002-doc-sol/bin/benchstat ./bench.sh
+noop 535.2 ns/op
+OTLP 99607.5 ns/op
+n=10, sinxron OTLP/HTTP
+```
+
+| Variant | Video median, ns/op | Our median, ns/op | B/op | allocs/op |
+|---|---|---|---|---|
+| noop | 624.5 | 535.2 ±12% | 512 | 7 |
+| OTLP | 134219.0 | 99607.5 ±17% | 10465 | 125 |
+
+`ns/op` is nanoseconds per operation; `B/op` is allocated bytes; `allocs/op` is allocation count.
+Video values are **quoted**. Benchstat's `±` is the median's 95% confidence interval, not individual-request spread.
+Full comparisons are in `_video/evidence/benchstat.txt`; raw repetitions are in `noop.txt` and `otlp.txt`.
+This is not batch-mode p99 cost, a SQL load test, or server capacity.
+
+CPU: Intel i5-12450H, 12 logical CPUs. The render queue and other agents share this machine.
+Initial load averages were `2.59 / 2.64 / 3.79`; after the benchmark: `2.23 / 2.68 / 3.47`.
+These are 1/5/15-minute loads, not CPU percentages. Pinning does not remove contention.
+
+## Common mistakes
+
+**1. “Persisting traceparent is enough.”** Without `Extract`, the worker creates a separate trace, as demonstrated by `xato`.
+This is a silent bug: the business operation can succeed. Fix it with `WorkerContext`, then `Start`, in the order shown above.
+
+**2. “The worker continues the same context after HTTP.”** The API context may be cancelled.
+The worker gets its own deadline and restores persisted fields into that context; it does not persist the HTTP context object.
+
+**3. “End guarantees export.”** A batch can remain queued. Use `Shutdown` with fresh context and check its error.
+
+**4. “A SQL span is database CPU time alone.”** The hook includes network and reading, but excludes pool waiting.
+Check the cause with EXPLAIN; span duration alone does not prove an index problem.
+
+**5. “Empty Attach will somehow work later.”** The starter contains a genuinely broken function:
+
+```go
+func Attach(ctx context.Context, header http.Header) {
+	// TODO: W3C.Inject va propagation.HeaderCarrier ishlating.
+}
+```
+
+**Predict:** what does `TestAttachTask` do? **A)** creates a new ID and passes · **B)** fails because the header is empty · **C)** compilation error.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The function compiles but does not change the header. A invents a new ID instead of preserving context; C mistakes an empty function body for invalid code.
+
+</details>
+
+```console
+$ go test ./internal/tracing -run '^TestAttachTask$' -count=1
+--- FAIL: TestAttachTask (0.00s)
+    tracing_test.go:29: traceparent HTTP sarlavhasiga yozilsin: hozir ""
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/tracing	0.003s
+FAIL
+```
+
+`tracing_test.go:29` identifies the test diagnostic's file and line. The message means “write traceparent into the HTTP header; it is currently empty.”
+`FAIL` means the test failed. Fix: `W3C.Inject` the existing `ctx` into `propagation.HeaderCarrier(header)`; the answer is below.
+
+**6. “Root ratio also caps external traffic.”** Default `ParentBased` continues sampled parents; the trust boundary needs its own policy.
+
+## Check yourself
+
+1. The HTTP response has finished. Where does the worker find its API parent?
+
+<details>
+<summary>Answer</summary>
+
+It extracts the outbox `traceparent` and `tracestate` fields, retaining its own context deadline.
+
+</details>
+
+2. With `ParentBased(TraceIDRatioBased(0.1))`, is a sampled parent’s child sampled again at 0.1?
+
+<details>
+<summary>Answer</summary>
+
+No. The default parent rule continues its sampled decision; the inner ratio applies to parentless roots.
+
+</details>
+
+3. Predict the output: in the lab without `Extract`, does `worker shu trace:` end in `ha` or `yoʻq`?
+
+<details>
+<summary>Answer</summary>
+
+`yoʻq` (“no”): the worker creates a separate root. `ha` (“yes”) requires restoring the parent; do not confuse this with event delivery.
+
+</details>
+
+4. Why use EXPLAIN after finding a long `postgres.UPDATE`?
+
+<details>
+<summary>Answer</summary>
+
+The span locates time; the plan checks execution. Here, Seq Scan and 600001 filtered rows supported the cast diagnosis.
+
+</details>
+
+5. GB-9.07: which operation removes a stale cache copy after a write?
+
+<details>
+<summary>Answer</summary>
+
+Invalidation deletes the old copy under that key. By itself, it does not solve a delayed read later setting an old value again.
+
+</details>
+
+## Homework
+
+[Course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-02-izlash) and [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-10-02-izlash/TASK.md).
+Complete both tasks; the levels are assigned on this page.
+
+🟢 **Fix SQL.** In `internal/store/tracing_task.go`, make `productLookup` compare `id` to `$1` without casting the column.
+`TestProductLookupIndex` checks `Index Cond` with `enable_seqscan=off` inside a test transaction.
+This is neither a speed threshold nor a production setting; it checks the ability to use the ID index.
+The complete starter file:
+
+```go filename="internal/store/tracing_task.go" showLineNumbers
+package store
+
+// productLookup — TASK.md: tipli id sharti qaytsin, oddiy primary key indeksi ishlasin.
+const productLookup = `SELECT id, name, price, stock FROM products
+WHERE id::text = $1::bigint::text`
+```
+
+Line 1 declares the package; line 3 describes the task; lines 4–5 declare a raw string SQL constant.
+`SELECT` reads four columns; the broken `WHERE` repeats the orders cast problem for products.
+
+🟡 **Continue into HTTP.** In `Attach`, use the existing `W3C` propagator to inject `traceparent` and `tracestate` into the supplied header.
+
+- Do not create a new span or trace.
+- Preserve existing `Content-Type`; copy neither cookies nor baggage.
+- An empty context and a new empty header must not create traceparent.
+- Do not change tests; `internal/events.Publisher.Publish` already calls `Attach`.
+
+Keep the Go environment settings above. Check inside the copy's folder:
+
+```console
+$ gofmt -l .
+```
+
+```console
+$ go vet ./...
+```
+
+Both commands printed nothing in our rerun. `gofmt -l` lists unformatted files without rewriting them.
+For all packages:
+
+```bash
+go test ./...
+```
+
+Only `TestProductLookupIndex` and `TestAttachTask` failed in the starter.
+The first message was `productLookup: id ustunini cast qilmang, ID indeksi uchun Index Cond kerak.`, meaning “do not cast id; the ID index needs Index Cond.”
+The second is shown in full above. The lengthy full log is not quoted here.
+Every package passed in `solution/`. Real Postgres tests create and remove separate schemas; a missing database does not skip tests.
+Open the [answers](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-02-izlash/solution) after your own attempt.
+
+<details>
+<summary>Solution explanation</summary>
+
+```go filename="solution/internal/store/tracing_task.go" showLineNumbers
+package store
+
+// productLookup — TASK.md: tipli id sharti qaytsin, oddiy primary key indeksi ishlasin.
+const productLookup = `SELECT id, name, price, stock FROM products
+WHERE id = $1`
+```
+
+The new `WHERE id = $1` preserves the column type. SELECT and its columns are unchanged.
+The fixed function from `solution/internal/tracing/tracing.go`:
+
+```go
+func Attach(ctx context.Context, header http.Header) {
+	W3C.Inject(ctx, propagation.HeaderCarrier(header))
+}
+```
+
+One new line adapts `http.Header` to a carrier and writes existing context. It creates no span and removes no other headers.
+`TestHTTPParentAndWorker` checks API/worker parentage and the sampled decision.
+`tracetest.NewSpanRecorder` collects ended spans in memory; the real outbox test reads context from Postgres.
+
+</details>
+
+```bash
+cd solution && go test ./...
+```
+
+After checking, return to the copy's root. We also ran the cleanup below; it removes only this project's resources.
+
+```bash
+cd /tmp/gb1002-doc-sol/course
+docker compose down -v
+```
+
+At work: find the long span → inspect its query plan → remeasure under the same conditions.
+Next in publication order is [DSA-B.07 · Queue, deque va ring buffer](/lab/youtube/dsa#dsa-b-07), then [GB-10.03 · Honest load testing](/lab/youtube/gb#gb-10-03).
+
+## Sources
+
+- [OTLP URL path](https://pkg.go.dev/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp#WithEndpointURL)
+- [Batch processor](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/trace#WithBatcher)
+- [Shutdown](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/trace#TracerProvider.Shutdown)
+- [TraceContext](https://pkg.go.dev/go.opentelemetry.io/otel/propagation#TraceContext)
+- [Tracer Start](https://pkg.go.dev/go.opentelemetry.io/otel/trace#Tracer)
+- [Request.WithContext](https://pkg.go.dev/net/http#Request.WithContext)
+- [SpanFromContext](https://pkg.go.dev/go.opentelemetry.io/otel/trace#SpanFromContext)
+- [Inject](https://pkg.go.dev/go.opentelemetry.io/otel/propagation#TraceContext.Inject)
+- [W3C headers](https://www.w3.org/TR/trace-context/#tracestate-header)
+
+- [OpenTelemetry Go instrumentation](https://opentelemetry.io/docs/languages/go/instrumentation/), [exporters](https://opentelemetry.io/docs/languages/go/exporters/), [sampling](https://opentelemetry.io/docs/languages/go/sampling/).
+- [Tracing SDK specification](https://opentelemetry.io/docs/specs/otel/trace/sdk/), [Tracing API specification](https://opentelemetry.io/docs/specs/otel/trace/api/), [Propagators API](https://opentelemetry.io/docs/specs/otel/context/api-propagators/), [OTLP specification](https://opentelemetry.io/docs/specs/otlp/).
+- [W3C Trace Context](https://www.w3.org/TR/trace-context/), [traceparent](https://www.w3.org/TR/trace-context/#traceparent-header), [flags](https://www.w3.org/TR/trace-context/#trace-flags), [security](https://www.w3.org/TR/trace-context/#security-considerations).
+- [otel](https://pkg.go.dev/go.opentelemetry.io/otel), [Tracer](https://pkg.go.dev/go.opentelemetry.io/otel#Tracer), [attribute](https://pkg.go.dev/go.opentelemetry.io/otel/attribute), [codes](https://pkg.go.dev/go.opentelemetry.io/otel/codes).
+- [trace API](https://pkg.go.dev/go.opentelemetry.io/otel/trace), [SpanKind](https://pkg.go.dev/go.opentelemetry.io/otel/trace#SpanKind), [SDK trace](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/trace), [ParentBased](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/trace#ParentBased), [resource](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/resource).
+- [OTLP/HTTP](https://pkg.go.dev/go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp), [propagation](https://pkg.go.dev/go.opentelemetry.io/otel/propagation), [TraceContext.Extract](https://pkg.go.dev/go.opentelemetry.io/otel/propagation#TraceContext.Extract), [tracetest](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/trace/tracetest), [noop](https://pkg.go.dev/go.opentelemetry.io/otel/trace/noop).
+- [pgx QueryTracer](https://pkg.go.dev/github.com/jackc/pgx/v5#QueryTracer), [pgxpool](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool), [Postgres EXPLAIN](https://www.postgresql.org/docs/18/using-explain.html), [expression indexes](https://www.postgresql.org/docs/18/indexes-expressional.html).
+- [net/http](https://pkg.go.dev/net/http), [context](https://pkg.go.dev/context), [testing](https://pkg.go.dev/testing), [B.Loop](https://pkg.go.dev/testing#B.Loop), [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat).
+- [Jaeger 2.23 deployment](https://www.jaegertracing.io/docs/2.23/deployment/), [Go 1.27](https://go.dev/doc/go1.27), [course evidence](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-02-izlash/_video/evidence).
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-12-03; OpenTelemetry `v1.47.0`, pgx `v5.13.0`, Postgres `18-alpine`, Jaeger `2.23.0`.
+Fresh evidence is in the copy's `_video/evidence/`. Video numbers above are explicitly marked as quoted.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-02-izlash)
+
+---
+
+← Previous lesson: [GB-10.01](/lab/youtube/gb/gb-10-01/en) · Next lesson: [GB-10.03](/lab/youtube/gb#gb-10-03) → · [All lessons](/lab/youtube/gb)
+
+</div>

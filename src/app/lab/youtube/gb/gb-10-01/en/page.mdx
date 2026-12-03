@@ -1,0 +1,786 @@
+---
+title: "Metrics: RED, histograms and cardinality"
+date: "2026/12/03"
+description: "Check bozor handler RED metrics, cumulative buckets, percentile estimates, label cardinality, and instrumentation cost."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-10-01/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-10-01"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-10-01/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-10-01/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-10-01"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-10-01) · [Русский](/lab/youtube/gb/gb-10-01/ru) · **English**  
+Lesson GB-10.01 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-10-01) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Bozor rejects excess load. How many requests were rejected, and how much slower did the remaining requests become?
+
+**One idea:** collect counts, errors, and time with bounded labels when a request finishes. These measurements provide testable evidence about the service under load.
+
+After this lesson, you can:
+
+- measure completed requests, server errors, and handler time with one middleware;
+- read cumulative buckets in `/metrics` and explain the limits of percentile estimates;
+- bound the number of time series using mux patterns instead of raw URLs;
+- measure instrumentation cost and distinguish it from real API load.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| RED | observe request rate, errors, and duration together | Rate, Errors, Duration |
+| classic histogram | cumulative counts of observations up to upper bounds | classic histogram |
+| cardinality | number of time series distinguished by metric name and labels | cardinality |
+
+A **label** groups a metric; `route` and `status` separate its counts. **PromQL** is the Prometheus query language.
+Prometheus periodically reads the service's measurements over HTTP; this is a **scrape**.
+
+## Before you start
+
+- [GB-9.08 · Backpressure](/lab/youtube/gb/gb-9-08/en), [GB-8.08 · Bozor v1](/lab/youtube/gb/gb-8-08/en): shared admission and the complete service.
+- [GB-1.07 · Functions](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en), [GB-2.01 · Slice](/lab/youtube/gb/gb-2-01/en), [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointer](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Methods](/lab/youtube/gb/gb-2-05/en), [GB-2.06 · Packages](/lab/youtube/gb/gb-2-06/en), [GB-2.07 · Interface](/lab/youtube/gb/gb-2-07/en): the types and methods in the code.
+- [GB-4.03 · Handler](/lab/youtube/gb/gb-4-03/en), [GB-4.05 · Mux](/lab/youtube/gb/gb-4-05/en), [GB-6.01 · Middleware](/lab/youtube/gb/gb-6-01/en), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/en): HTTP flow and request copies.
+- [GB-5.02 · Docker and Postgres](/lab/youtube/gb/gb-5-02/en), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01/en), [GB-9.06 · Cursor](/lab/youtube/gb/gb-9-06/en): the full test environment and closing recall question.
+
+**Recall:** where does GB-9.08 reject an excess request?
+**A)** after allocating the payload · **B)** after the dependency responds · **C)** before allocating the payload.
+
+<details>
+<summary>Answer</summary>
+
+**C.** Admission checks capacity before expensive work. A has already allocated memory; B has also completed the dependency work.
+
+</details>
+
+Start in `go-backend-uz/lessons/gb-10-01-metrikalar`. You need Go, Linux, Docker Compose, and Python 3; Go Playground is insufficient.
+This folder continues the GB-9.08 solution. The `_video` scripts overwrite evidence; use a separate copy to preserve the original files.
+The following `cd` changes the working folder. `/tmp/gb1001-doc-sol` must be new; run all subsequent commands in the copy.
+
+```bash
+mkdir -p /tmp/gb1001-doc-sol
+cp -a . /tmp/gb1001-doc-sol/course
+cd /tmp/gb1001-doc-sol/course
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+`GOTOOLCHAIN` selects the version; `CGO_ENABLED=0` removes the gcc requirement. Verified environment:
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+## RED: what do we store when a request finishes?
+
+Do not replace all requests with successful responses alone. Fast admission `503` responses must count too.
+A **counter** (`Counter`) stores the total number of events; its value does not decrease, but it may reset when the process restarts.
+`CounterVec` creates a separate counter for each label combination. Rate comes from the growth of this total over time.
+A **classic histogram** counts durations in **buckets** with upper bounds; it does not retain a list of exact durations.
+
+| Completed response | Requests | Errors | Duration |
+|---|---|---|---|
+| `204`, known route | +1 for this route/status | unchanged | records time for this route/status |
+| admission `503` | +1 for this route/status | +1 for this route | records rejection time separately |
+| reading `/metrics` | unchanged | unchanged | unchanged |
+
+The middleware wraps the chain from outside: route → start time → bozor/admission → status → counters → duration → scrape.
+Duration includes a status label. Fast rejections must not hide slow successful responses.
+These metrics count **completed** handlers; an escaping panic or a response interrupted during transport needs separate observation.
+The [instrumentation guidance](https://prometheus.io/docs/practices/instrumentation/) also supports observing counts and time together.
+
+## Go code: registry, route, and status
+
+The module already contains the library version. `@v1.25.0` selects that version; repeating the command printed nothing.
+
+```console
+$ go get github.com/prometheus/client_golang@v1.25.0
+```
+
+This is the complete starter file. `UnmatchedRoute` deliberately contains a bug; the homework completes it.
+
+```go filename="internal/metrics/metrics.go" showLineNumbers
+// Package metrics counts completed HTTP requests. Labels come from ServeMux patterns.
+package metrics
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var GoodBuckets = []float64{0.015, 0.025, 0.075, 0.085, 0.1, 0.25, 1}
+
+type Metrics struct {
+	Registry *prometheus.Registry
+	Requests *prometheus.CounterVec
+	Errors   *prometheus.CounterVec
+	Duration *prometheus.HistogramVec
+}
+
+func New(buckets []float64) *Metrics {
+	m := &Metrics{Registry: prometheus.NewRegistry()}
+	m.Requests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bozor_http_requests_total", Help: "Completed HTTP requests.",
+	}, []string{"route", "status"})
+	m.Errors = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bozor_http_errors_total", Help: "Completed HTTP requests with status 500 or above.",
+	}, []string{"route"})
+	m.Duration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "bozor_http_request_duration_seconds", Help: "Completed HTTP request duration in seconds.",
+		Buckets: buckets,
+	}, []string{"route", "status"})
+	m.Registry.MustRegister(m.Requests, m.Errors, m.Duration, collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	return m
+}
+
+// HandlerFor is promhttp.Handler's explicit-registry equivalent; no global registry.
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{EnableOpenMetrics: false})
+}
+
+// UnmatchedRoute — TASK.md: mux topmagan yoʻllar uchun bitta cheklangan yorliq qaytaring.
+func UnmatchedRoute(path string) string {
+	return path
+}
+
+func Route(mux *http.ServeMux, r *http.Request) string {
+	_, pattern := mux.Handler(r)
+	if pattern == "" {
+		return UnmatchedRoute(r.URL.Path)
+	}
+	return pattern
+}
+
+func (m *Metrics) Wrap(mux *http.ServeMux, next http.Handler) http.Handler {
+	return m.WrapRoute(func(r *http.Request) string { return Route(mux, r) }, next)
+}
+
+// WrapRoute is used by the isolated lab to demonstrate the deliberately unsafe raw-path label.
+// Production calls Wrap. Duration includes handler and counter updates, excluding route lookup and client delivery.
+func (m *Metrics) WrapRoute(route func(*http.Request) string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		label := route(r)
+		start := time.Now()
+		rec := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		statusText := strconv.Itoa(status)
+		m.Requests.WithLabelValues(label, statusText).Inc()
+		if status >= 500 {
+			m.Errors.WithLabelValues(label).Inc()
+		}
+		m.Duration.WithLabelValues(label, statusText).Observe(time.Since(start).Seconds())
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	// Informational headers do not commit the final response (101 is final).
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–12 | `package`, `import` | package comment; HTTP, status text, time, metrics, process, and HTTP export packages |
+| 14 | `GoodBuckets` | seven increasing bounds in seconds; `[]float64` is the previously taught slice type |
+| 16–21 | `Metrics` | pointer fields for the registry and three collectors |
+| 23–24 | `New`, `&Metrics` | object with supplied bounds; a separate, initially empty registry |
+| 25–27 | `NewCounterVec` | all completed responses; label values use `route`, then `status` order |
+| 28–30 | `Errors` | server errors; separated by `route` only |
+| 31–34 | `NewHistogramVec` | duration; `Buckets` comes from the argument, with `route/status` labels |
+| 35–37 | `MustRegister`, `return` | registers the collectors and process metrics; panics on registration errors; returns the object |
+| 39–42 | `HandlerFor` | HTTP handler for this registry; OpenMetrics is disabled |
+| 44–47 | `UnmatchedRoute` | currently returns the unknown raw path; the task location |
+| 49–55 | `Route` | `_` discards the handler result; empty patterns go to the task, matched patterns become labels |
+| 57–59 | `Wrap` | passes route resolution to `WrapRoute` through a closure |
+| 61–68 | `WrapRoute` | label first, then start time; records status through a writer pointer while calling the inner handler |
+| 69–73 | `status`, `Itoa` | treats an unwritten status as `200`; converts the code to label text |
+| 74–77 | `WithLabelValues`, `Inc` | finds the child counter; increments requests and, when applicable, errors |
+| 78–80 | `Observe`, `Since`, `Seconds` | records elapsed seconds; closes the closure and method |
+| 82–85 | `statusWriter` | inner writer and remembered final status |
+| 87–90 | `WriteHeader` | ignores another final status after the first |
+| 91–95 | `100 <= status < 200`, `!= 101` | forwards informational statuses without remembering them as final |
+| 96–98 | `w.status`, `WriteHeader` | remembers and forwards the first final status |
+| 99–104 | `Write` | writes `200` if the body comes first; returns the inner writer's byte count and error |
+| 105 | `Unwrap` | exposes the underlying writer to `http.ResponseController` |
+
+`Name` names the metric, and `Help` describes it. `bozor` is the service prefix, `http` the protocol, `requests` the event, and `_total` an accumulating count.
+`_seconds` denotes the base time unit. See the [Prometheus naming guidance](https://prometheus.io/docs/practices/naming/).
+`MustRegister` panics on registration errors such as duplicate collectors or inconsistent descriptors.
+Other label values under the same metric name are allowed.
+This private registry does not automatically include global default metrics; line 35 explicitly adds the process collector.
+
+The new wrapping line in `cmd/api/middleware.go`:
+
+```go
+	return m.Wrap(mux, chain)
+```
+
+It sits outside the existing request ID, logging, panic recovery, and protection chain. Admission rejections return through it too.
+`mux.Handler(r)` resolves the pattern beforehand: `GET /products/{id}` is one value for every product ID.
+Reading the outer `r.Pattern` afterward is insufficient: an inner `r.WithContext` passes a request copy.
+[Request.Pattern](https://pkg.go.dev/net/http#Request) holds the matched pattern; updating the outer copy is not guaranteed.
+
+The exact measurement boundary matters: route lookup on line 65 is outside the timer. Counter updates on lines 74–77 are included in duration.
+Duration includes the handler and subsequent counter updates; it excludes route lookup and delivery to the client.
+`status >= 500` counts status 500 and above, including non-standard 600+ codes.
+`Unwrap` does not automatically implement every optional writer interface. Revisit the writer contract before adding streaming.
+
+## The internal listener and `/metrics` text
+
+`cmd/api/main.go` has a separate mux:
+
+```go
+func metricsMux(m *metrics.Metrics) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m.Handler())
+	return mux
+}
+```
+
+The new mux exports metrics only. `BOZOR_METRICS_ADDR` defaults to `127.0.0.1:19074`; the code accepts loopback IPs only.
+The public mux returns `404` for `/metrics`; the internal listener returns `200`. Caddy does not expose this port.
+Metrics reveal traffic and internal routes; collection from another host needs separate network, authentication, and access rules.
+
+The following scripts **read a saved file**; they do not start new load. We first reran `measure.py hist`.
+These lines come from the new evidence in the copy:
+
+```console
+$ ./_video/ekran.sh counter
+# HELP bozor_http_requests_total Completed HTTP requests.
+# TYPE bozor_http_requests_total counter
+bozor_http_requests_total{route="GET /delay",status="204"} 2600
+```
+
+`# HELP` is documentation, and `# TYPE` is the type. Braces contain `name="value"` labels; the final `2600` is the sample value.
+This is the total completed request count, not requests per second. Each new sample occupies one line.
+The video marks wrapped lines as display excerpts; each actual metadata/sample record occupies one unbroken line.
+The [text format rules](https://prometheus.io/docs/instrumenting/exposition_formats/) are line oriented.
+
+The histogram family's type:
+
+```console
+$ ./_video/ekran.sh hist-type
+# HELP bozor_http_request_duration_seconds Completed HTTP request duration in seconds.
+# TYPE bozor_http_request_duration_seconds histogram
+```
+
+## Cumulative buckets: subtract instead of adding
+
+`_bucket` is an observation count. `le` means less or equal: at or below the upper bound.
+An observation contributes to every bound at or above its value. These counts are **cumulative**.
+`+Inf` includes every observation; its count equals `_count`.
+
+```console
+$ ./_video/ekran.sh buckets
+bozor_http_request_duration_seconds_bucket{route="GET /delay",status="204",le="0.025"} 2340
+bozor_http_request_duration_seconds_bucket{route="GET /delay",status="204",le="0.085"} 2600
+bozor_http_request_duration_seconds_bucket{route="GET /delay",status="204",le="+Inf"} 2600
+```
+
+How many observations fall in `(0.025, 0.085]` seconds?
+**A)** 260 · **B)** 2600 · **C)** 4940.
+
+<details>
+<summary>Answer</summary>
+
+**A.** `2600 − 2340 = 260`. Subtract counts at any two bounds to count `(lower, upper]`; the bounds need not be adjacent. B takes the entire upper bucket; C counts the lower bucket twice.
+
+</details>
+
+| Observation | `le=0.025` | `le=0.085` | `le=+Inf` | `_count` | `_sum` |
+|---|---|---|---|---|---|
+| before | 0 | 0 | 0 | 0 | 0 |
+| `Observe(0.020)` | 1 | 1 | 1 | 1 | 0.020 |
+| then `Observe(0.080)` | 1 | 2 | 2 | 2 | 0.100 |
+
+This table illustrates the counting rule; it is not output from an additional program.
+The new run's sum and count:
+
+```console
+$ ./_video/ekran.sh sum-count
+bozor_http_request_duration_seconds_sum{route="GET /delay",status="204"} 68.17623972599998
+bozor_http_request_duration_seconds_count{route="GET /delay",status="204"} 2600
+```
+
+`_sum / _count` is the average over the accumulated lifetime. The video sum is `68.13058395600021`; ours is `68.17623972599998` seconds, with `2600` observations in both.
+The average is about `26.22 ms`; it does not expose the slow group's duration separately.
+A Prometheus scrape does not reset these counters.
+
+## Scrape and PromQL: from totals to rates
+
+The complete `monitoring/prometheus.yml` configuration:
+
+```yaml
+global:
+  scrape_interval: 1s
+  scrape_timeout: 1s
+scrape_configs:
+  - job_name: bozor
+    static_configs:
+      - targets: ["127.0.0.1:19074"]
+```
+
+`global` sets defaults. `scrape_interval: 1s` reads every second, and `scrape_timeout` sets the wait timeout.
+`job_name` names the collection group; `static_configs.targets` points to the native API's internal listener.
+On Linux, the laboratory Prometheus uses Docker host networking. An API inside a container has a different loopback network namespace.
+
+The laboratory sends these PromQL expressions through the real `/api/v1/query` API. `[1m]` selects samples from the last minute.
+
+```text
+sum(rate(bozor_http_requests_total[1m]))
+```
+
+`rate` estimates average counter growth per second and handles resets. Apply `rate` before `sum`.
+`sum` combines routes, statuses, and instances. Add suitable job/instance filters when selecting a specific service.
+Before any server error occurs, the `Errors` child series may not exist:
+
+```text
+(sum(rate(bozor_http_errors_total[1m])) or vector(0))
+/ sum(rate(bozor_http_requests_total[1m]))
+```
+
+`or` uses the right side when the left is empty; `vector(0)` creates one zero-valued sample.
+This is the **overall** error ratio; it does not automatically fill missing route groups with zero.
+With no traffic, existing zero counters produce `0/0`, or `NaN`; missing series or insufficient scrapes can instead produce no result.
+The zero fallback does not prove target health; also check `up` and scrape availability.
+
+The new run shows both counters updated for admission:
+
+```console
+$ ./_video/ekran.sh errors
+bozor_http_errors_total{route="GET /notification-preview"} 72
+bozor_http_requests_total{route="GET /notification-preview",status="503"} 72
+```
+
+Of 80 preview requests, 72 received `503`; they appear in both `Requests` and `Errors`. The remaining eight received `204`.
+
+## Histogram percentiles: estimates rather than exact times
+
+A **percentile** p50 is the 50% point, and p99 the 99% point of the duration distribution. p50 is also called the median.
+Histograms do not retain exact observations, so we estimate these points from buckets.
+First select bucket rates for successful delay requests:
+
+```text
+rate(bozor_http_request_duration_seconds_bucket
+  {route="GET /delay",status="204"}[1m])
+```
+
+Next, `sum by (le)` preserves the bound and combines other labels. Classic histograms being combined need compatible bucket boundaries.
+Finally, the outer `histogram_quantile` calculates the estimate:
+
+```text
+histogram_quantile(0.99,
+  sum by (le) (
+    rate(bozor_http_request_duration_seconds_bucket
+      {route="GET /delay",status="204"}[1m])))
+```
+
+For p50, replace `0.99` with `0.50`. Averaging instance p99 values does not produce an overall p99.
+For classic histograms, the function uses **interpolation**, assuming observations are uniformly distributed within the selected bucket.
+This estimates a point inside an interval rather than looking through an exact list.
+If the estimate falls in the highest `+Inf` bucket, the function returns the previous, highest finite bound.
+See the [histogram_quantile rules](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile).
+
+The laboratory's bad bounds are `[0.001, 1]`; its good bounds are `GoodBuckets`.
+Both groups near 20 ms and 80 ms fall inside the bad layout's `(0.001, 1]` interval.
+What p99 estimate will this produce?
+**A)** near 80 ms · **B)** near one second · **C)** 2600 seconds.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `0.001 + 0.99 × (1 − 0.001) = 0.99001 s`. A assumes the actual within-bucket positions are known; C confuses a count with time.
+
+</details>
+
+Ports `18874`, `19074`, and `19075` must be free. The script refuses a port in use and creates its own API process and randomly named Prometheus container.
+Each variant gets a fresh TSDB, the time-series database. The Prometheus `3.16.0` image is pinned by digest.
+The `finally` block cleans up only its own container, temporary database, and process.
+
+The following command runs a fresh experiment; it takes about two and a half minutes.
+
+```bash
+python3 _video/measure.py hist
+```
+
+Each run schedules 40 requests/s for 65 seconds: 2600 requests total.
+Every tenth `/delay` waits 80 ms; the others wait 20 ms. API and generator are separate processes; this measurement excludes the database.
+The generator has eight workers; this is a small controlled experiment, not a throughput test of the whole API.
+Now read the new evidence with the display script:
+
+```console
+$ ./_video/ekran.sh histogram
+usul             p50(ms)   p99(ms)
+yomon: client     20.72     81.62
+yomon: baho      500.50    990.01
+yaxshi: client     20.76     81.58
+yaxshi: baho       20.56     84.00
+```
+
+| Variant | Video client p50/p99, ms | Our client p50/p99, ms | Video estimate p50/p99, ms | Our estimate p50/p99, ms |
+|---|---|---|---|---|
+| yomon | 20.72 / 81.61 | 20.72 / 81.62 | 500.50 / 990.01 | 500.50 / 990.01 |
+| yaxshi | 20.74 / 81.61 | 20.76 / 81.58 | 20.56 / 84.00 | 20.56 / 84.00 |
+
+The video columns are **quoted** from earlier evidence, not newly measured. `client` is generator time; `baho` means the Prometheus estimate.
+Client timing includes the HTTP connection and network; its percentile uses nearest-rank across all 2600 responses.
+Prometheus uses server buckets over the last minute. The difference is not pure interpolation error.
+Our final delay rates are `37.39` and `37.22/s`; the target is `40/s`, but final idle seconds also enter the window.
+The README quotes `37.83/37.36` here, while research quotes `37.46/37.31`; neither is the new run's result.
+
+Good buckets separated the real distribution better. The [official guidance](https://prometheus.io/docs/practices/histograms/) prefers native histograms where supported.
+Standard native histograms manage bucket boundaries automatically; native histograms with custom boundaries also exist.
+This lesson chooses classic histograms to inspect cumulative exposition and the error caused by a wide bucket.
+
+## Cardinality: a pattern instead of the raw path
+
+When a new product ID becomes a label value, new time series appear.
+A time series is identified by its metric name and complete label set. A histogram exports several series even for one route.
+In the raw laboratory variant, the route function returns `r.URL.Path`. The service's `Wrap` selects a mux pattern for matched routes.
+
+| Request | Raw label | Pattern label |
+|---|---|---|
+| `/products/1` | `/products/1` | `GET /products/{id}` |
+| `/products/2` | `/products/2` | `GET /products/{id}` |
+| `/products/9999` | `/products/9999` | `GET /products/{id}` |
+
+What grows after 10,000 distinct paths?
+**A)** only the counter value · **B)** series count and memory · **C)** only the status value.
+
+<details>
+<summary>Answer</summary>
+
+**B.** New label combinations create new child metrics. A fits the bounded label case; C confuses a path with a status.
+
+</details>
+
+```bash
+python3 _video/measure.py card
+```
+
+```console
+$ ./_video/ekran.sh cardinality
+usul       series     RSS: oldin → keyin (MiB)
+xom        110000     9.9 → 66.7
+yaxshi         11     9.9 → 13.3
+```
+
+The video recorded raw RSS `9.9 → 63.1 MiB` and pattern RSS `9.9 → 14.6 MiB`. Those are quoted earlier measurements.
+The exact new baselines are `9.8555` and `9.9180 MiB`; both round to `9.9`.
+This is the **API process's** RSS, not Prometheus memory or histogram allocations alone. MiB = 1024 × 1024 bytes.
+Runtime, HTTP, and GC also affect RSS; one difference cannot establish a fixed memory cost per series.
+
+Why 11? Seven finite buckets + `+Inf` + `_sum` + `_count` + Requests = 11.
+This experiment has one status (`204`) and no errors, so it creates no Errors child.
+10,000 raw labels × 11 = 110,000; one pattern × 11 = 11.
+This query counts only the current series for the products experiment:
+
+```text
+count({__name__=~"bozor_http_.*",
+       route=~".*products.*"})
+```
+
+`__name__` is the metric name; `=~` matches a regular expression. `.*` means text of any length.
+The script also saves `/api/v1/status/tsdb` for an additional check.
+Its `headStats.numSeries` counts the entire head database, not the filtered products series above.
+`memoryInBytesByLabelName` sums label value lengths; it is neither total RAM nor RSS.
+The [TSDB API documentation](https://prometheus.io/docs/prometheus/latest/querying/api/#tsdb-stats) states this distinction.
+
+Fixing labels does not immediately erase old series from the TSDB. That is why the experiment uses separate fresh TSDBs.
+Do not label metrics with raw paths, user IDs, or query parameters. Use logs with request IDs to find individual requests.
+An inner admin mux can collapse into the outer `/admin/` pattern; measure inside separately for detailed admin routes.
+
+## Going deeper (optional): instrumentation cost
+
+**Instrumentation** is measurement code. This benchmark compares two variants. `plain` is the mux handler alone; `metrics` wraps it with metrics.
+Can we transfer this cost directly to the real API?
+**A)** yes, every endpoint has the same cost · **B)** no, the measurement boundary differs · **C)** yes, if there is no database.
+
+<details>
+<summary>Answer</summary>
+
+**B.** This excludes HTTP transport, the database, parallel contention, and concurrent scrapes. Even a database-free endpoint can include the other costs.
+
+</details>
+
+`_video/benchmark.sh` measures both variants in one process. `taskset -c 2` pins to CPU 2 without granting exclusive use of that core.
+`GOMAXPROCS=1` limits simultaneous Go execution. `-benchmem` records allocations, and `-count=10` records ten repetitions.
+`-benchtime=300ms` sets sample duration; `-run '^$'` excludes ordinary tests.
+Request/writer creation and metric child warmup happen before `b.Loop`; its mechanics are deferred to GB-11.01.
+The pinned tool and fresh measurement:
+
+```bash
+GOBIN=/tmp/gb1001-doc-sol/bin go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
+BENCHSTAT=/tmp/gb1001-doc-sol/bin/benchstat ./_video/benchmark.sh
+```
+
+```console
+$ ./_video/ekran.sh benchmark
+usul      ns/op (ishonch)   B/op  allocs/op
+plain     84.71 (±54%)   0     0
+metrics  462.30 (±395%)   27     2
+farq: 377.59 ns/soʻrov
+```
+
+`ns/op` means nanoseconds per operation, `B/op` allocated bytes, and `allocs/op` the number of allocations.
+**Benchstat** reports the repetitions' median and its confidence interval. Here `±` expresses the median's 95% confidence interval as a percentage.
+
+| Variant | Video median, ns/op | Our median, ns/op | B/op | allocs/op |
+|---|---|---|---|---|
+| plain | 136.80 ±19% | 84.71 ±54% | 0 | 0 |
+| metrics | 409.50 ±5% | 462.30 ±395% | 27 | 2 |
+| difference of medians | 272.70 | 377.59 | — | — |
+
+The video column is quoted. The difference is an approximate cost comparison, not a separate paired statistical estimate; particularly with `±395%`, it cannot establish a fixed cost.
+CPU: Intel i5-12450H, 12 logical CPUs. Other agents and the render queue share the machine.
+Initial load averages were `2.56 / 2.44 / 4.36`; after the benchmark they were `4.61 / 3.05 / 4.42`.
+These are 1/5/15-minute loads, not CPU percentages; pinning does not remove contention.
+The benchmark includes route lookup, label lookup, the writer, and time calls; the Duration timer does not include all of these.
+Remeasure with a real endpoint, parallel load, and scrapes; do not derive a throughput promise from these numbers.
+
+## Common mistakes
+
+**Expecting exact p99 from a wide bucket.** Positions within `(0.001, 1]` are lost: the experiment above estimated `990.01 ms`.
+Fix: place tighter bounds around durations that matter; compare the same populations and time windows.
+
+**Adding cumulative buckets.** `2340 + 2600` counts observations again. For an interval, subtract the lower count from the upper count.
+
+**Measuring successes alone.** Omitting 72 rejections makes the service look healthier. Requests must count all completed responses; separate Duration by status.
+
+**Assuming unmatched routes are safe because matched routes are safe.** The starter contains:
+
+```go
+func UnmatchedRoute(path string) string {
+	return path
+}
+```
+
+What happens for three unknown paths?
+**A)** one `unmatched` label · **B)** three raw labels and a test failure · **C)** a compilation error.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The function returns each path unchanged. A is the intended fix; C is wrong because the program compiles.
+
+</details>
+
+```console
+$ go test ./internal/metrics -run '^TestUnmatchedRouteTask$' -count=1
+--- FAIL: TestUnmatchedRouteTask (0.00s)
+    metrics_test.go:17: topilmagan yoʻllar route=unmatched boʻlishi kerak; /yoq/1 uchun "/yoq/1" chiqdi
+    metrics_test.go:17: topilmagan yoʻllar route=unmatched boʻlishi kerak; /yoq/2 uchun "/yoq/2" chiqdi
+    metrics_test.go:17: topilmagan yoʻllar route=unmatched boʻlishi kerak; /yoq/user-99 uchun "/yoq/user-99" chiqdi
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/metrics	0.003s
+FAIL
+```
+
+`metrics_test.go:17` identifies the test file and diagnostic line, not the broken function's location.
+The message means “unmatched paths must have `route=unmatched`”; the actual result appears before `chiqdi`, meaning “was produced.”
+`FAIL` means the check failed. Fix: return one constant string from `UnmatchedRoute`; preserve matched patterns.
+
+## Check yourself
+
+1. How do you get a per-second rate from a counter containing `2600`?
+
+<details>
+<summary>Answer</summary>
+
+You need multiple samples over time. `rate(bozor_http_requests_total[1m])` estimates growth while handling resets; `2600` alone is insufficient.
+
+</details>
+
+2. The `le=0.025` count is 2340 and `le=0.085` is 2600. How many fall in `(0.025, 0.085]`?
+
+<details>
+<summary>Answer</summary>
+
+260. The upper bucket includes the lower one; subtract instead of adding.
+
+</details>
+
+3. Will sending the same 10,000 products paths again create new route series with the corrected label?
+
+<details>
+<summary>Answer</summary>
+
+No, unchanged route/status combinations reuse existing series and increase their counts. Eleven applies only to this experiment with one status.
+
+</details>
+
+4. Why does the GB-9.06 cursor store `id` together with time?
+
+<details>
+<summary>Answer</summary>
+
+For equal `created_at` values, `id` makes ordering unique. The boundary and `ORDER BY` use the same pair.
+
+</details>
+
+## Homework
+
+🟢 Complete `UnmatchedRoute` in [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-10-01-metrikalar/TASK.md) in the [course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar).
+
+- Return exactly `unmatched` for every URL the mux does not match.
+- Preserve the matched `GET /products/{id}` pattern; exclude raw paths, user IDs, and query parameters from labels.
+- Do not change tests; preserve admission `503` counting and pass every package's tests.
+
+Run the fast test first, then the whole project. Full tests need real Postgres; create your own Compose environment.
+The following helper file is additional to the course. Port `15761` must be free; `gb1001-doc-sol` belongs to this exercise only.
+The container will be `gb1001-doc-sol-db-1`, and the volume `gb1001-doc-sol_pgdata`.
+
+```bash
+cat > /tmp/gb1001-doc-sol/compose.yaml <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_PASSWORD: bozor-lab
+      POSTGRES_DB: bozor
+    ports: ["127.0.0.1:15761:5432"]
+    volumes: ["pgdata:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      interval: 1s
+      retries: 30
+volumes:
+  pgdata:
+YAML
+docker compose -f /tmp/gb1001-doc-sol/compose.yaml -p gb1001-doc-sol up -d --wait db
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:15761/bozor
+go test ./internal/metrics
+go test ./...
+```
+
+`-f` selects the helper Compose file; `-p` separates names; `--wait` waits for database health.
+Keep the earlier Go settings: `CGO_ENABLED=0` and `GOTOOLCHAIN=go1.27.4`.
+Only `TestUnmatchedRouteTask` failed as expected in the starter. Every package passed in `solution/`.
+Open the [answers](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar/solution) after your own attempt.
+
+<details>
+<summary>Answer</summary>
+
+The fix is `return "unmatched"`: the incoming path no longer changes the label. `Route` still returns matched patterns; `503` counting stays intact.
+
+</details>
+
+```bash
+cd solution && go test ./...
+```
+
+For the full API check, return to the copy's root. `goose` should already be installed from the migrations lesson.
+Run these commands against your own fresh database only:
+
+```bash
+cd /tmp/gb1001-doc-sol/course
+export PATH="$HOME/go/bin:$PATH"
+export GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DATABASE_URL" GOOSE_MIGRATION_DIR=migrations
+goose up
+python3 _video/api_smoke.py
+```
+
+Our rerun found initial error rate `0`, products `404` count `10`, preview total `80`, and admission `503` and Errors counts `72`.
+The smoke script exercises the real native API, pgx, and Postgres; the products table is empty in this new database.
+It does not create or seed the database. It saves `/metrics` evidence in `_video/evidence/api-metrics.txt`.
+Finally, remove Postgres using your own project name only:
+
+```bash
+docker compose -f /tmp/gb1001-doc-sol/compose.yaml -p gb1001-doc-sol down -v
+```
+
+Next in publication order: [GB-10.02 · OpenTelemetry trace](/lab/youtube/gb/gb-10-02/en), locating the stage where time was spent.
+
+## Sources
+
+- [Metric types](https://prometheus.io/docs/concepts/metric_types/)
+
+- [Histograms and summaries](https://prometheus.io/docs/practices/histograms/)
+
+- [Exposition formats](https://prometheus.io/docs/instrumenting/exposition_formats/)
+
+- [Metric and label naming](https://prometheus.io/docs/practices/naming/)
+
+- [Instrumentation](https://prometheus.io/docs/practices/instrumentation/)
+
+- [PromQL functions: rate](https://prometheus.io/docs/prometheus/latest/querying/functions/)
+
+- [histogram_quantile](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)
+
+- [HTTP API and TSDB stats](https://prometheus.io/docs/prometheus/latest/querying/api/#tsdb-stats)
+
+- [HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/)
+
+- [client_golang/prometheus](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus)
+
+- [Registry.MustRegister](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus#Registry.MustRegister)
+
+- [promhttp.HandlerFor](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus/promhttp#HandlerFor)
+
+- [net/http ServeMux.Handler](https://pkg.go.dev/net/http#ServeMux.Handler)
+
+- [net/http Request.Pattern](https://pkg.go.dev/net/http#Request)
+
+- [Security model](https://prometheus.io/docs/operating/security/)
+
+- [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat)
+
+- [testing.B.Loop](https://pkg.go.dev/testing#B.Loop)
+
+- [Go 1.27 release notes](https://go.dev/doc/go1.27)
+
+- [Course evidence](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar/_video/evidence)
+
+Results: `go1.27.4 linux/amd64`, 2026-12-03; `CGO_ENABLED=0`, `client_golang v1.25.0`, Postgres `18-alpine`, Prometheus `3.16.0`.
+Prometheus digest: `sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06`.
+New evidence is in the copy's `_video/evidence`; values from the video are explicitly marked as quoted above.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar)
+
+---
+
+← Previous lesson: [GB-9.08](/lab/youtube/gb/gb-9-08/en) · Next lesson: [GB-10.02](/lab/youtube/gb/gb-10-02/en) → · [All lessons](/lab/youtube/gb)
+
+</div>

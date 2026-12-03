@@ -1,0 +1,786 @@
+---
+title: "Metrikalar: RED, histogram va cardinality"
+date: "2026/12/03"
+description: "Bozor handlerlarida RED metrikalari, cumulative bucketlar, percentil bahosi, label cardinality va instrumentatsiya narxini tekshiring."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 74
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-10-01"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-10-01"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-10-01/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-10-01/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-10-01"
+---
+
+<div lang="uz">
+
+🌐 **Oʻzbekcha** · [Русский](/lab/youtube/gb/gb-10-01/ru) · [English](/lab/youtube/gb/gb-10-01/en)  
+Dars GB-10.01 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-10-01) · ▶️ video tez orada · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar)
+
+> Bu sahifa videodagi darsning toʻliq yozma shakli: videoni koʻrmasdan (yoki eshitmasdan) ham shu yerdan oʻrganish mumkin.
+
+## Nimani oʻrganasiz
+
+Bozor ortiqcha yukni rad etmoqda. Nechta soʻrov rad etildi, qolganlari qanchalik sekinlashdi?
+
+**Bitta gʻoya:** soʻrov tugaganda cheklangan yorliqlar bilan son, xato va vaqtni yigʻing. Bu hisob xizmatning yukdagi holatini tekshiriladigan dalilga aylantiradi.
+
+Darsdan keyin siz:
+
+- tugagan soʻrovlar, server xatolari va handler vaqtini bitta middleware bilan oʻlchaysiz;
+- `/metrics` chiqishidan cumulative bucketlarni oʻqiysiz va percentil bahosining chegarasini tushuntirasiz;
+- xom URL oʻrniga mux shabloni bilan vaqt qatorlari sonini cheklaysiz;
+- instrumentatsiya xarajatini oʻlchab, uni haqiqiy API yukidan ajratasiz.
+
+| Soʻz | Oddiy maʼnosi | Inglizcha atama |
+|---|---|---|
+| RED | soʻrov tezligi, xatolar va davomiylikni birga kuzatish | Rate, Errors, Duration |
+| classic histogram | yuqori chegaralargacha kuzatuvlarning jamlangan sanogʻi | classic histogram |
+| cardinality | metrika nomi va yorliqlar bilan ajraladigan vaqt qatorlari soni | cardinality |
+
+**Label** — metrika yorligʻi; `route` va `status` hisobni guruhlarga ajratadi. **PromQL** — Prometheus soʻrov tili.
+Prometheus xizmatning hisobini davriy HTTP orqali oʻqiydi; bu **scrape** deyiladi.
+
+## Oldin bilish kerak
+
+- [GB-9.08 · Backpressure](/lab/youtube/gb/gb-9-08), [GB-8.08 · Bozor v1](/lab/youtube/gb/gb-8-08): umumiy admission va tayyor xizmat.
+- [GB-1.07 · Funksiya](/lab/youtube/gb/gb-1-07), [GB-1.08 · Test](/lab/youtube/gb/gb-1-08), [GB-2.01 · Slice](/lab/youtube/gb/gb-2-01), [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03), [GB-2.04 · Pointer](/lab/youtube/gb/gb-2-04), [GB-2.05 · Metod](/lab/youtube/gb/gb-2-05), [GB-2.06 · Paket](/lab/youtube/gb/gb-2-06), [GB-2.07 · Interface](/lab/youtube/gb/gb-2-07): koddagi turlar va metodlar.
+- [GB-4.03 · Handler](/lab/youtube/gb/gb-4-03), [GB-4.05 · Mux](/lab/youtube/gb/gb-4-05), [GB-6.01 · Middleware](/lab/youtube/gb/gb-6-01), [GB-7.03 · Context](/lab/youtube/gb/gb-7-03): HTTP oqimi va request nusxalari.
+- [GB-5.02 · Docker va Postgres](/lab/youtube/gb/gb-5-02), [GB-8.01 · Config](/lab/youtube/gb/gb-8-01), [GB-9.06 · Cursor](/lab/youtube/gb/gb-9-06): toʻliq testlar muhiti va yakundagi eslash.
+
+**Eslash:** GB-9.08 ortiqcha soʻrovni qayerda rad etadi?
+**A)** payload ajratilgach · **B)** dependency javobidan keyin · **C)** payload ajratishdan oldin.
+
+<details>
+<summary>Javob</summary>
+
+**C.** Admission qimmat ish boshlanmasdan joyni tekshiradi. A xotirani allaqachon band qiladi; B dependency ishini ham bajarib boʻlgan.
+
+</details>
+
+`go-backend-uz/lessons/gb-10-01-metrikalar` ichidan boshlang. Go, Linux, Docker Compose va Python 3 kerak; Go Playground yetmaydi.
+Bu papka GB-9.08 yechimining davomi. `_video` skriptlari dalillarni qayta yozadi; asl fayllarni saqlash uchun alohida nusxa oling.
+Quyidagi `cd` ish papkasini almashtiradi. `/tmp/gb1001-doc-sol` yangi boʻlsin; barcha keyingi buyruqlar nusxada bajariladi.
+
+```bash
+mkdir -p /tmp/gb1001-doc-sol
+cp -a . /tmp/gb1001-doc-sol/course
+cd /tmp/gb1001-doc-sol/course
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+`GOTOOLCHAIN` versiyani tanlaydi; `CGO_ENABLED=0` bilan gcc kerak emas. Tekshirilgan muhit:
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+## RED: soʻrov tugaganda nimani saqlaymiz?
+
+Barcha soʻrovlarni faqat muvaffaqiyatli javoblar bilan almashtirmang. Admission qaytargan tez `503` ham hisobga kirishi kerak.
+**Sanagich** (`Counter`) hodisalarning jamini saqlaydi; qiymati kamaymaydi, jarayon qayta boshlansa nolga qaytishi mumkin.
+`CounterVec` har label birikmasiga alohida sanagich beradi. Tezlik bu jamining vaqt boʻyicha oʻsishidan olinadi.
+**Classic histogram** davomiylikni yuqori chegarali **bucket**larda sanaydi; aniq vaqtlar roʻyxatini saqlamaydi.
+
+| Tugagan javob | Requests | Errors | Duration |
+|---|---|---|---|
+| `204`, route maʼlum | shu route/status +1 | oʻzgarmaydi | shu route/status vaqtini yozadi |
+| admission `503` | shu route/status +1 | shu route +1 | rad vaqtini alohida yozadi |
+| `/metrics` oʻqildi | oʻzgarmaydi | oʻzgarmaydi | oʻzgarmaydi |
+
+Middleware tashqaridan oʻraydi: route → vaqt boshi → bozor/admission → status → sanagichlar → davomiylik → scrape.
+Duration status bilan ajraladi. Tez radlar muvaffaqiyatli javoblarning sekinligini yashirmasin.
+Bu **tugagan** handlerlar hisobi; handlerdan tashqariga chiqqan panic yoki transportda uzilgan javob alohida kuzatuv talab qiladi.
+[Instrumentatsiya tavsiyalari](https://prometheus.io/docs/practices/instrumentation/) ham son va vaqtni birga kuzatishga asos beradi.
+
+## Go kodi: registry, route va status
+
+Kutubxona versiyasi modulda allaqachon bor. `@v1.25.0` aynan shu versiyani tanlaydi; qayta buyruq hech narsa chiqarmadi.
+
+```console
+$ go get github.com/prometheus/client_golang@v1.25.0
+```
+
+Quyida starterdagi butun fayl. `UnmatchedRoute` ataylab xato qoldirilgan; uy vazifasi uni yakunlaydi.
+
+```go filename="internal/metrics/metrics.go" showLineNumbers
+// Package metrics counts completed HTTP requests. Labels come from ServeMux patterns.
+package metrics
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var GoodBuckets = []float64{0.015, 0.025, 0.075, 0.085, 0.1, 0.25, 1}
+
+type Metrics struct {
+	Registry *prometheus.Registry
+	Requests *prometheus.CounterVec
+	Errors   *prometheus.CounterVec
+	Duration *prometheus.HistogramVec
+}
+
+func New(buckets []float64) *Metrics {
+	m := &Metrics{Registry: prometheus.NewRegistry()}
+	m.Requests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bozor_http_requests_total", Help: "Completed HTTP requests.",
+	}, []string{"route", "status"})
+	m.Errors = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bozor_http_errors_total", Help: "Completed HTTP requests with status 500 or above.",
+	}, []string{"route"})
+	m.Duration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "bozor_http_request_duration_seconds", Help: "Completed HTTP request duration in seconds.",
+		Buckets: buckets,
+	}, []string{"route", "status"})
+	m.Registry.MustRegister(m.Requests, m.Errors, m.Duration, collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	return m
+}
+
+// HandlerFor is promhttp.Handler's explicit-registry equivalent; no global registry.
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.Registry, promhttp.HandlerOpts{EnableOpenMetrics: false})
+}
+
+// UnmatchedRoute — TASK.md: mux topmagan yoʻllar uchun bitta cheklangan yorliq qaytaring.
+func UnmatchedRoute(path string) string {
+	return path
+}
+
+func Route(mux *http.ServeMux, r *http.Request) string {
+	_, pattern := mux.Handler(r)
+	if pattern == "" {
+		return UnmatchedRoute(r.URL.Path)
+	}
+	return pattern
+}
+
+func (m *Metrics) Wrap(mux *http.ServeMux, next http.Handler) http.Handler {
+	return m.WrapRoute(func(r *http.Request) string { return Route(mux, r) }, next)
+}
+
+// WrapRoute is used by the isolated lab to demonstrate the deliberately unsafe raw-path label.
+// Production calls Wrap. Duration includes handler and counter updates, excluding route lookup and client delivery.
+func (m *Metrics) WrapRoute(route func(*http.Request) string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		label := route(r)
+		start := time.Now()
+		rec := &statusWriter{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		statusText := strconv.Itoa(status)
+		m.Requests.WithLabelValues(label, statusText).Inc()
+		if status >= 500 {
+			m.Errors.WithLabelValues(label).Inc()
+		}
+		m.Duration.WithLabelValues(label, statusText).Observe(time.Since(start).Seconds())
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	// Informational headers do not commit the final response (101 is final).
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+```
+
+| Qator | Kod | Nima qiladi |
+|---|---|---|
+| 1–12 | `package`, `import` | paket izohi; HTTP, status matni, vaqt, metrika, jarayon va HTTP eksporti paketlari |
+| 14 | `GoodBuckets` | sekunddagi oʻsuvchi yettita chegara; `[]float64` oldingi slice turi |
+| 16–21 | `Metrics` | registry va uch collector uchun pointer maydonlari |
+| 23–24 | `New`, `&Metrics` | berilgan chegaralar bilan obyekt; alohida, dastlab boʻsh roʻyxat |
+| 25–27 | `NewCounterVec` | barcha tugagan javoblar; label qiymatlari tartibi `route`, keyin `status` |
+| 28–30 | `Errors` | server xatolari; faqat `route` bilan ajratiladi |
+| 31–34 | `NewHistogramVec` | davomiylik; `Buckets` argumentdan, labellar `route/status` |
+| 35–37 | `MustRegister`, `return` | collectorlarga jarayon oʻlchovini qoʻshib roʻyxatga oladi; xatoda panic; obyektni qaytaradi |
+| 39–42 | `HandlerFor` | aynan shu registry uchun HTTP handler; OpenMetrics oʻchirilgan |
+| 44–47 | `UnmatchedRoute` | topilmagan pathni hozir xom qaytaradi; vazifa joyi |
+| 49–55 | `Route` | `_` handler natijasini tashlaydi; boʻsh pattern vazifaga, topilgan pattern labelga ketadi |
+| 57–59 | `Wrap` | closure orqali route aniqlagichini `WrapRoute`ga beradi |
+| 61–68 | `WrapRoute` | avval label, keyin vaqt boshi; writer pointeri orqali statusni tutib, ichki handlerni chaqiradi |
+| 69–73 | `status`, `Itoa` | yozilmagan statusni `200` deb oladi; kodni label uchun satrga aylantiradi |
+| 74–77 | `WithLabelValues`, `Inc` | mos child sanagichni topadi; soʻrovni va kerak boʻlsa xatoni bittaga oshiradi |
+| 78–80 | `Observe`, `Since`, `Seconds` | boshlanishdan oʻtgan vaqtni sekundda yozadi; closure va metod tugaydi |
+| 82–85 | `statusWriter` | ichki writer va eslab qolingan yakuniy status |
+| 87–90 | `WriteHeader` | yakuniy status yozilgan boʻlsa takrorini eʼtiborsiz qoldiradi |
+| 91–95 | `100 <= status < 200`, `!= 101` | oraliq axborot statusini oʻtkazadi, yakuniy status deb saqlamaydi |
+| 96–98 | `w.status`, `WriteHeader` | birinchi yakuniy statusni saqlab, ichkariga uzatadi |
+| 99–104 | `Write` | body birinchi kelsa `200`ni yozadi; baytlar va xatoni ichki writerdan qaytaradi |
+| 105 | `Unwrap` | `http.ResponseController` uchun asl writerni beradi |
+
+`Name` nom, `Help` izoh. `bozor` xizmat prefiksi, `http` protokol, `requests` hodisa, `_total` yigʻiluvchi hisobni bildiradi.
+`_seconds` — asosiy vaqt birligi. Nomlash tavsiyasi [Prometheus hujjatida](https://prometheus.io/docs/practices/naming/) berilgan.
+`MustRegister` takroriy collector yoki mos kelmaydigan descriptor kabi roʻyxat xatosida panic qiladi.
+Bir metrika nomida boshqa label qiymatlari mumkin.
+Bu xususiy registry global standart metrikalarni avtomatik olmaydi; jarayon collectori 35-qatorda ochiq qoʻshilgan.
+
+`cmd/api/middleware.go`dagi yangi oʻrash qatori:
+
+```go
+	return m.Wrap(mux, chain)
+```
+
+Bu oldingi request ID, log, panic tiklash va himoya zanjirining tashqarisida. Admission radlari ham unga qaytadi.
+`mux.Handler(r)` shablonni oldindan oladi: `GET /products/{id}` barcha mahsulot IDlari uchun bitta qiymat.
+`r.Pattern`ni tashqarida keyin oʻqish yetarli emas: ichki `r.WithContext` request nusxasini uzatadi.
+[Request.Pattern](https://pkg.go.dev/net/http#Request) moslangan shablonni saqlaydi; tashqi nusxaga yozilish kafolati yoʻq.
+
+Aniq oʻlchov chegarasi: 65-qatordagi route qidiruvi taymerga kirmaydi. 74–77-qatordagi sanagich yangilanishlari esa davomiylikka kiradi.
+Davomiylikka handler va keyingi sanagich yangilanishlari kiradi; route qidiruvi va mijozga yetkazish kirmaydi.
+`status >= 500` besh yuz va undan yuqori kodlarni, jumladan nostandart `600+` kodlarni ham sanaydi.
+`Unwrap` barcha qoʻshimcha writer interfeyslarini avtomatik yaratmaydi. Streaming qoʻshilganda writer qoidalarini qayta tekshiring.
+
+## Ichki listener va `/metrics` matni
+
+`cmd/api/main.go`da alohida mux bor:
+
+```go
+func metricsMux(m *metrics.Metrics) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m.Handler())
+	return mux
+}
+```
+
+Yangi mux faqat metrikalarni chiqaradi. `BOZOR_METRICS_ADDR` standart qiymati `127.0.0.1:19074`; kod faqat loopback IPni qabul qiladi.
+Ommaviy mux uchun `/metrics` — `404`; ichki listenerda esa `200`. Caddy bu portni tashqariga uzatmaydi.
+Metrikalar trafik va ichki yoʻllarni ochadi; boshqa hostdan yigʻish uchun tarmoq, autentifikatsiya va ruxsatni alohida belgilang.
+
+Quyidagi skriptlar **saqlangan faylni oʻqiydi**; yangi yuk boshlamaydi. Biz avval `measure.py hist`ni qayta bajardik.
+Nusxadagi yangi dalildan olingan satrlar:
+
+```console
+$ ./_video/ekran.sh counter
+# HELP bozor_http_requests_total Completed HTTP requests.
+# TYPE bozor_http_requests_total counter
+bozor_http_requests_total{route="GET /delay",status="204"} 2600
+```
+
+`# HELP` — izoh, `# TYPE` — tur. Figurali qavs ichida `nom="qiymat"` labellar bor; oxiridagi `2600` namuna qiymati.
+Bu jami tugagan soʻrovlar; soniyasiga tezlik emas. Har yangi namuna alohida satrda tugaydi.
+Videoda boʻlingan satrlar displey parchasi deb belgilangan; aslida har metadata/namuna yozuvi bitta uzluksiz satr.
+[Matn formati qoidasi](https://prometheus.io/docs/instrumenting/exposition_formats/) satrlarga asoslangan.
+
+Histogram oilasining turi:
+
+```console
+$ ./_video/ekran.sh hist-type
+# HELP bozor_http_request_duration_seconds Completed HTTP request duration in seconds.
+# TYPE bozor_http_request_duration_seconds histogram
+```
+
+## Cumulative bucket: qoʻshmang, ayiring
+
+`_bucket` — kuzatuv sanogʻi. `le` — less or equal, yuqori chegaradan kichik yoki teng.
+Har kuzatuv oʻzidan katta barcha chegaralar hisobiga kiradi. Bu jamlangan, **cumulative** hisob.
+`+Inf` barcha kuzatuvlarni qamrab oladi; uning soni `_count`ga teng.
+
+```console
+$ ./_video/ekran.sh buckets
+bozor_http_request_duration_seconds_bucket{route="GET /delay",status="204",le="0.025"} 2340
+bozor_http_request_duration_seconds_bucket{route="GET /delay",status="204",le="0.085"} 2600
+bozor_http_request_duration_seconds_bucket{route="GET /delay",status="204",le="+Inf"} 2600
+```
+
+`(0.025, 0.085]` sekund oraligʻida nechta kuzatuv bor?
+**A)** 260 · **B)** 2600 · **C)** 4940.
+
+<details>
+<summary>Javob</summary>
+
+**A.** `2600 − 2340 = 260`. Istalgan ikki chegaraning hisoblari ayirmasi `(pastki, yuqori]` oraligʻini sanaydi; chegaralar qoʻshni boʻlishi shart emas. B butun yuqori bucketni oladi; C kichik bucketni ikki marta sanaydi.
+
+</details>
+
+| Bitta kuzatuv | `le=0.025` | `le=0.085` | `le=+Inf` | `_count` | `_sum` |
+|---|---|---|---|---|---|
+| oldin | 0 | 0 | 0 | 0 | 0 |
+| `Observe(0.020)` | 1 | 1 | 1 | 1 | 0.020 |
+| keyin `Observe(0.080)` | 1 | 2 | 2 | 2 | 0.100 |
+
+Bu jadval hisoblash qoidasini koʻrsatadi; alohida yangi dastur chiqishi emas.
+Yangi yugurishdagi yigʻindi va jami:
+
+```console
+$ ./_video/ekran.sh sum-count
+bozor_http_request_duration_seconds_sum{route="GET /delay",status="204"} 68.17623972599998
+bozor_http_request_duration_seconds_count{route="GET /delay",status="204"} 2600
+```
+
+`_sum / _count` — butun yigʻilgan davrdagi oʻrtacha. Videodagi yigʻindi `68.13058395600021`, bizda `68.17623972599998` sekund; jami ikkala holda `2600`.
+Oʻrtacha taxminan `26.22 ms`; u sekin guruhning vaqtini alohida koʻrsatmaydi.
+Prometheus scrape qilganda bu sanagichlarni nolga tushirmaydi.
+
+## Scrape va PromQL: jamidan tezlikka
+
+`monitoring/prometheus.yml` butun sozlamasi:
+
+```yaml
+global:
+  scrape_interval: 1s
+  scrape_timeout: 1s
+scrape_configs:
+  - job_name: bozor
+    static_configs:
+      - targets: ["127.0.0.1:19074"]
+```
+
+`global` standartlarni belgilaydi. `scrape_interval: 1s` har sekund oʻqishni, `scrape_timeout` kutish chegarasini belgilaydi.
+`job_name` yigʻish guruhining nomi; `static_configs.targets` native API ichki listeneridir.
+Linuxda laboratoriya Prometheus'i Docker host tarmogʻidan foydalanadi. API konteyner ichida boʻlsa, uning loopback'i boshqa tarmoq muhiti boʻladi.
+
+Quyidagi PromQL ifodalari laboratoriya tomonidan haqiqiy `/api/v1/query` orqali yuboriladi. `[1m]` oxirgi bir daqiqa namunalarini tanlaydi.
+
+```text
+sum(rate(bozor_http_requests_total[1m]))
+```
+
+`rate` sanagich oʻsishining sekundlik oʻrtachasini baholaydi va resetlarni hisobga oladi. Avval `rate`, keyin `sum` ishlatiladi.
+`sum` route, status va nusxalar hisobini birlashtiradi. Muayyan xizmatlarni ajratish uchun kerakli job/instance filtrlarini qoʻshing.
+Server xatolari hali kuzatilmasa `Errors` child qatori umuman boʻlmasligi mumkin:
+
+```text
+(sum(rate(bozor_http_errors_total[1m])) or vector(0))
+/ sum(rate(bozor_http_requests_total[1m]))
+```
+
+`or` boʻsh chap natija oʻrniga oʻng natijani oladi; `vector(0)` bitta nol namuna yaratadi.
+Bu **umumiy** xato ulushi: route guruhlarini avtomatik nol bilan toʻldirmaydi.
+Trafik boʻlmasa mavjud nol sanagichlar uchun `0/0` — `NaN`; qator yoki yetarli scrape boʻlmasa natija yoʻq boʻlishi mumkin.
+Nol fallback sogʻlom target isboti emas; `up` va scrape mavjudligini ham tekshiring.
+
+Admission uchun ikkala sanagich yangilanganini yangi yugurishda koʻramiz:
+
+```console
+$ ./_video/ekran.sh errors
+bozor_http_errors_total{route="GET /notification-preview"} 72
+bozor_http_requests_total{route="GET /notification-preview",status="503"} 72
+```
+
+80 ta preview soʻrovidan 72 tasi `503`; ular `Requests` va `Errors`da bor. Qolgan sakkiztasi `204`.
+
+## Histogram percentili: aniq vaqt emas, baho
+
+**Percentile** p50 — vaqt taqsimotining 50%, p99 esa 99% nuqtasi. p50 median deb ham ataladi.
+Histogram aniq kuzatuvlarni saqlamagani uchun bu nuqtalarni bucketlardan baholaymiz.
+Avval muvaffaqiyatli delay soʻrovlari bucketlarining tezligini tanlaymiz:
+
+```text
+rate(bozor_http_request_duration_seconds_bucket
+  {route="GET /delay",status="204"}[1m])
+```
+
+Keyin `sum by (le)` bilan chegarani saqlab, boshqa labellarni birlashtiramiz. Birlashtiriladigan classic histogram chegaralari mos boʻlsin.
+Oxirida tashqi `histogram_quantile` bahoni hisoblaydi:
+
+```text
+histogram_quantile(0.99,
+  sum by (le) (
+    rate(bozor_http_request_duration_seconds_bucket
+      {route="GET /delay",status="204"}[1m])))
+```
+
+p50 uchun `0.99` oʻrniga `0.50` yoziladi. Nusxalarning p99 qiymatlarini oʻrtachalash umumiy p99ni bermaydi.
+Classic formatda funksiya tanlangan bucket ichidagi kuzatuvlar tekis tarqalgan deb **interpolatsiya** qiladi.
+Bu bucket ichidagi nuqtani oraliqdan taxmin qilishdir; aniq roʻyxatdan topish emas.
+Eng yuqori `+Inf` bucketiga tushgan baho uchun funksiya oldingi oxirgi chekli chegarani qaytaradi.
+Tafsilotlar [histogram_quantile qoidasida](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile).
+
+Laboratoriyada yomon chegaralar `[0.001, 1]`, yaxshi chegaralar `GoodBuckets`dir.
+20 ms va 80 ms atrofidagi ikkala guruh ham yomon tuzilishning `(0.001, 1]` oraligʻiga tushadi.
+Shu holatda taxminiy p99 qanday chiqadi?
+**A)** 80 msga yaqin · **B)** bir sekundga yaqin · **C)** 2600 sekund.
+
+<details>
+<summary>Javob</summary>
+
+**B.** `0.001 + 0.99 × (1 − 0.001) = 0.99001 s`. A bucket ichidagi haqiqiy joylashuvni bilamiz deb oʻylaydi; C sonni vaqt bilan aralashtiradi.
+
+</details>
+
+Portlar `18874`, `19074`, `19075` boʻsh boʻlsin. Skript band portni egallamaydi; oʻz API jarayoni va tasodifiy nomli Prometheus konteynerini yaratadi.
+Har variant yangi TSDB, yaʼni vaqt qatorlari bazasini oladi. Prometheus `3.16.0` image'i digest bilan qotirilgan.
+Skriptning `finally` qismi faqat oʻz konteyneri, vaqtinchalik bazasi va jarayonini yopadi.
+
+Quyidagisi yangi tajribani bajaradi; taxminan ikki yarim daqiqa ketadi.
+
+```bash
+python3 _video/measure.py hist
+```
+
+Generator har yugurishda 65 sekund davomida 40 soʻrov/s rejalaydi: jami 2600.
+Har oʻninchi `/delay` 80 ms, boshqalari 20 ms kutadi. API va generator alohida jarayonlar; baza bu oʻlchovga kirmaydi.
+Python generatorida sakkiz worker bor; bu boshqariladigan kichik tajriba, butun API throughput sinovi emas.
+Yangi dalilni endi ekran skripti bilan oʻqiymiz:
+
+```console
+$ ./_video/ekran.sh histogram
+usul             p50(ms)   p99(ms)
+yomon: client     20.72     81.62
+yomon: baho      500.50    990.01
+yaxshi: client     20.76     81.58
+yaxshi: baho       20.56     84.00
+```
+
+| Variant | Videodagi client p50/p99, ms | Bizdagi client p50/p99, ms | Videodagi baho p50/p99, ms | Bizdagi baho p50/p99, ms |
+|---|---|---|---|---|
+| yomon | 20.72 / 81.61 | 20.72 / 81.62 | 500.50 / 990.01 | 500.50 / 990.01 |
+| yaxshi | 20.74 / 81.61 | 20.76 / 81.58 | 20.56 / 84.00 | 20.56 / 84.00 |
+
+Videodagi ustunlar avvalgi dalildan **iqtibos**; yangi oʻlchov emas. `client` — generator vaqti, `baho` — Prometheus bahosi.
+Client vaqti HTTP ulanishi va tarmoqni ham oladi; client percentili butun 2600 javobdan nearest-rank bilan olinadi.
+Prometheus esa oxirgi bir daqiqalik server bucketlarini ishlatadi. Ularning farqi sof interpolatsiya xatosi emas.
+Yakuniy delay tezligi bizda `37.39` va `37.22/s`; maqsad `40/s` boʻlsa ham oxirgi boʻsh sekundlar oynaga kiradi.
+README bu joyda `37.83/37.36`, research esa `37.46/37.31`ni keltirgan; ular yangi yugurish natijasi emas.
+
+Yaxshi bucket haqiqiy taqsimotni yaxshiroq ajratdi. [Rasmiy tavsiya](https://prometheus.io/docs/practices/histograms/) qoʻllab-quvvatlangan joyda native histogramni afzal koʻradi.
+Standart native histogram chegaralarni avtomatik boshqaradi; qoʻlda chegarali native histogram ham bor.
+Bu dars classic formatni uning jamlangan chiqishi va keng bucket xatosini koʻrish uchun tanlaydi.
+
+## Cardinality: xom path oʻrniga shablon
+
+Yangi mahsulot IDsi label qiymati boʻlsa, yangi vaqt qatorlari paydo boʻladi.
+Vaqt qatori metrika nomi va toʻliq label toʻplami bilan aniqlanadi. Histogram bitta route uchun ham bir nechta qator chiqaradi.
+Xom laboratoriyada route funksiyasi `r.URL.Path`ni qaytaradi. Xizmatdagi `Wrap` topilgan route uchun mux shablonini oladi.
+
+| Soʻrov | Xom label | Shablon label |
+|---|---|---|
+| `/products/1` | `/products/1` | `GET /products/{id}` |
+| `/products/2` | `/products/2` | `GET /products/{id}` |
+| `/products/9999` | `/products/9999` | `GET /products/{id}` |
+
+10 000 har xil pathdan keyin nima oʻsadi?
+**A)** faqat sanagich qiymati · **B)** qatorlar soni va xotira · **C)** faqat status qiymati.
+
+<details>
+<summary>Javob</summary>
+
+**B.** Yangi label birikmalari yangi child metrikalarni yaratadi. A faqat chegaralangan labelda toʻgʻri; C pathni status deb hisoblaydi.
+
+</details>
+
+```bash
+python3 _video/measure.py card
+```
+
+```console
+$ ./_video/ekran.sh cardinality
+usul       series     RSS: oldin → keyin (MiB)
+xom        110000     9.9 → 66.7
+yaxshi         11     9.9 → 13.3
+```
+
+Videoda xom RSS `9.9 → 63.1 MiB`, shablon `9.9 → 14.6 MiB` edi. Bu avvalgi oʻlchovdan iqtibos.
+Yangi aniq baseline qiymatlari `9.8555` va `9.9180 MiB`; yumaloqlanganda ikkalasi `9.9`.
+Bu **API jarayonining** RSS qiymati; Prometheus xotirasi yoki faqat histogram ajratishlari emas. MiB = 1024 × 1024 bayt.
+Runtime, HTTP va GC ham RSSga taʼsir qiladi; bitta farqdan har qator uchun doimiy xotira narxini chiqarmang.
+
+Nega 11? Yettita chekli bucket + `+Inf` + `_sum` + `_count` + Requests = 11.
+Bu tajribada status bitta (`204`), xato yoʻq, shuning uchun Errors child yaratilmagan.
+10 000 xom label × 11 = 110 000; bitta shablon × 11 = 11.
+Quyidagi soʻrov faqat products tajribasining hozirgi qatorlarini sanaydi:
+
+```text
+count({__name__=~"bozor_http_.*",
+       route=~".*products.*"})
+```
+
+`__name__` metrika nomi, `=~` muntazam ifoda boʻyicha moslash. `.*` — istalgan uzunlikdagi matn.
+Qoʻshimcha tekshiruv uchun skript `/api/v1/status/tsdb` javobini ham saqlaydi.
+Uning `headStats.numSeries` qiymati butun head bazasini sanaydi, yuqoridagi filtrlangan products sonini emas.
+`memoryInBytesByLabelName` label qiymatlari uzunliklari yigʻindisi; butun RAM yoki RSS emas.
+Bu farq [TSDB API hujjatida](https://prometheus.io/docs/prometheus/latest/querying/api/#tsdb-stats) aniq berilgan.
+
+Eski qatorlar tuzatishdan keyin TSDBdan darhol oʻchmaydi. Tajriba shu sabab alohida toza TSDBlarda bajariladi.
+Labelga raw path, user ID va query parametrini qoʻshmang. Alohida soʻrovni topishga request IDli logdan foydalaning.
+Ichki admin mux tashqi `/admin/` shabloniga birlashishi mumkin; mayda admin route tahlili uchun ichkarida alohida oʻlchang.
+
+## Chuqurroq (ixtiyoriy): instrumentatsiya xarajati
+
+**Instrumentatsiya** — oʻlchov kodi. Bu benchmark ikki variantni solishtiradi. `plain` faqat mux handleri, `metrics` esa uni metrikalar bilan oʻraydi.
+Xarajatni haqiqiy APIga toʻgʻridan koʻchiramizmi?
+**A)** ha, har endpointda bir xil · **B)** yoʻq, oʻlchov chegarasi boshqa · **C)** faqat DB boʻlmasa ha.
+
+<details>
+<summary>Javob</summary>
+
+**B.** Bu sinovda HTTP transporti, DB, parallel raqobat va bir vaqtdagi scrape yoʻq. DBsiz endpoint ham ularning boshqalariga ega boʻlishi mumkin.
+
+</details>
+
+`_video/benchmark.sh` ikkala variantni bitta jarayonda oʻlchaydi. `taskset -c 2` CPU 2ga bogʻlaydi; u yadroga mutlaq egalik bermaydi.
+`GOMAXPROCS=1` bir vaqtda Go kodini bajarish limitidir. `-benchmem` ajratishlarni, `-count=10` oʻnta takrorni yozadi.
+`-benchtime=300ms` har namuna vaqtini belgilaydi; `-run '^$'` oddiy testlarni bajarmaydi.
+`b.Loop`dan oldin request/writer yaratiladi va metric children qizdiriladi; uning tafsiloti GB-11.01ga qoldiriladi.
+Pinned vosita va yangi oʻlchov:
+
+```bash
+GOBIN=/tmp/gb1001-doc-sol/bin go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
+BENCHSTAT=/tmp/gb1001-doc-sol/bin/benchstat ./_video/benchmark.sh
+```
+
+```console
+$ ./_video/ekran.sh benchmark
+usul      ns/op (ishonch)   B/op  allocs/op
+plain     84.71 (±54%)   0     0
+metrics  462.30 (±395%)   27     2
+farq: 377.59 ns/soʻrov
+```
+
+`ns/op` — operatsiyaga nanosekund, `B/op` — ajratilgan bayt, `allocs/op` — ajratishlar soni.
+**Benchstat** takrorlardan median va uning ishonch oraligʻini chiqaradi. Bu yerdagi `±` mediananing 95% ishonch oraligʻini foizda bildiradi.
+
+| Variant | Videodagi median, ns/op | Bizdagi median, ns/op | B/op | allocs/op |
+|---|---|---|---|---|
+| plain | 136.80 ±19% | 84.71 ±54% | 0 | 0 |
+| metrics | 409.50 ±5% | 462.30 ±395% | 27 | 2 |
+| medianlar ayirmasi | 272.70 | 377.59 | — | — |
+
+Videodagi ustun iqtibos. Ayirma xarajatning taxminiy taqqoslovi, alohida juftlangan statistik baho emas; ayniqsa `±395%` bilan doimiy narx xulosasini bermaydi.
+CPU Intel i5-12450H, 12 mantiqiy CPU. Boshqa agentlar va render navbati ishlayotgan umumiy mashina.
+Boshlangʻich load average `2.56 / 2.44 / 4.36`, benchmarkdan keyin `4.61 / 3.05 / 4.42` edi.
+Bular 1/5/15 daqiqalik load, CPU foizi emas; yadroga bogʻlash raqobatni olib tashlamaydi.
+Benchmark route qidiruvi, label qidiruvi, writer va vaqt chaqiruvlarini ham oladi; Duration timeri ularning hammasini olmaydi.
+Haqiqiy endpoint, parallel yuk va scrape bilan qayta oʻlchang; bu sonlardan throughput vaʼdasi chiqarmang.
+
+## Koʻp uchraydigan xatolar
+
+**Keng bucketdan aniq p99 kutish.** `(0.001, 1]` ichidagi joylashuv saqlanmaydi: yuqoridagi tajribada `990.01 ms` baho chiqdi.
+Fix: qiziqtiradigan vaqt chegaralari atrofida bucketlarni zichlashtiring; bir xil populyatsiya va vaqt oynasini solishtiring.
+
+**Jamlangan bucketlarni qoʻshish.** `2340 + 2600` bir kuzatuvni qayta sanaydi. Interval uchun katta hisobdan kichigini ayiring.
+
+**Faqat muvaffaqiyatni oʻlchash.** 72 ta rad yoʻqolsa sogʻlomdek koʻrinadi. Requests barcha tugagan javoblarni olsin; Durationni status bilan ajrating.
+
+**Topilgan route xavfsiz boʻlsa, topilmagan route ham xavfsiz deb oʻylash.** Starterda bu kod bor:
+
+```go
+func UnmatchedRoute(path string) string {
+	return path
+}
+```
+
+Uchta nomaʼlum path qaysi natijani beradi?
+**A)** bitta `unmatched` label · **B)** uchta xom label va test xatosi · **C)** kompilyatsiya xatosi.
+
+<details>
+<summary>Javob</summary>
+
+**B.** Funksiya pathni oʻzgartirmay qaytaradi. A kerakli tuzatish; C notoʻgʻri, dastur kompilyatsiyadan oʻtadi.
+
+</details>
+
+```console
+$ go test ./internal/metrics -run '^TestUnmatchedRouteTask$' -count=1
+--- FAIL: TestUnmatchedRouteTask (0.00s)
+    metrics_test.go:17: topilmagan yoʻllar route=unmatched boʻlishi kerak; /yoq/1 uchun "/yoq/1" chiqdi
+    metrics_test.go:17: topilmagan yoʻllar route=unmatched boʻlishi kerak; /yoq/2 uchun "/yoq/2" chiqdi
+    metrics_test.go:17: topilmagan yoʻllar route=unmatched boʻlishi kerak; /yoq/user-99 uchun "/yoq/user-99" chiqdi
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/metrics	0.003s
+FAIL
+```
+
+`metrics_test.go:17` — test fayli va diagnostika qatori, buzilgan funksiya joyi emas.
+Xabar: “topilmagan yoʻllar `route=unmatched` boʻlishi kerak”; `chiqdi`dan oldin haqiqiy natija keltirilgan.
+`FAIL` — tekshiruv oʻtmadi. Fix: `UnmatchedRoute` doim bitta satr qaytarsin; topilgan patternni oʻzgartirmang.
+
+## Oʻzingizni tekshiring
+
+1. Sanagichdagi `2600`dan soniyasiga tezlik qanday olinadi?
+
+<details>
+<summary>Javob</summary>
+
+Kamida bir nechta vaqt namunasi kerak. `rate(bozor_http_requests_total[1m])` resetlarni hisobga olib oʻsish tezligini baholaydi; yolgʻiz `2600` yetmaydi.
+
+</details>
+
+2. `le=0.025` soni 2340, `le=0.085` soni 2600. `(0.025, 0.085]`dagi son qancha?
+
+<details>
+<summary>Javob</summary>
+
+260. Katta bucket kichikdagilarni ham oladi; ayiramiz, qoʻshmaymiz.
+
+</details>
+
+3. Xuddi shu 10 000 products pathni yana yuborsak, tuzatilgan labelda yangi route qatorlari paydo boʻladimi?
+
+<details>
+<summary>Javob</summary>
+
+Yoʻq, route/status birikmasi oʻzgarmasa yangi qator yoʻq; mavjud hisoblar ortadi. 11 — faqat shu tajribaning bitta statusli holati.
+
+</details>
+
+4. GB-9.06 cursor nega vaqt bilan birga `id`ni saqlaydi?
+
+<details>
+<summary>Javob</summary>
+
+Teng `created_at` qiymatlarida `id` tartibni yagonalashtiradi. Chegara va `ORDER BY` bir xil juftlikni ishlatadi.
+
+</details>
+
+## Uy vazifasi
+
+🟢 [Kurs papkasi](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar)dagi [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-10-01-metrikalar/TASK.md): `UnmatchedRoute`ni tugating.
+
+- Mux topmagan har qanday URL uchun aynan `unmatched` qaytsin.
+- Topilgan `GET /products/{id}` shabloni saqlansin; raw path, user ID yoki query parametri labelga kirmasin.
+- Testlarni oʻzgartirmang; admission `503` hisobi va barcha paket testlari oʻtsin.
+
+Avval tez test, keyin butun loyiha. Toʻliq testlar haqiqiy Postgres talab qiladi; oʻz Compose muhitingizni yarating.
+Quyidagi yordamchi fayl kursda yoʻq. `15761` boʻsh boʻlsin; `gb1001-doc-sol` faqat shu mashqniki.
+Yaratilgan konteyner `gb1001-doc-sol-db-1`, volume `gb1001-doc-sol_pgdata` boʻladi.
+
+```bash
+cat > /tmp/gb1001-doc-sol/compose.yaml <<'YAML'
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: bozor
+      POSTGRES_PASSWORD: bozor-lab
+      POSTGRES_DB: bozor
+    ports: ["127.0.0.1:15761:5432"]
+    volumes: ["pgdata:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bozor", "-d", "bozor"]
+      interval: 1s
+      retries: 30
+volumes:
+  pgdata:
+YAML
+docker compose -f /tmp/gb1001-doc-sol/compose.yaml -p gb1001-doc-sol up -d --wait db
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:15761/bozor
+go test ./internal/metrics
+go test ./...
+```
+
+`-f` yordamchi Compose faylini tanlaydi; `-p` nomlarni ajratadi; `--wait` bazaning sogʻlomligini kutadi.
+Go muhiti yuqoridagi `CGO_ENABLED=0`, `GOTOOLCHAIN=go1.27.4` boʻlib qoladi.
+Starterda faqat `TestUnmatchedRouteTask` kutilganidek yiqildi. `solution/` bilan barcha paketlar oʻtdi.
+[Yechimlar](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar/solution)ni avval oʻzingiz ishlagach oching.
+
+<details>
+<summary>Javob</summary>
+
+Yechim `return "unmatched"`: kiruvchi path labelga taʼsir qilmaydi. `Route` topilgan shablonni avvalgidek qaytaradi; `503` hisobiga tegilmaydi.
+
+</details>
+
+```bash
+cd solution && go test ./...
+```
+
+Toʻliq API tekshiruvi uchun nusxaning ildiziga qayting. `goose` oldingi migratsiya darsidan oʻrnatilgan boʻlsin.
+Quyidagi buyruqlar ham faqat oʻzingizning yangi bazangizda ishlasin:
+
+```bash
+cd /tmp/gb1001-doc-sol/course
+export PATH="$HOME/go/bin:$PATH"
+export GOOSE_DRIVER=postgres GOOSE_DBSTRING="$DATABASE_URL" GOOSE_MIGRATION_DIR=migrations
+goose up
+python3 _video/api_smoke.py
+```
+
+Bizning qayta tekshiruv: dastlab xatolar tezligi `0`, products `404` soni `10`, preview jami `80`, admission `503` va Errors `72`.
+Smoke skripti haqiqiy native API, pgx va Postgresdan oʻtadi; products jadvali bu yangi bazada boʻsh.
+U baza yaratmaydi va seed qilmaydi. `/metrics` dalili `_video/evidence/api-metrics.txt`ga yoziladi.
+Tajriba yakunida Postgresni faqat oʻzingizning project nomingiz bilan oʻchiring:
+
+```bash
+docker compose -f /tmp/gb1001-doc-sol/compose.yaml -p gb1001-doc-sol down -v
+```
+
+Keyingi nashr darsi: [GB-10.02 · OpenTelemetry trace](/lab/youtube/gb/gb-10-02), vaqt qaysi boʻgʻinda sarflanganini topish.
+
+## Manbalar
+
+- [Metric types](https://prometheus.io/docs/concepts/metric_types/)
+
+- [Histograms and summaries](https://prometheus.io/docs/practices/histograms/)
+
+- [Exposition formats](https://prometheus.io/docs/instrumenting/exposition_formats/)
+
+- [Metric and label naming](https://prometheus.io/docs/practices/naming/)
+
+- [Instrumentation](https://prometheus.io/docs/practices/instrumentation/)
+
+- [PromQL functions: rate](https://prometheus.io/docs/prometheus/latest/querying/functions/)
+
+- [histogram_quantile](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)
+
+- [HTTP API and TSDB stats](https://prometheus.io/docs/prometheus/latest/querying/api/#tsdb-stats)
+
+- [HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/)
+
+- [client_golang/prometheus](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus)
+
+- [Registry.MustRegister](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus#Registry.MustRegister)
+
+- [promhttp.HandlerFor](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus/promhttp#HandlerFor)
+
+- [net/http ServeMux.Handler](https://pkg.go.dev/net/http#ServeMux.Handler)
+
+- [net/http Request.Pattern](https://pkg.go.dev/net/http#Request)
+
+- [Security model](https://prometheus.io/docs/operating/security/)
+
+- [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat)
+
+- [testing.B.Loop](https://pkg.go.dev/testing#B.Loop)
+
+- [Go 1.27 release notes](https://go.dev/doc/go1.27)
+
+- [Course evidence](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar/_video/evidence)
+
+Natijalar: `go1.27.4 linux/amd64`, 2026-12-03; `CGO_ENABLED=0`, `client_golang v1.25.0`, Postgres `18-alpine`, Prometheus `3.16.0`.
+Prometheus digest: `sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06`.
+Yangi dalillar nusxadagi `_video/evidence`da; videodan olingan qiymatlar yuqorida ochiq iqtibos deb belgilangan.
+
+## Video va kod
+
+▶️ Video tez orada chiqadi. Bu sahifa darsni toʻliq oʻrgatadi, videoni kutish shart emas.
+
+💻 [Kod va uy vazifasi javoblari GitHub'da](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-01-metrikalar)
+
+---
+
+← Oldingi dars: [GB-9.08](/lab/youtube/gb/gb-9-08) · Keyingi dars: [GB-10.02](/lab/youtube/gb/gb-10-02) → · [Barcha darslar](/lab/youtube/gb)
+
+</div>
