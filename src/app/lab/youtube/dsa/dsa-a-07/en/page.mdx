@@ -1,0 +1,1459 @@
+---
+title: "From constraints to an approach: brute force oracle, stress testing and fuzzing"
+date: "2026/12/03"
+description: "Use constraints to choose a target complexity. Check LeetCode 128 solutions with an oracle, stress tests and Go fuzzing."
+tag: "youtube, dsa, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-07/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-07"
+    ru: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-07/ru"
+    en: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-07/en"
+    x-default: "https://www.haywan.uz/lab/youtube/dsa/dsa-a-07"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/dsa/dsa-a-07) · [Русский](/lab/youtube/dsa/dsa-a-07/ru) · **English**  
+Lesson DSA-A.07 · [DSA + LeetCode (Go'da)](/lab/youtube/dsa#dsa-a-07) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-07-longest-consecutive)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+You have 100,000 day numbers. Which solution takes milliseconds, and which takes more than a day? How do you find a bug in the fast solution?
+
+**One idea:** the constraint n and a measured operation cost help you choose a target complexity. A slow, simple solution becomes an **oracle** for checking the fast one.
+
+After this lesson you can:
+
+- estimate an operation budget for LeetCode 128;
+- compare brute force, sorting and a set;
+- find the duplicate-day bug with a stress test and Go fuzzing;
+- keep the failing input as a regression test and solve LeetCode 1679.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| operation budget | an approximate number of operations that fit the time limit | operation budget |
+| stress test | compare a fast solution with an oracle on fixed-seed random inputs | stress test |
+| fuzz test | Go searches for new inputs using code coverage | fuzz test |
+
+## Before you start
+
+- [DSA-A.02 · Two Sum and benchmarks](/lab/youtube/dsa/dsa-a-02/en): oracle, `b.Loop`, `benchstat`, `taskset`, map size hint.
+- [DSA-A.03 · Big O and doubling](/lab/youtube/dsa/dsa-a-03/en): `T(2n)/T(n)`, `bigo`, fixed seeds, `math/rand/v2`, `slices.Clone`, `slices.Sort`.
+- [DSA-A.01 · CPU cache](/lab/youtube/dsa/dsa-a-01/en): sequential and random access costs.
+- [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en): table-driven tests, `t.Run`, `t.Errorf`, `t.Fatalf`.
+- [GB-2.02 · Map](/lab/youtube/gb/gb-2-02/en), [GB-3.04 · Generics](/lab/youtube/gb/gb-3-04/en): sets, `comparable`, parameters of a function type.
+- [GB-1.05 · if](/lab/youtube/gb/gb-1-05/en), [GB-1.06 · for](/lab/youtube/gb/gb-1-06/en), [GB-2.01 · Slices](/lab/youtube/gb/gb-2-01/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en), [GB-2.10 · Bytes and runes](/lab/youtube/gb/gb-2-10/en): conditions, `continue`, `range n`, `[]int`, `*T`, `[]byte`.
+
+[Course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-07-longest-consecutive): `lessons/dsa-a-07-longest-consecutive`. It has its own `go.mod` and packages; run the commands from this folder.
+
+```bash
+export CGO_ENABLED=0 GOTOOLCHAIN=go1.27.4
+go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c
+```
+
+`CGO_ENABLED=0` avoids needing a C compiler; `GOTOOLCHAIN` selects the version. Add `$(go env GOPATH)/bin` to `PATH` for `benchstat`. `taskset -c 4` pins the process to Linux CPU 4. Omit it on another system; timings and ratios can change.
+
+**Measurements:** fresh measurements were captured on 2026-12-03 on an i5-12450H, CPU 4. The machine was busy; initial loadavg was 10.56. Fuzzing ran in a temporary copy of the unchanged code because it writes failure files. Video measurements read from `natija/` are labeled separately: they are not fresh measurements.
+
+**Recall:** why is sequential reading faster than random reading?
+
+**A)** fewer operations · **B)** the prefetcher loads ahead · **C)** the compiler removes the reads.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The prefetcher can fetch upcoming cache lines. The operation count does not decrease (A); the reads were not removed in this experiment (C).
+
+</details>
+
+## The problem: consecutive days
+
+We restate [LeetCode 128](https://leetcode.com/problems/longest-consecutive-sequence/) in our own words. `nums` contains sale-day numbers, unordered and with repeats. How long is the longest uninterrupted chain of sale days?
+
+`[5 1 9 3 2 4 9]` → 5: 1, 2, 3, 4, 5. An empty slice → 0. `[-2 -1 0 10]` → 3.
+
+The original limits are 0 ≤ n ≤ 10⁵ and −10⁹ ≤ `nums[i]` ≤ 10⁹; O(n) time is required. Within these limits, `x±1` fits in `int`. The oracle assumes this domain too.
+
+```go
+func longestConsecutive(nums []int) int
+```
+
+This is a signature without a body: `nums []int` is the input, `int` the result. The complete implementation comes later.
+
+## Operation budget: measure first
+
+Inspecting every pair takes n(n−1)/2 ≈ 5·10⁹ operations. To estimate time, `BenchmarkAmal` searches for −1 among a million zeros.
+
+```go
+func BenchmarkAmal(b *testing.B) {
+	nums := make([]int, 1_000_000)
+	for b.Loop() {
+		_ = slices.Contains(nums, -1)
+	}
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1 | `BenchmarkAmal(b *testing.B)` | the benchmark signature from DSA-A.02; `amal` means “operation” |
+| 2 | `make([]int, 1_000_000)` | a million zeros, before timing starts |
+| 3 | `b.Loop()` | times only the repeated work |
+| 4 | `slices.Contains(nums, -1)` | −1 is absent: a million comparisons per call |
+| 4 | `_ =` | accepts the unwanted result; otherwise `go vet` reports it |
+| 5–6 | `}` | close the loop and function |
+
+`Contains` performs a linear search. Predict: **A)** 1 · **B)** 1,000 · **C)** 1,000,000 comparisons?
+
+<details>
+<summary>Answer</summary>
+
+**C.** −1 is never found, so every element is inspected. A and B assume an early match.
+
+</details>
+
+```console
+$ taskset -c 4 go test -run '^$' -bench Amal .
+goos: linux
+goarch: amd64
+pkg: dsa
+cpu: 12th Gen Intel(R) Core(TM) i5-12450H
+BenchmarkAmal 	    2750	    484932 ns/op
+PASS
+ok  	dsa	1.338s
+```
+
+`-run '^$'` skips ordinary tests; `-bench Amal` selects the benchmark. `ns/op` measures the whole search: 484932 / 10⁶ ≈ **0.485 ns/comparison**.
+
+| Source | One comparison |
+|---|---|
+| video, one stored run: 425270 ns/op | 0.425 ns |
+| video, median of 10 runs without rendering | 0.353 ns |
+| video, median of 10 runs with rendering | 0.579 ns |
+| fresh run, 2026-12-03 | 0.485 ns |
+
+At the fresh rate, 5·10⁹ comparisons ≈ 2.42 s. This is an average comparison cost in a sequential loop, not the cost of every operation.
+
+`JADVAL.md` uses ~10⁸ “average” operations/s for a rough one-second budget. It adapts [Laaksonen §2.3](https://cses.fi/book/book.pdf); it is not a strict boundary.
+
+| n up to | Candidate complexity | Approach |
+|---|---|---|
+| 10 | O(n!) | try orderings |
+| 20 | O(2ⁿ) | subsets |
+| 500 | O(n³) | three nested loops |
+| 5,000 | O(n²) | two nested loops |
+| 10⁵ … 10⁶ | O(n log n) | sorting |
+| 10⁶ … 10⁸ | O(n) | one pass |
+
+At n = 10⁵, n log₂ n ≈ 1.66·10⁶. But a sorting step is more than one comparison. Dividing the video's 8.044 ms by this count gives ≈ 4.84 ns. For the set, 6.261 ms / (3n) ≈ 20.9 ns is a rough estimate from the whole function's cost. It is not an isolated map-operation measurement.
+
+Target O(n log n) or O(n); the original O(n) requirement calls for the set. n alone cannot guarantee a time: the time limit, operation type and machine matter.
+
+## Brute force first: the oracle
+
+```go
+func longestBrute(nums []int) int {
+	best := 0
+	for _, x := range nums {
+		run := 1
+		for slices.Contains(nums, x+run) {
+			run++
+		}
+		best = max(best, run)
+	}
+	return best
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–2 | signature, `best := 0` | stores the longest length; stays 0 for empty input |
+| 3–4 | `range nums`, `run := 1` | starts at each `x`; `_` discards the index |
+| 5–7 | `for slices.Contains(nums, x+run)` | advances `run++` while the next day exists; condition-only `for` is from GB-1.06 |
+| 8 | `max(best, run)` | takes the larger value; `max` is built in since Go 1.21 |
+| 9–11 | closing braces, `return best` | returns the answer after the outer loop |
+
+At `x=1`, it finds 2, 3, 4, 5; 6 is absent: `run=5`. At `x=9`, 10 is absent: `run=1`. Trying each start cannot miss the longest sequence.
+
+**Predict:** how does time grow when n doubles on input with one long sequence?
+
+**A)** ≈ 2 · **B)** ≈ 4 · **C)** ≈ 8 times.
+
+<details>
+<summary>Answer</summary>
+
+**C.** `Contains` hides a third loop: O(n³). B counts only the two visible loops; A assumes linear work.
+
+</details>
+
+`main.go` shuffles days 0 … n−1 with a fixed seed. `bigo` benchmarks each size separately; input generation is excluded from timing.
+
+```console
+$ taskset -c 4 go run . brute 32
+       n         ms  nisbat
+      32      0.007       -
+      64      0.055    7.41
+     128      0.385    6.99
+     256      2.545    6.62
+     512     18.081    7.11
+    1024    129.378    7.16
+    2048   1052.877    8.14
+```
+
+Fresh ratios are 6.62–8.14; the video showed 6.39–8.35. Small n and machine load affect the ratios. The pattern is consistent with cubic growth.
+
+The counted comparisons for the shuffled input are ≈ n³/4. At n = 10⁵ that is ≈ 2.5·10¹⁴: 24–40 hours at the video's rate; ≈ 33.7 hours at the fresh 0.485 ns rate. **This is extrapolation: brute force was not run at 100,000.**
+
+## Sorting: examples pass, but a bug remains
+
+Sort a copy: `Clone` preserves the caller’s slice values. The complete file below deliberately contains a bug in `longestSort`.
+
+```go filename="_video/xato/longest.go" showLineNumbers
+// Videodagi xatoli holat (DSA-A.07): longestSort takror kunlarni hisobga olmaydi.
+// Qoʻlda yozilgan misollar oʻtadi, stress test va fuzz esa xatoni topadi:
+//
+//	go test -run Misollar ./_video/xato     # ok
+//	go test -run Stress ./_video/xato       # FAIL: seed 1, …
+//	go test -fuzz=FuzzLongest -fuzztime=60s ./_video/xato
+//
+// Tuzatilgan versiya: papka ildizidagi longest.go.
+package main
+
+import "slices"
+
+func longestBrute(nums []int) int {
+	best := 0
+	for _, x := range nums {
+		run := 1
+		for slices.Contains(nums, x+run) {
+			run++
+		}
+		best = max(best, run)
+	}
+	return best
+}
+
+// XATO: s[i] == s[i-1] (takror kun) ham «zanjir uzildi» deb hisoblanadi.
+func longestSort(nums []int) int {
+	s := slices.Clone(nums)
+	slices.Sort(s)
+	best, run := 0, 0
+	for i := range s {
+		if i == 0 || s[i] != s[i-1]+1 {
+			run = 0
+		}
+		run++
+		best = max(best, run)
+	}
+	return best
+}
+
+func main() {}
+```
+
+New lines:
+
+| Line | Code | What it does |
+|---|---|---|
+| 9–11 | `package main`, `import "slices"` | a separate testable package and its import |
+| 27–29 | `Clone`, `Sort`, `best, run` | a copy, ascending order, longest and current lengths |
+| 30–33 | `i == 0 \|\| s[i] != s[i-1]+1` | resets `run` at the first or a nonadjacent value; short-circuit `\|\|` prevents reading `s[-1]` at the first element |
+| 34–38 | `run++`, `max`, `return` | adds the current day and returns the longest length |
+| 40 | `main` | an empty entry point for the demo |
+
+For `[1 2 3 4 5 9 9]`, `best=5`; the repeated 9 does not spoil the answer. Tests cover empty input, one day, negative days and this example.
+
+**Predict:** **A)** all examples pass · **B)** empty input fails · **C)** negative days fail?
+
+<details>
+<summary>Answer</summary>
+
+**A.** These examples do not put a duplicate inside the longest sequence. The code handles B and C correctly.
+
+</details>
+
+```console
+$ go test -run Misollar ./_video/xato
+ok  	dsa/_video/xato	0.002s
+```
+
+## Stress testing: generator and oracle
+
+Generate inputs you did not write by hand and compare the fast answer with the oracle: a **stress test**. `stress/` is a separate package reused in later lessons.
+
+```go filename="stress/stress.go" showLineNumbers
+// Package stress tez yechimni sekin, lekin toʻgʻri yechim (oracle) bilan qatʼiy seed'li tasodifiy
+// kirishlarda solishtiradi (stress test). DSA-A.07 da yozilgan; keyingi DSA darslari bu papkani
+// oʻz papkasiga koʻchiradi (har dars papkasi mustaqil).
+//
+// Qoidalar (DSA-A.07):
+//   - oracle tez yechim bilan kod boʻlishmasin: umumiy xato boʻlsa, ikkalasi bir xil notoʻgʻri javob beradi;
+//   - qiymatlar oraligʻini kichik oling (masalan 0 … 10): takror va qoʻshni qiymatlar tez-tez chiqadi,
+//     chekka holatlar shunda uchraydi;
+//   - seed qatʼiy: yiqilgan urinish ertaga ham aynan shu kirish bilan yiqiladi.
+package stress
+
+import (
+	"math/rand/v2"
+	"testing"
+)
+
+// Check gen bilan runs ta tasodifiy kirish yasaydi va har birida fast va oracle javobini solishtiradi.
+// Birinchi farqda test toʻxtaydi; xabarda seed, urinish raqami va kirish bor.
+// Eslatma: fast kirishni oʻzgartirsa (masalan, joyida saralasa), oracle oʻzgargan kirishni oladi va
+// xabarda ham oʻzgargan kirish chiqadi; slice'ni oʻzgartiradigan yechimni slices.Clone bilan oʻrang.
+func Check[In any, Out comparable](t *testing.T, seed uint64, runs int,
+	gen func(*rand.Rand) In, fast, oracle func(In) Out) {
+	t.Helper()
+	r := rand.New(rand.NewPCG(seed, seed))
+	for i := range runs {
+		in := gen(r)
+		if got, want := fast(in), oracle(in); got != want {
+			t.Fatalf("seed %d, %d-urinish: kirish %v: javob %v, oracle %v", seed, i+1, in, got, want)
+		}
+	}
+}
+
+// Ints n ta butun son qaytaradi, har biri lo … hi oraligʻida (ikkalasi ham kiradi).
+func Ints(r *rand.Rand, n, lo, hi int) []int {
+	s := make([]int, n)
+	for i := range s {
+		s[i] = lo + r.IntN(hi-lo+1)
+	}
+	return s
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–20 | comments, package, imports | independent oracle; small range; fixed seed; `math/rand/v2` and `testing` |
+| 21–22 | `Check[In any, Out comparable]` | `In` is the input, `Out` the result; `comparable` permits `!=`; `gen`, `fast`, `oracle` are function parameters |
+| 23 | `t.Helper()` | reports the calling test's line instead of a line inside the helper |
+| 24 | `rand.NewPCG(seed, seed)` | the same seed and generator calls produce the same inputs |
+| 25–30 | `gen`, `got != want`, `Fatalf` | creates each input; on a mismatch, reports seed, attempt, input and answers, then stops |
+| 34–40 | `Ints` | `n` numbers; `lo + IntN(hi-lo+1)` includes both endpoints |
+
+If `fast` changes its input, the oracle sees the modified data. Our sort makes a copy; wrap other functions in `Clone` when needed too.
+
+Here is the buggy version's test file. Focus on `TestStress` for now; the next section explains the fuzzing part.
+
+```go
+func TestStress(t *testing.T) {
+	for _, hi := range []int{10, 1_000_000_000} {
+		gen := func(r *rand.Rand) []int {
+			return stress.Ints(r, r.IntN(12), 0, hi)
+		}
+		t.Run(fmt.Sprint(hi), func(t *testing.T) {
+			stress.Check(t, 1, 1000, gen, longestSort, longestBrute)
+		})
+	}
+}
+```
+
+`hi` is the upper bound. `r.IntN(12)` chooses 0 … 11 days; values are 0 … `hi`. `fmt.Sprint(hi)` creates the subtest name. `Check` makes 1,000 attempts with seed 1.
+
+**Predict:** which subtest finds the bug? **A)** both · **B)** only `10` · **C)** only `1000000000`.
+
+<details>
+<summary>Answer</summary>
+
+**B** for this seed. Small ranges frequently produce duplicates and adjacent values. Large ranges make them rare; more possible values do not guarantee A or C.
+
+</details>
+
+```console
+$ go test -v -run Stress ./_video/xato
+=== RUN   TestStress
+=== RUN   TestStress/10
+    longest_test.go:35: seed 1, 23-urinish: kirish [4 5 1 5 1 1 10 6 10 6 8]: javob 2, oracle 3
+=== RUN   TestStress/1000000000
+--- FAIL: TestStress (0.00s)
+    --- FAIL: TestStress/10 (0.00s)
+    --- PASS: TestStress/1000000000 (0.00s)
+FAIL
+FAIL	dsa/_video/xato	0.003s
+FAIL
+```
+
+`longest_test.go:35` is the call to `Check`, because of `t.Helper()`. `23-urinish` means “attempt 23”, `kirish` means “input”, and `javob` means the fast “answer”. The result matches the video: 2 versus oracle 3.
+
+The sorted input contains `[4 5 5 6]`:
+
+| Day | Buggy `run` | Fixed `run` |
+|---|---|---|
+| 4 | 1 | 1 |
+| 5 | 2 | 2 |
+| 5 | 1: break | 2: skip duplicate |
+| 6 | 2 | 3 |
+
+A duplicate neither extends nor breaks the sequence. Fix it by adding this condition at the start of the main `longest.go` loop:
+
+```go
+if i > 0 && s[i] == s[i-1] {
+	continue // takror kun: zanjir uzilmaydi va uzaymaydi
+}
+```
+
+`&&` checks `i>0` before reading the previous element. `continue` advances to the next iteration. The complete fixed file is in the set section.
+
+## Fuzzing: Go searches for inputs
+
+In a stress test you choose the generator. A **fuzz test** mutates seed inputs and keeps inputs that reach new code paths. Information about executed code is **coverage**.
+
+`FuzzLongest` takes `*testing.F`. `f.Add` adds an input to the seed corpus; `f.Fuzz` invokes the check for each input. Here is the complete file, including the stress test already discussed:
+
+```go filename="_video/xato/longest_test.go" showLineNumbers
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"testing"
+
+	"dsa/stress"
+)
+
+var misollar = []struct {
+	nums []int
+	want int
+}{
+	{[]int{5, 1, 9, 3, 2, 4, 9}, 5}, // 1 2 3 4 5
+	{[]int{}, 0},
+	{[]int{7}, 1},
+	{[]int{-2, -1, 0, 10}, 3}, // manfiy kunlar ham son
+}
+
+func TestMisollar(t *testing.T) {
+	for _, m := range misollar {
+		if got := longestSort(m.nums); got != m.want {
+			t.Errorf("longestSort(%v) = %d, %d kutilgan", m.nums, got, m.want)
+		}
+	}
+}
+
+func TestStress(t *testing.T) {
+	for _, hi := range []int{10, 1_000_000_000} {
+		gen := func(r *rand.Rand) []int {
+			return stress.Ints(r, r.IntN(12), 0, hi)
+		}
+		t.Run(fmt.Sprint(hi), func(t *testing.T) {
+			stress.Check(t, 1, 1000, gen, longestSort, longestBrute)
+		})
+	}
+}
+
+func FuzzLongest(f *testing.F) {
+	f.Add([]byte{5, 1, 9, 3, 2, 4, 9})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		nums := kunlar(data)
+		if got, want := longestSort(nums), longestBrute(nums); got != want {
+			t.Errorf("kirish %v: javob %d, oracle %d", nums, got, want)
+		}
+	})
+}
+
+// kunlar: har bayt bitta kun, 0 … 255; koʻpi bilan 32 kun (oracle O(n³), fuzz target tez boʻlsin).
+func kunlar(data []byte) []int {
+	data = data[:min(len(data), 32)]
+	nums := make([]int, len(data))
+	for i, b := range data {
+		nums[i] = int(b)
+	}
+	return nums
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–9 | package and imports | `fmt`, the generator, testing and local `dsa/stress` |
+| 11–19 | `misollar` | “examples”: a table of inputs and expected answers |
+| 21–27 | `TestMisollar` | checks each row; `%v` prints a value, `%d` an integer |
+| 29–38 | `TestStress` | the two ranges and generator from the previous section |
+| 40–41 | `FuzzLongest`, `f.Add` | seed input: the example's days |
+| 42–48 | `f.Fuzz`, `got != want` | compares each new input with the oracle; `t.Errorf` reports a mismatch |
+| 51–59 | `kunlar` | “days”: takes up to 32 bytes with `min`, converts each to `int` |
+
+`min` takes the smaller value, the counterpart to `max`. Each byte is 0 … 255: this fuzz target does not cover negative days. A separate test has a negative example. The 32-day cap keeps the O(n³) oracle fast.
+
+Fuzz arguments support `[]byte`, `string`, `bool` and the numeric types listed in the documentation. `[]int` is unsupported.
+
+**Predict:** what does the passing example mean? **A)** the fuzzer cannot find other inputs · **B)** a new input may expose a bug · **C)** failure is guaranteed at exactly 0.01 s.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The fuzzer is not limited to the example (A is wrong). Mutations are random; timing, input and filename are not guaranteed (C is wrong).
+
+</details>
+
+The following run used a temporary copy. `GOCACHE=$(mktemp -d)` creates an empty cache. `-run FuzzLongest` skips the failing `TestStress`; `-fuzz` selects the target; `-fuzztime 60s` sets the search budget. Compilation and minimization can make total time longer.
+
+```console
+$ GOCACHE=$(mktemp -d) taskset -c 4 go test -run FuzzLongest -fuzz FuzzLongest -fuzztime 60s ./_video/xato
+fuzz: elapsed: 0s, gathering baseline coverage: 0/1 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 1/1 completed, now fuzzing with 1 workers
+fuzz: elapsed: 0s, execs: 1619 (40093/sec), new interesting: 10 (total: 11)
+--- FAIL: FuzzLongest (0.04s)
+    --- FAIL: FuzzLongest (0.00s)
+        longest_test.go:45: kirish [50 32 50 32 48 48 48 48 32 49 32 49 48 48]: javob 2, oracle 3
+    
+    Failing input written to testdata/fuzz/FuzzLongest/aa4833a49a657c91
+    To re-run:
+    go test -run=FuzzLongest/aa4833a49a657c91
+FAIL
+exit status 1
+FAIL	dsa/_video/xato	0.043s
+```
+
+`elapsed` is elapsed time; `baseline coverage 1/1` means one seed input was executed. `1 workers` means one worker (`taskset` and default `GOMAXPROCS`). `execs` counts executions; `new interesting` counts new coverage inputs.
+
+The fresh run found a different input in 0.04 s. The video showed 0.01 s and `[5 4 3 4]`; these are **quoted video results**, not fresh results. The video's `minimizing 55-byte` refers to the serialized corpus file size, not 55 days. The fuzzer tries to reduce the input; it does not guarantee the smallest one.
+
+The video's failure file is saved in the main folder:
+
+```console
+$ cat testdata/fuzz/FuzzLongest/38b458c678c40a0b
+go test fuzz v1
+[]byte("\x05\x04\x03\x04")
+```
+
+`go test fuzz v1` is the format version. `\x05` is hexadecimal byte 5. The input is `[5 4 3 4]`. When ordinary tests execute, this file is checked as a seed: a **regression test** catches the bug returning. `go test` can also reuse a cached successful result; `-count=1` forces a fresh run.
+
+```console
+$ go test -count=1 -run FuzzLongest .
+ok  	dsa	0.002s
+```
+
+## Set: start only at sequence beginnings
+
+Go has no built-in set type. `map[int]bool` stores whether a day exists; a repeated key does not create another entry. If `x-1` exists, `x` is not a sequence start. Walk forward only from starts. The complete fixed file contains all three solutions:
+
+```go filename="longest.go" showLineNumbers
+package main
+
+import "slices"
+
+// LeetCode 128 · Longest Consecutive Sequence (bizning soʻzlarimiz: README.md).
+// nums — mahsulot sotilgan kunlar raqamlari, tartibsiz, takrorlar bilan.
+// Javob: ketma-ket kunlarning eng uzun zanjiri uzunligi.
+// Qiymatlar asl masaladagidek −10⁹ … 10⁹: x+1 va x−1 int'da toʻlib ketmaydi (math.MaxInt atrofida esa
+// uchala yechim ham notoʻgʻri boʻladi — oracle ham, shuning uchun bu chegara shartda aytilgan).
+
+// longestBrute — oracle: har x uchun x+1, x+2, … ni slice'da topguncha yoki oxirigacha qidiradi.
+// Toʻgʻriligi koʻrinib turadi; tezligi esa yomon: eng yomon holatda O(n³).
+func longestBrute(nums []int) int {
+	best := 0
+	for _, x := range nums {
+		run := 1
+		for slices.Contains(nums, x+run) {
+			run++
+		}
+		best = max(best, run)
+	}
+	return best
+}
+
+// longestSort — O(n log n): nusxani saralaymiz, keyin bir marta yuramiz.
+func longestSort(nums []int) int {
+	s := slices.Clone(nums)
+	slices.Sort(s)
+	best, run := 0, 0
+	for i := range s {
+		if i > 0 && s[i] == s[i-1] {
+			continue // takror kun: zanjir uzilmaydi va uzaymaydi
+		}
+		if i == 0 || s[i] != s[i-1]+1 {
+			run = 0 // yangi zanjir boshlanadi
+		}
+		run++
+		best = max(best, run)
+	}
+	return best
+}
+
+// longestConsecutive — O(n): kunlarni set'ga (map[int]bool) yozamiz va faqat zanjir boshidan yuramiz.
+// Har kun koʻpi bilan ikki marta tekshiriladi: bir marta «boshimi?», bir marta zanjir ichida.
+func longestConsecutive(nums []int) int {
+	set := make(map[int]bool, len(nums))
+	for _, x := range nums {
+		set[x] = true
+	}
+	best := 0
+	for x := range set {
+		if set[x-1] {
+			continue
+		}
+		run := 1
+		for set[x+run] {
+			run++
+		}
+		best = max(best, run)
+	}
+	return best
+}
+```
+
+New lines:
+
+| Line | Code | What it does |
+|---|---|---|
+| 31–33 | `continue` for duplicates | the earlier fix |
+| 46–49 | `make(map[int]bool, len(nums))`, `set[x]=true` | size hint and inserting days; the hint is not the actual key count |
+| 50–54 | `best`, `range set`, `set[x-1]` | visits keys; skips a day when its predecessor exists |
+| 55–58 | `run`, `for set[x+run]` | a missing key gives `false`; extends only from a start |
+| 59–62 | `max`, `return` | returns the maximum |
+
+| `x` | Does its predecessor exist? | Work |
+|---|---|---|
+| 1 | no 0 | 2, 3, 4, 5 exist; no 6 → 5 |
+| 2, 3, 4, 5 | yes | skip |
+| 9 | no 8 | no 10 → 1 |
+
+The table uses a logical order; map iteration order is not guaranteed. Let m be the number of distinct days. There are m start checks; successful and final unsuccessful inner-loop lookups together also total m. That is 2m lookups and n inserts: map operations take expected O(1), so the solution takes **expected O(n)**. Nested loops do not imply O(n²) here.
+
+**Predict:** with the fixed code, do examples, both stress ranges and the saved fuzz input **A)** pass · **B)** fail only in the small range · **C)** fail on the duplicate file?
+
+<details>
+<summary>Answer</summary>
+
+**A.** Duplicates are skipped; the set is also checked against the oracle. B and C described the old bug.
+
+</details>
+
+```console
+$ go test -count=1 -v -run 'TestStress|FuzzLongest' .
+=== RUN   TestStress
+=== RUN   TestStress/10
+=== RUN   TestStress/1000000000
+--- PASS: TestStress (0.00s)
+    --- PASS: TestStress/10 (0.00s)
+    --- PASS: TestStress/1000000000 (0.00s)
+=== RUN   FuzzLongest
+=== RUN   FuzzLongest/seed#0
+=== RUN   FuzzLongest/38b458c678c40a0b
+--- PASS: FuzzLongest (0.00s)
+    --- PASS: FuzzLongest/seed#0 (0.00s)
+    --- PASS: FuzzLongest/38b458c678c40a0b (0.00s)
+PASS
+ok  	dsa	0.005s
+```
+
+The main `longest_test.go` checks sorting and the set: stress seeds 1 and 2, and both implementations against the oracle in fuzzing. Now run 30 s of active fuzzing in the temporary copy:
+
+```console
+$ taskset -c 4 go test -run FuzzLongest -fuzz FuzzLongest -fuzztime 30s .
+fuzz: elapsed: 0s, gathering baseline coverage: 0/85 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 85/85 completed, now fuzzing with 1 workers
+fuzz: elapsed: 3s, execs: 82980 (27651/sec), new interesting: 1 (total: 86)
+fuzz: elapsed: 6s, execs: 162323 (26456/sec), new interesting: 2 (total: 87)
+fuzz: elapsed: 9s, execs: 250113 (29261/sec), new interesting: 2 (total: 87)
+fuzz: elapsed: 12s, execs: 335895 (28595/sec), new interesting: 2 (total: 87)
+fuzz: elapsed: 15s, execs: 425891 (29993/sec), new interesting: 2 (total: 87)
+fuzz: elapsed: 18s, execs: 516418 (30179/sec), new interesting: 2 (total: 87)
+fuzz: elapsed: 21s, execs: 601393 (28325/sec), new interesting: 2 (total: 87)
+fuzz: elapsed: 24s, execs: 690416 (29680/sec), new interesting: 2 (total: 87)
+fuzz: elapsed: 27s, execs: 775775 (28453/sec), new interesting: 2 (total: 87)
+fuzz: elapsed: 30s, execs: 858790 (27666/sec), new interesting: 2 (total: 87)
+fuzz: elapsed: 30s, execs: 858790 (0/sec), new interesting: 2 (total: 87)
+PASS
+ok  	dsa	30.046s
+```
+
+Fresh run: **858,790** executions, `PASS`; the README's stored run: **1,157,797**. `baseline 85/85` includes cached inputs, not just the two seeds from `f.Add` and `testdata`. No bug was found in 30 s; this is not a proof for all inputs.
+
+## Is O(n) always faster?
+
+**Predict:** at n = 100,000, **A)** the set always wins · **B)** sorting always wins · **C)** it depends on the machine and operation costs?
+
+<details>
+<summary>Answer</summary>
+
+**C.** Big O describes growth. Constants, memory and load also affect actual time; neither A nor B is guaranteed.
+
+</details>
+
+```go filename="bench_test.go" showLineNumbers
+package main
+
+import (
+	"slices"
+	"testing"
+)
+
+// Bu benchmark'lar vazifa tekshiruviga kirmaydi va hech qachon yiqilmaydi.
+// natija/*.txt natija/olchov.sh'dan: 10 aylanish, har birida -count 1, boshqa oʻlchovlar bilan
+// navbatma-navbat (mashina band boʻlganda shovqin hamma versiyaga teng tushsin).
+
+// Bitta «amal» narxi shu mashinada: slices.Contains ichidagi bitta solishtirish.
+// Million nol ichidan -1 qidiriladi: topilmaydi, demak har chaqiruv aynan 1 000 000 solishtirish.
+// ns/op ÷ 1 000 000 = bitta solishtirish, nanosekund.
+//
+//	go test -run '^$' -bench Amal .
+func BenchmarkAmal(b *testing.B) {
+	nums := make([]int, 1_000_000)
+	for b.Loop() {
+		_ = slices.Contains(nums, -1)
+	}
+}
+
+// Asl masaladagi eng katta n = 100 000 (LeetCode 128), bitta uzun zanjir.
+// brute bu yerda yoʻq: n³/4 ≈ 2,5·10¹⁴ solishtirish (README «Oʻlchovlar»).
+//
+//	go test -run '^$' -bench Longest -count 10 . > natija/longest.txt
+//	benchstat -col /impl natija/longest.txt
+//
+// Darsdagi fayllar: natija/longest-tinch.txt (render yoʻq) va natija/longest-render.txt (render paytida),
+// ikkalasi ham natija/olchov.sh'dan.
+func BenchmarkLongest(b *testing.B) {
+	nums := shuffledDays(100_000)
+	for _, name := range []string{"sort", "set"} {
+		f := versions[name]
+		b.Run("impl="+name, func(b *testing.B) {
+			for b.Loop() {
+				f(nums)
+			}
+		})
+	}
+}
+```
+
+New lines: 32–33 prepare input with n = 100,000; 34–35 get the function from `versions`. Line 36 adds `impl=sort` or `impl=set` with `b.Run`. Lines 37–39 time only the solution. `versions` and the doubling input are in `main.go`, shown completely in the optional section below.
+
+Reanalyze the video's stored files. **These are not fresh benchmarks.**
+
+```console
+$ benchstat -col /impl natija/longest-tinch.txt
+goos: linux
+goarch: amd64
+pkg: dsa
+cpu: 12th Gen Intel(R) Core(TM) i5-12450H
+        │    sort     │                 set                 │
+        │   sec/op    │   sec/op     vs base                │
+Longest   8.044m ± 7%   6.261m ± 8%  -22.16% (p=0.000 n=10)
+
+        │     sort     │                  set                   │
+        │     B/op     │     B/op       vs base                 │
+Longest   784.0Ki ± 0%   2309.1Ki ± 0%  +194.53% (p=0.000 n=10)
+
+        │    sort    │                   set                   │
+        │ allocs/op  │  allocs/op    vs base                   │
+Longest   1.000 ± 0%   257.000 ± 0%  +25600.00% (p=0.000 n=10)
+```
+
+```console
+$ benchstat -col /impl natija/longest-render.txt
+goos: linux
+goarch: amd64
+pkg: dsa
+cpu: 12th Gen Intel(R) Core(TM) i5-12450H
+        │     sort     │                 set                  │
+        │    sec/op    │    sec/op     vs base                │
+Longest   10.44m ± 15%   11.84m ± 17%  +13.37% (p=0.023 n=10)
+
+        │     sort     │                  set                   │
+        │     B/op     │     B/op       vs base                 │
+Longest   784.0Ki ± 0%   2309.1Ki ± 0%  +194.53% (p=0.000 n=10)
+
+        │    sort    │                   set                   │
+        │ allocs/op  │  allocs/op    vs base                   │
+Longest   1.000 ± 0%   257.000 ± 0%  +25600.00% (p=0.000 n=10)
+```
+
+`sec/op` is time per call; `m` means milli: 8.044m = 8.044 ms. `B/op` is bytes per call, `allocs/op` counts allocations. `±` is the median's 95% confidence interval, not the sample spread. `p` is a statistical assessment under the null hypothesis, not “the probability the difference is random”. `p=0.000` is rounded, not exactly zero ([benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat)).
+
+| Video condition | Sort | Set | Set difference |
+|---|---|---|---|
+| no rendering | 8.044 ms | 6.261 ms | −22.16% |
+| rendering | 10.44 ms | 11.84 ms | +13.37% |
+
+The set allocates 2309 KiB in 257 allocations; sorting allocates 784 KiB in 1 allocation. The set was slower in each of the 10 paired rendering measurements. The cause was not isolated: shared L3, memory access and allocation costs are possible factors. The pinned CPUs also differed (rendering: 4; no rendering: 6). These files do not separately prove a causal rendering effect.
+
+Fresh measurement: the full output of the following command was saved as `bench.txt`. `-benchmem` adds memory metrics; `-count 10` supplies 10 samples per benchmark.
+
+```console
+$ taskset -c 4 go test -run '^$' -bench Longest -benchmem -count 10 .
+goos: linux
+goarch: amd64
+pkg: dsa
+cpu: 12th Gen Intel(R) Core(TM) i5-12450H
+BenchmarkLongest/impl=sort         	     129	   9190036 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=sort         	     134	   8895829 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=sort         	     138	   9228848 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=sort         	     122	   9733356 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=sort         	     127	   9346173 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=sort         	     134	   8962543 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=sort         	     130	   9055328 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=sort         	     136	   8790570 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=sort         	     128	   9340395 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=sort         	     135	   8728250 ns/op	  802816 B/op	       1 allocs/op
+BenchmarkLongest/impl=set          	     135	   8672397 ns/op	 2364544 B/op	     257 allocs/op
+BenchmarkLongest/impl=set          	     130	   9147760 ns/op	 2364544 B/op	     257 allocs/op
+BenchmarkLongest/impl=set          	     138	   8812736 ns/op	 2364544 B/op	     257 allocs/op
+BenchmarkLongest/impl=set          	     118	  10163839 ns/op	 2364544 B/op	     257 allocs/op
+BenchmarkLongest/impl=set          	     129	   8784917 ns/op	 2364544 B/op	     257 allocs/op
+BenchmarkLongest/impl=set          	     132	   9067658 ns/op	 2364544 B/op	     257 allocs/op
+BenchmarkLongest/impl=set          	     129	   9109037 ns/op	 2364544 B/op	     257 allocs/op
+BenchmarkLongest/impl=set          	     130	   8646285 ns/op	 2364845 B/op	     257 allocs/op
+BenchmarkLongest/impl=set          	     129	   9355352 ns/op	 2364544 B/op	     257 allocs/op
+BenchmarkLongest/impl=set          	     122	   9633104 ns/op	 2364865 B/op	     257 allocs/op
+PASS
+ok  	dsa	23.774s
+```
+
+```console
+$ benchstat -col /impl bench.txt
+goos: linux
+goarch: amd64
+pkg: dsa
+cpu: 12th Gen Intel(R) Core(TM) i5-12450H
+        │    sort     │              set              │
+        │   sec/op    │   sec/op     vs base          │
+Longest   9.123m ± 4%   9.088m ± 6%  ~ (p=0.796 n=10)
+
+        │     sort     │                  set                   │
+        │     B/op     │     B/op       vs base                 │
+Longest   784.0Ki ± 0%   2309.1Ki ± 0%  +194.53% (p=0.000 n=10)
+
+        │    sort    │                   set                   │
+        │ allocs/op  │  allocs/op    vs base                   │
+Longest   1.000 ± 0%   257.000 ± 0%  +25600.00% (p=0.000 n=10)
+```
+
+Fresh run: **9.123 ms and 9.088 ms**, `~`: no significant difference was found. The two stored conditions and the fresh run do not guarantee one winner.
+
+Order matters: plain `-count 10` measured sort 10 times, then set 10 times. The video's `natija/olchov.sh` used `-count 1` in 10 outer rounds: sort, then set in each round. The script supplies interleaving; this still does not remove every load effect.
+
+Below are stored medians for larger n. `median.sh` does not measure time again; it processes `doubling-tinch.txt`.
+
+```console
+$ OUT=-tinch bash natija/median.sh
+brute       32      0.006      0.006      0.007      -
+brute       64      0.041      0.039      0.043   6.83
+brute      128      0.325      0.307      0.332   7.91
+brute      256      2.079      1.877      2.152   6.41
+brute      512     13.088     11.976     13.992   6.30
+brute     1024     98.933     96.725    100.110   7.56
+brute     2048    750.110    717.848    776.719   7.58
+set      16384      0.831      0.815      0.848      -
+set      32768      2.078      1.950      2.156   2.50
+set      65536      3.647      3.594      3.722   1.76
+set     131072     10.317      9.884     11.680   2.83
+set     262144     29.428     28.522     31.807   2.85
+set     524288     75.179     71.597     78.845   2.55
+set    1048576    169.538    167.957    176.083   2.26
+sort     16384      1.052      1.005      1.074      -
+sort     32768      2.239      2.103      2.345   2.13
+sort     65536      4.824      4.541      4.961   2.16
+sort    131072      9.938      9.766     10.866   2.06
+sort    262144     21.873     21.007     22.747   2.20
+sort    524288     47.172     44.481     48.420   2.16
+sort   1048576     97.105     93.078    104.823   2.06
+```
+
+Columns: implementation, n, median ms, first quartile, third quartile, ratio to the previous n. Brute: 6.30–7.91; sort: 2.06–2.20; set: 1.76–2.85. The set is not above 2 at every point. At one million, sort took 97.105 ms, set 169.538 ms.
+
+A fresh single sweep (not medians of 10 runs), using the same inputs:
+
+```console
+$ taskset -c 4 go run . sort 16384
+       n         ms  nisbat
+   16384      1.183       -
+   32768      2.614    2.21
+   65536      5.487    2.10
+  131072     11.736    2.14
+  262144     25.346    2.16
+  524288     54.162    2.14
+ 1048576    112.864    2.08
+```
+
+```console
+$ taskset -c 4 go run . set 16384
+       n         ms  nisbat
+   16384      1.227       -
+   32768      3.052    2.49
+   65536      5.330    1.75
+  131072     20.453    3.84
+  262144     49.061    2.40
+  524288    103.466    2.11
+ 1048576    231.930    2.24
+```
+
+At one million, fresh sort took 112.864 ms, set 231.930 ms; set ratios ranged from 1.75 to 3.84. Cache capacity is a possible explanation, but this run does not isolate it. Big O remains the same while per-element cost can change.
+
+## How to recognize the approach
+
+| Signal | Decision |
+|---|---|
+| n ≤ 10⁵, a one-second budget | O(n²) is risky; seek O(n log n) or O(n) |
+| unordered “consecutive” days | sorting or a set |
+| duplicates allowed | duplicates neither break nor extend a sequence |
+| original O(n) requirement | a set and walks only from starts |
+
+This is the lesson's row in [JADVAL.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-07-longest-consecutive/JADVAL.md). At work, keep an independent, simple oracle beside the fast code.
+
+## Inside Go: net/netip FuzzParse
+
+A continuous excerpt from the [Go 1.27.4 source](https://github.com/golang/go/blob/go1.27.4/src/net/netip/fuzz_test.go#L127-L141); surrounding test code is not shown:
+
+```go
+func FuzzParse(f *testing.F) {
+	for _, seed := range corpus {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, s string) {
+		ip, _ := ParseAddr(s)
+		checkStringParseRoundTrip(t, ip, ParseAddr)
+		checkEncoding(t, ip)
+
+		// Check that we match the net's IP parser, modulo zones.
+		if !strings.Contains(s, "%") {
+			stdip := net.ParseIP(s)
+			if !ip.IsValid() != (stdip == nil) {
+				t.Errorf("ParseAddr zero != net.ParseIP nil: ip=%q stdip=%q", ip, stdip)
+			}
+```
+
+`corpus` contains IP addresses, addresses with ports and prefixes; `f.Add` makes each a seed input. Here the fuzzed type is `s string`. `ParseAddr` reads the string as an IP address. `checkStringParseRoundTrip` and `checkEncoding` run additional checks.
+
+`strings.Contains(s, "%")` checks for a zone marker. Without it, the older `net.ParseIP` acts as the oracle: `stdip` is its result. `ip.IsValid()` means a valid address; the older parser returns `nil` for invalid strings. `!` negates; `!=` means their acceptance results disagree. This condition compares **acceptance only**; later code also compares the text of some valid addresses.
+
+**Question:** if both implementations return the same wrong answer, does the stress test **A)** fail · **B)** pass · **C)** depend on the seed?
+
+<details>
+<summary>Answer</summary>
+
+**B.** Only disagreement is checked. The oracle should not borrow the fast code; a seed cannot fix a shared bug.
+
+</details>
+
+## Going deeper (optional): doubling and counting
+
+The complete file that generates input and selects the doubling command. `shuffledDays` means shuffled days.
+
+```go filename="main.go" showLineNumbers
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"strconv"
+
+	"dsa/bigo"
+)
+
+// shuffledDays 0 … n-1 kunlarni aralash tartibda beradi: bitta uzun zanjir (javob n).
+// Brute kubik oʻsishini tekshiradi; Contains mos qiymatni topganda qidirishni toʻxtatadi.
+// Seed qatʼiy (DSA-A.03): bir xil n uchun har safar aynan bir xil kirish.
+func shuffledDays(n int) []int {
+	r := rand.New(rand.NewPCG(7, uint64(n)))
+	return r.Perm(n)
+}
+
+var versions = map[string]func([]int) int{
+	"brute": longestBrute,
+	"sort":  longestSort,
+	"set":   longestConsecutive,
+}
+
+// go run . brute 32 → n = 32 … 2048 uchun vaqt va nisbat jadvali (bigo.Doubling, DSA-A.03).
+// bigo.Doubling bool qaytaradigan funksiya kutadi, shuning uchun javobni «> 0» bilan oʻraymiz:
+// javob baribir hisoblanadi, b.Loop natijani saqlaydi.
+func main() {
+	if len(os.Args) == 3 {
+		f, ok := versions[os.Args[1]]
+		n0, err := strconv.Atoi(os.Args[2])
+		if ok && err == nil && n0 > 0 {
+			bigo.Doubling(os.Stdout, n0, shuffledDays, func(nums []int) bool { return f(nums) > 0 })
+			return
+		}
+	}
+	fmt.Fprintln(os.Stderr, "ishlatish: go run . brute|sort|set 32")
+	os.Exit(2)
+}
+```
+
+| Line | New part |
+|---|---|
+| 1–11 | package `main`; imports `fmt`, the generator, `os`, `strconv`, local `bigo` |
+| 15–18 | `NewPCG(7, uint64(n))`, `Perm(n)`: a fixed permutation of 0 … n−1 |
+| 20–24 | `versions`: a map from names to `func([]int) int` |
+| 29–32 | `os.Args`: command arguments; `Atoi` converts starting n from text to an integer |
+| 33–36 | known name and positive n; `bigo.Doubling` writes to `os.Stdout`; `>0` wraps the result as the harness's expected `bool` |
+| 37–40 | invalid arguments: usage text to `os.Stderr`, exit with `Exit(2)` |
+
+This shuffled input with one long sequence is hard for brute force; it is not guaranteed to be the slowest possible ordering.
+
+When timing is noisy, count comparisons. The following program prints exact counts, not time.
+
+```go filename="_video/sanash/main.go" showLineNumbers
+// Brute force'ning solishtirishlar sonini sanaydi (vaqt emas: natija har safar bir xil).
+// Kirish — main.go'dagi kabi aralash kunlar 0 … n-1 (bitta uzun zanjir).
+//
+//	go run ./_video/sanash
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+)
+
+// contains — slices.Contains bilan bir xil yurish, lekin har solishtirishni sanaydi.
+func contains(nums []int, v int, count *int) bool {
+	for _, x := range nums {
+		*count++
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func longestBruteCount(nums []int) (best, count int) {
+	for _, x := range nums {
+		run := 1
+		for contains(nums, x+run, &count) {
+			run++
+		}
+		best = max(best, run)
+	}
+	return best, count
+}
+
+func main() {
+	fmt.Printf("%8s %16s %7s %8s\n", "n", "solishtirish", "nisbat", "/(n³/4)")
+	prev := 0
+	for n := 32; n <= 4096; n *= 2 {
+		nums := rand.New(rand.NewPCG(7, uint64(n))).Perm(n)
+		_, c := longestBruteCount(nums)
+		r := "-"
+		if prev > 0 {
+			r = fmt.Sprintf("%.2f", float64(c)/float64(prev))
+		}
+		fmt.Printf("%8d %16d %7s %8.2f\n", n, c, r, float64(c)/(float64(n)*float64(n)*float64(n)/4))
+		prev = c
+	}
+}
+```
+
+| Line | New part |
+|---|---|
+| 1–10 | purpose comment, package, imports for `fmt` and the generator |
+| 13–21 | `contains`: `*count++` on every comparison; `*count` is the pointed-to integer, equivalent to `( *count )++` |
+| 23–33 | oracle: `&count` passes the counter's address; `best, count` are two named results |
+| 34–37 | header, previous count, doubling n from 32 through 4096 |
+| 38–40 | the same input, discard the answer with `_`, keep the count, first ratio `-` |
+| 41–44 | ratio to the previous count; `float64` enables fractional division; `%8d` sets width, `%.2f` prints two decimal places |
+| 45–47 | save the count for the next row and close the blocks |
+
+**Predict:** when n doubles, is the count ratio near **A)** 2 · **B)** 4 · **C)** 8?
+
+<details>
+<summary>Answer</summary>
+
+**C.** We count the cubic work itself instead of time; A and B omit part of that work.
+
+</details>
+
+```console
+$ go run ./_video/sanash
+       n     solishtirish  nisbat  /(n³/4)
+      32             8970       -     1.09
+      64            71377    7.96     1.09
+     128           554766    7.77     1.06
+     256          4251219    7.66     1.01
+     512         33353059    7.85     0.99
+    1024        267358093    8.02     1.00
+    2048       2158851498    8.07     1.01
+    4096      17114820112    7.93     1.00
+```
+
+The last column is count / (n³/4), close to 1. Output exactly matches `natija/sanash.txt`. This coefficient describes these inputs; O(n³) is the general growth bound.
+
+## Common mistakes
+
+### 1. Passing examples mean the solution is correct
+
+The sorting bug is silent: `[4 5 5 6]` returns 2 instead of 3. Skip duplicates and check with an independent oracle. A passing large-range stress test is not proof either; include a small range.
+
+### 2. `go vet`: unused result
+
+The following **complete file** is `bench_test.go` in a temporary copy: only `_ =` was removed. The course file was unchanged.
+
+```go
+package main
+
+import (
+	"slices"
+	"testing"
+)
+
+// Bu benchmark'lar vazifa tekshiruviga kirmaydi va hech qachon yiqilmaydi.
+// natija/*.txt natija/olchov.sh'dan: 10 aylanish, har birida -count 1, boshqa oʻlchovlar bilan
+// navbatma-navbat (mashina band boʻlganda shovqin hamma versiyaga teng tushsin).
+
+// Bitta «amal» narxi shu mashinada: slices.Contains ichidagi bitta solishtirish.
+// Million nol ichidan -1 qidiriladi: topilmaydi, demak har chaqiruv aynan 1 000 000 solishtirish.
+// ns/op ÷ 1 000 000 = bitta solishtirish, nanosekund.
+//
+//	go test -run '^$' -bench Amal .
+func BenchmarkAmal(b *testing.B) {
+	nums := make([]int, 1_000_000)
+	for b.Loop() {
+		slices.Contains(nums, -1)
+	}
+}
+
+// Asl masaladagi eng katta n = 100 000 (LeetCode 128), bitta uzun zanjir.
+// brute bu yerda yoʻq: n³/4 ≈ 2,5·10¹⁴ solishtirish (README «Oʻlchovlar»).
+//
+//	go test -run '^$' -bench Longest -count 10 . > natija/longest.txt
+//	benchstat -col /impl natija/longest.txt
+//
+// Darsdagi fayllar: natija/longest-tinch.txt (render yoʻq) va natija/longest-render.txt (render paytida),
+// ikkalasi ham natija/olchov.sh'dan.
+func BenchmarkLongest(b *testing.B) {
+	nums := shuffledDays(100_000)
+	for _, name := range []string{"sort", "set"} {
+		f := versions[name]
+		b.Run("impl="+name, func(b *testing.B) {
+			for b.Loop() {
+				f(nums)
+			}
+		})
+	}
+}
+```
+
+```console
+$ go vet .
+bench_test.go:20:3: result of slices.Contains call not used
+```
+
+`bench_test.go:20:3` identifies file, line and column. `result ... not used` means the result was discarded without acknowledgment. Restore `_ = slices.Contains(nums, -1)` or use the result. In the main folder, `go vet ./...` is clean:
+
+```console
+$ go vet ./...
+```
+
+The command printed nothing.
+
+### 3. An ordinary test fails before fuzzing
+
+Without `-run`, `TestStress` runs first. **Predict:** **A)** fuzzing starts · **B)** the run ends on the stress failure · **C)** the error is hidden?
+
+<details>
+<summary>Answer</summary>
+
+**B.** This stress test already failed above. Execution never reaches A; C assumes the failure is ignored.
+
+</details>
+
+```console
+$ go test -fuzz FuzzLongest -fuzztime 60s ./_video/xato
+--- FAIL: TestStress (0.00s)
+    --- FAIL: TestStress/10 (0.00s)
+        longest_test.go:35: seed 1, 23-urinish: kirish [4 5 1 5 1 1 10 6 10 6 8]: javob 2, oracle 3
+FAIL
+exit status 1
+FAIL	dsa/_video/xato	0.002s
+```
+
+Skip other tests with `-run FuzzLongest`, or fix the bug first. Without `-fuzztime` there is no time budget; failure or interruption still ends the run.
+
+### 4. A `[]int` fuzz argument
+
+You cannot fuzz `[]int` directly. Accept `[]byte` and decode it as `kunlar` does. This restriction is documented by `testing.F.Fuzz`; keep oracle inputs short.
+
+The following complete test file was tried with `[]int` in a temporary copy:
+
+```go
+package main
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"testing"
+
+	"dsa/stress"
+)
+
+var misollar = []struct {
+	nums []int
+	want int
+}{
+	{[]int{5, 1, 9, 3, 2, 4, 9}, 5}, // 1 2 3 4 5
+	{[]int{}, 0},
+	{[]int{7}, 1},
+	{[]int{-2, -1, 0, 10}, 3}, // manfiy kunlar ham son
+}
+
+func TestMisollar(t *testing.T) {
+	for _, m := range misollar {
+		if got := longestSort(m.nums); got != m.want {
+			t.Errorf("longestSort(%v) = %d, %d kutilgan", m.nums, got, m.want)
+		}
+	}
+}
+
+func TestStress(t *testing.T) {
+	for _, hi := range []int{10, 1_000_000_000} {
+		gen := func(r *rand.Rand) []int {
+			return stress.Ints(r, r.IntN(12), 0, hi)
+		}
+		t.Run(fmt.Sprint(hi), func(t *testing.T) {
+			stress.Check(t, 1, 1000, gen, longestSort, longestBrute)
+		})
+	}
+}
+
+func FuzzLongest(f *testing.F) {
+	f.Add([]int{5, 1, 9, 3, 2, 4, 9})
+	f.Fuzz(func(t *testing.T, nums []int) {
+		if got, want := longestSort(nums), longestBrute(nums); got != want {
+			t.Errorf("kirish %v: javob %d, oracle %d", nums, got, want)
+		}
+	})
+}
+
+// kunlar: har bayt bitta kun, 0 … 255; koʻpi bilan 32 kun (oracle O(n³), fuzz target tez boʻlsin).
+func kunlar(data []byte) []int {
+	data = data[:min(len(data), 32)]
+	nums := make([]int, len(data))
+	for i, b := range data {
+		nums[i] = int(b)
+	}
+	return nums
+}
+```
+
+```console
+$ go test -run FuzzLongest ./_video/xato
+# dsa/_video/xato
+# [dsa/_video/xato]
+_video/xato/longest_test.go:42:33: fuzzing arguments can only have the following types: string, bool, float32, float64, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, []byte
+FAIL	dsa/_video/xato [build failed]
+FAIL
+```
+
+`longest_test.go:42:33` points to the argument type. `fuzzing arguments can only ...` permits only the listed types. This is the vet check within `go test`; the test did not execute. The complete working `[]byte` version is in the fuzzing section.
+
+## Check yourself
+
+**1.** What complexity should you seek at n ≤ 10⁵?
+
+<details>
+<summary>Answer</summary>
+
+For a rough one-second budget, O(n log n) or O(n). Actual time depends on operation cost and the limit. LeetCode 128 specifically requires O(n).
+
+</details>
+
+**2.** Why include a small value range in stress tests?
+
+<details>
+<summary>Answer</summary>
+
+To generate duplicates and adjacent values frequently. This bug needs them together; a large range makes them rare.
+
+</details>
+
+**3.** [DSA-A.02](/lab/youtube/dsa/dsa-a-02/en): what does `~` mean in `benchstat`?
+
+<details>
+<summary>Answer</summary>
+
+The chosen statistical test found no significant difference. This is not proof of equality.
+
+</details>
+
+**4. Predict:** buggy `longestSort([7 8 8 9])` → **A)** 2 · **B)** 3 · **C)** 4?
+
+<details>
+<summary>Answer</summary>
+
+**A.** `run`: 1, 2, 1, 2. B is the corrected answer; C counts the duplicate as another day.
+
+</details>
+
+**5.** Why keep the failing fuzz input?
+
+<details>
+<summary>Answer</summary>
+
+It runs as a seed in ordinary testing. A regression test catches the bug returning without searching for it through mutations again.
+
+</details>
+
+## Homework
+
+**🟡 LeetCode 1679: gift bundles.** The [original problem](https://leetcode.com/problems/max-number-of-k-sum-pairs/), in our own words: `nums` contains prices in tiyin; `k` is a bundle's price. A bundle contains two products whose prices sum to exactly `k`. Each product can be used at most once and cannot pair with itself. Return the maximum bundle count.
+
+Original constraints: 1 ≤ n ≤ 10⁵; prices and `k` are in 1 … 10⁹.
+
+| `nums` | `k` | Answer | Why |
+|---|---|---|---|
+| `[3000 7000 5000 5000 2000]` | 10000 | 2 | 3000+7000, 5000+5000 |
+| `[1500 8500 4000 6000 4000]` | 10000 | 2 | 1500+8500, 4000+6000; one 4000 remains |
+| `[5000 5000 5000]` | 10000 | 1 | the third product remains |
+| `[2000 3000 2000 8000]` | 5000 | 1 | no partner remains for the second 2000 |
+| `[4000]` | 8000 | 0 | cannot pair with itself |
+
+The task in [`TASK.md`](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-07-longest-consecutive/TASK.md): replace the following starter with a fast `maxOperations`.
+
+```go filename="pairs.go" showLineNumbers
+package main
+
+// maxOperations — LeetCode 1679, Max Number of K-Sum Pairs (bizning soʻzlarimiz: TASK.md).
+// nums — mahsulot narxlari (tiyin), k — sovgʻa toʻplamining narxi (tiyin).
+// Bitta toʻplam = narxlari yigʻindisi aynan k boʻlgan ikki mahsulot; har mahsulot koʻpi bilan bitta toʻplamga kiradi.
+// Javob: eng koʻp nechta toʻplam yigʻish mumkin.
+//
+// VAZIFA (TASK.md): tez yechim yozing — sikl ichida sikl boʻlmasin (O(n) yoki O(n log n)).
+// Sekin, lekin toʻgʻri yechim (oracle) tekshiruv_test.go'da: maxOperationsBrute.
+func maxOperations(nums []int, k int) int {
+	return 0
+}
+```
+
+Look up `k-x` as in Two Sum, but store **how many products are waiting** at each price. Either route is sufficient:
+
+- 🟡 map: expected O(n); decrement the waiting count when forming a pair.
+- 🟠 optional alternative: `Clone` + `Sort`, then indices at both ends. If the sum is too small, advance the left index; if too large, decrease the right. On equality, count a pair and move both. Use `i < j`, or a product can pair with itself.
+
+Do not change `longest.go`, `main.go`, `bigo/`, `stress/`, `longest_test.go` or `tekshiruv_test.go`. Checks cover examples, 2000+500 fixed-seed inputs, the `maxOperationsBrute` oracle, fuzz seeds and code shape. They do not time your code; they also check hidden inner loops, recursion and `goto`.
+
+The current starter is expected to fail:
+
+```console
+$ go test .
+--- FAIL: TestVazifaMisollar (0.00s)
+    tekshiruv_test.go:60: maxOperations([3000 7000 5000 5000 2000], k=10000) = 0, 2 kutilgan: 3000+7000 va 5000+5000
+    tekshiruv_test.go:60: maxOperations([1500 8500 4000 6000 4000], k=10000) = 0, 2 kutilgan: 1500+8500 va 4000+6000; ikkinchi 4000 juftsiz
+    tekshiruv_test.go:60: maxOperations([5000 5000 5000], k=10000) = 0, 1 kutilgan: uchta 5000: bittasi juftsiz qoladi (mahsulot ikki toʻplamga kirmaydi)
+    tekshiruv_test.go:60: maxOperations([2000 3000 2000 8000], k=5000) = 0, 1 kutilgan: 2000+3000; ikkinchi 2000 ga 3000 qolmadi, 8000 ga juft yoʻq
+    tekshiruv_test.go:60: maxOperations([2000 2000 2000 2000], k=4000) = 0, 2 kutilgan: toʻrtta 2000: ikki juft
+    tekshiruv_test.go:60: maxOperations([999999999 1], k=1000000000) = 0, 1 kutilgan: asl masaladagi eng katta qiymatlar
+--- FAIL: TestVazifaStress (0.00s)
+    tekshiruv_test.go:78: seed 1, 1-urinish: kirish {[2 9 10 3 10 9 2 6 3 4 10 4 5 1] 18}: javob 0, oracle 1
+--- FAIL: FuzzMaxOperations (0.00s)
+    --- FAIL: FuzzMaxOperations/seed#0 (0.00s)
+        tekshiruv_test.go:100: maxOperations([3 7 5 5 2], k=10) = 0, oracle 2
+    --- FAIL: FuzzMaxOperations/seed#1 (0.00s)
+        tekshiruv_test.go:100: maxOperations([2 2 2 2], k=4) = 0, oracle 2
+    --- FAIL: FuzzMaxOperations/seed#2 (0.00s)
+        tekshiruv_test.go:100: maxOperations([5 5 5], k=10) = 0, oracle 1
+FAIL
+FAIL	dsa	0.006s
+FAIL
+```
+
+Work until `go test .` reports `ok`. [Course folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-07-longest-consecutive); answer: [`solution/pairs.go`](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-07-longest-consecutive/solution/pairs.go).
+
+<details>
+<summary>Answer and explanation</summary>
+
+```go filename="solution/pairs.go" showLineNumbers
+package main
+
+// maxOperations — LeetCode 1679, Max Number of K-Sum Pairs (bizning soʻzlarimiz: TASK.md).
+// nums — mahsulot narxlari (tiyin), k — sovgʻa toʻplamining narxi (tiyin).
+// Bitta toʻplam = narxlari yigʻindisi aynan k boʻlgan ikki mahsulot; har mahsulot koʻpi bilan bitta toʻplamga kiradi.
+// Javob: eng koʻp nechta toʻplam yigʻish mumkin.
+//
+// Yechim, O(n) oʻrtacha: wait[x] — x narxli nechta mahsulot hali jufti kutmoqda.
+// Har narx x kelganda: k−x kutayotgan boʻlsa, ular juft boʻladi; boʻlmasa x ham kutishga qoʻshiladi.
+// (Ikkinchi yoʻl, O(n log n): slices.Clone + slices.Sort, keyin ikki uchdan yurish — TASK.md, 2-yoʻl.)
+func maxOperations(nums []int, k int) int {
+	wait := make(map[int]int, len(nums))
+	ops := 0
+	for _, x := range nums {
+		if wait[k-x] > 0 {
+			wait[k-x]--
+			ops++
+		} else {
+			wait[x]++
+		}
+	}
+	return ops
+}
+```
+
+| Line | What it does |
+|---|---|
+| 1–10 | package, contract and approach comments |
+| 11–13 | signature, `wait` counts, pair count `ops=0` |
+| 14–17 | for each `x`, consumes one waiting `k-x`, if present, and counts the pair |
+| 18–20 | otherwise adds `x` to the waiting products |
+| 21–23 | closes the loop and returns the pair count |
+
+| Arriving price | Waiting 5000s | Pairs |
+|---|---|---|
+| first 5000 | 1 | 0 |
+| second 5000 | 0 | 1 |
+| third 5000 | 1 | 1 |
+
+`wait[k-x]--` prevents reusing a product. `x` can only pair with `k-x`; choosing a particular matching product does not reduce the maximum. Expected O(n) time, O(n) extra space.
+
+`solution/` is a separate module; `cd solution` enters that folder:
+
+```console
+$ cd solution && go test ./...
+ok  	dsa	0.014s
+?   	dsa/bigo	[no test files]
+?   	dsa/stress	[no test files]
+```
+
+After solving the task, active fuzzing is optional. This run used the temporary copy's `solution/` folder.
+
+```console
+$ taskset -c 4 go test -run FuzzMaxOperations -fuzz FuzzMaxOperations -fuzztime 30s .
+fuzz: elapsed: 0s, gathering baseline coverage: 0/22 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 22/22 completed, now fuzzing with 1 workers
+fuzz: elapsed: 3s, execs: 82125 (27374/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 6s, execs: 158027 (25295/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 9s, execs: 233514 (25162/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 12s, execs: 304061 (23517/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 15s, execs: 378696 (24880/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 18s, execs: 449393 (23566/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 21s, execs: 517098 (22570/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 24s, execs: 593594 (25498/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 27s, execs: 668428 (24939/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 30s, execs: 748391 (26517/sec), new interesting: 0 (total: 22)
+fuzz: elapsed: 30s, execs: 748391 (0/sec), new interesting: 0 (total: 22)
+PASS
+ok  	dsa	30.070s
+```
+
+Fresh **748,391** executions, `PASS`; the README's stored run had **1,022,393**. In your solution, keep failing inputs in `testdata/fuzz/FuzzMaxOperations/` and fix the cause. Next: [DSA-B.01 · Hashing and Go map internals](/lab/youtube/dsa/dsa-b-01/en).
+
+</details>
+
+## Sources
+
+- Original problems, restated in our own words: [LeetCode 128](https://leetcode.com/problems/longest-consecutive-sequence/), [LeetCode 1679](https://leetcode.com/problems/max-number-of-k-sum-pairs/). Constraints rechecked on 2026-12-03.
+- Go: [fuzzing](https://go.dev/doc/security/fuzz/), [fuzz tutorial](https://go.dev/doc/tutorial/fuzz), [`testing.F.Fuzz`](https://pkg.go.dev/testing#F.Fuzz), [`F.Add`](https://pkg.go.dev/testing#F.Add), [fuzz corpus in ordinary tests](https://pkg.go.dev/testing#hdr-Fuzzing), [`go help testflag`](https://pkg.go.dev/cmd/go#hdr-Testing_flags).
+- [`slices.Contains`](https://pkg.go.dev/slices#Contains), [`max` and `min`, Go 1.21](https://go.dev/doc/go1.21#language), [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat).
+- [`net/netip/fuzz_test.go`, Go 1.27.4](https://github.com/golang/go/blob/go1.27.4/src/net/netip/fuzz_test.go#L127-L141).
+- A. Laaksonen, [Competitive Programmer's Handbook, §2.3](https://cses.fi/book/book.pdf).
+- [Video raw measurements and scripts](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-07-longest-consecutive/natija), [constraint → approach table](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/dsa-a-07-longest-consecutive/JADVAL.md).
+
+Results: `go1.27.4 linux/amd64`, Intel i5-12450H, 2026-12-03, `CGO_ENABLED=0`. Console blocks were rerun; video files read through `benchstat` and `median.sh` are not fresh measurements.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/dsa-a-07-longest-consecutive)
+
+---
+
+← Previous lesson: [DSA-A.01](/lab/youtube/dsa/dsa-a-01/en) · Next lesson: [DSA-A.06](/lab/youtube/dsa#dsa-a-06) → · [All lessons](/lab/youtube/dsa)
+
+</div>
