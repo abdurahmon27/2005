@@ -1,0 +1,1061 @@
+---
+title: "SSE and WebSocket: real-time order status (optional lesson)"
+date: "2026/12/04"
+description: "Resume an SSE stream with Last-Event-ID, inspect a WebSocket echo and measure the cost of 1k/5k/10k idle connections."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-10-06/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-10-06"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-10-06/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-10-06/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-10-06"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-10-06) · [Русский](/lab/youtube/gb/gb-10-06/ru) · **English**  
+Lesson GB-10.06 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-10-06) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-06-jonli-holat)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+An order was paid, but the client disconnected. How can it receive the status it missed when it returns?
+
+**The one idea:** a connection failure must not erase retained message history. The client receives statuses after its last processed event ID.
+
+This is an **optional lesson** in “Go backend: noldan guru'gacha.” Take it when you need real-time updates; you can skip it when ordinary HTTP requests are enough.
+You will be able to:
+
+- explain SSE fields, Flush and request context in a long-lived HTTP response;
+- retrieve retained history with `Last-Event-ID` after an actual disconnect;
+- identify the limits of a bidirectional WebSocket echo example;
+- measure goroutines, memory and file descriptors for 1k/5k/10k idle connections.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| SSE and replay | the server sends events in an HTTP response; history can be read on the next connection | Server-Sent Events / replay |
+| long-lived HTTP response | the handler writes, waits and observes cancellation without returning | long-lived HTTP response |
+| WebSocket | a connection protocol where both sides can send messages | WebSocket |
+
+An **event** reports a change that happened. The **cursor** in this lesson is the last processed event ID; it identifies where to resume history.
+
+## Before you start
+
+The track prerequisites are [GB-10.05 · gRPC](/lab/youtube/gb/gb-10-05/en) and [GB-7.03 · Select and context](/lab/youtube/gb/gb-7-03/en).
+We also use:
+
+- [GB-9.04 · Outbox](/lab/youtube/gb/gb-9-04/en), [GB-9.03 · Idempotency](/lab/youtube/gb/gb-9-03/en), [GB-9.06 · Cursor](/lab/youtube/gb/gb-9-06/en): retained events, duplicates and ordering boundaries.
+- [GB-5.02 · Docker and Postgres](/lab/youtube/gb/gb-5-02/en), [GB-5.03 · SQL](/lab/youtube/gb/gb-5-03/en), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.06 · Migration](/lab/youtube/gb/gb-5-06/en), [GB-5.07 · Transaction](/lab/youtube/gb/gb-5-07/en), [GB-5.08 · Row lock](/lab/youtube/gb/gb-5-08/en).
+- [GB-4.01 · HTTP and curl](/lab/youtube/gb/gb-4-01/en), [GB-4.02 · HTTP client](/lab/youtube/gb/gb-4-02/en), [GB-4.03 · Handler](/lab/youtube/gb/gb-4-03/en), [GB-4.05 · Mux](/lab/youtube/gb/gb-4-05/en), [GB-4.06 · Header](/lab/youtube/gb/gb-4-06/en), [GB-4.07 · Race and mutex](/lab/youtube/gb/gb-4-07/en), [GB-6.04 · Session](/lab/youtube/gb/gb-6-04/en), [GB-6.06 · Order ownership](/lab/youtube/gb/gb-6-06/en), [GB-6.07 · Origin](/lab/youtube/gb/gb-6-07/en).
+- [GB-7.01 · Goroutine](/lab/youtube/gb/gb-7-01/en), [GB-7.02 · Channel](/lab/youtube/gb/gb-7-02/en), [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03/en), [GB-9.08 · Resource limits](/lab/youtube/gb/gb-9-08/en), [GB-10.03 · Honest load testing](/lab/youtube/gb/gb-10-03/en).
+- [GB-1.01 · Module](/lab/youtube/gb/gb-1-01/en), [GB-1.02 · Go notation](/lab/youtube/gb/gb-1-02/en), [GB-1.03 · int64](/lab/youtube/gb/gb-1-03/en), [GB-1.04 · Strings and formatting](/lab/youtube/gb/gb-1-04/en), [GB-1.05 · If and switch](/lab/youtube/gb/gb-1-05/en), [GB-1.06 · For](/lab/youtube/gb/gb-1-06/en), [GB-1.07 · Functions and error](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en).
+- [GB-2.01 · Slice](/lab/youtube/gb/gb-2-01/en), [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointer](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Method](/lab/youtube/gb/gb-2-05/en), [GB-2.06 · Package](/lab/youtube/gb/gb-2-06/en), [GB-2.07 · Interface](/lab/youtube/gb/gb-2-07/en), [GB-2.08 · errors.Is](/lab/youtube/gb/gb-2-08/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en), [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/en), [GB-3.03 · Vet](/lab/youtube/gb/gb-3-03/en).
+
+**Recall:** does the client's deadline expiry stop server work automatically? **A)** all work stops · **B)** the server must observe context · **C)** only the response shrinks.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Context signals cancellation; waiting code must observe it and return. A assumes automatic termination; C changes what a deadline means.
+
+</details>
+
+You need Linux, Go, Python 3, curl and Docker Compose. Start in `go-backend-uz/lessons/gb-10-06-jonli-holat`.
+The Playground cannot run this actual TCP/Postgres experiment. The snapshot preserves the previous gRPC solution and protected API.
+`jonli.sh` builds `solution` for the demonstration; tests check your unfinished starter `ParseCursor`.
+
+The following preparation code is additional material, absent from the course. We ran it from the original lesson folder; it changes only a new copy.
+Our Compose project is `gb1006-doc-sol-r8k2`, DB port `26063`, stream port `29166`.
+The video uses `gb1006`, `16063`, `19166`. Choose a fresh name if the directory exists; both ports must also be free.
+
+```bash
+python3 - <<'PYSETUP'
+from pathlib import Path
+import re, shutil, socket
+root = Path('/tmp/gb1006-doc-sol-r8k2')
+assert not root.exists(), 'Choose a fresh scratch directory'
+ports = {16063:26063, 19166:29166}
+for port in ports.values():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', port))
+shutil.copytree(Path.cwd(), root / 'course')
+for name in ('compose.yaml', '_stream/lab.py', 'cmd/jonli/main.go',
+             'cmd/sseclient/main.go', 'solution/cmd/jonli/main.go',
+             'solution/cmd/sseclient/main.go'):
+    path = root / 'course' / name
+    text = path.read_text().replace('gb1006', 'gb1006-doc-sol-r8k2')
+    text = re.sub(r'\b(?:' + '|'.join(map(str, ports)) + r')\b',
+                  lambda m: str(ports[int(m[0])]), text)
+    path.write_text(text)
+shutil.rmtree(root / 'course/_stream/runtime', ignore_errors=True)
+PYSETUP
+cd /tmp/gb1006-doc-sol-r8k2/course
+export COMPOSE_PROJECT_NAME=gb1006-doc-sol-r8k2
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:26063/bozor
+```
+
+`cd` changes the working directory to the copy. `GOTOOLCHAIN` selects the version; `CGO_ENABLED=0` needs no gcc.
+`DATABASE_URL` directs tests to our DB. The copied wrapper uses that address too.
+A port check cannot reserve it for later; choose another free port if binding fails.
+
+## Retain status before connecting
+
+The lab **fixture** is a server-defined local sample: `user 1`, `order 41`.
+The loopback listener does not replace the external session-based API. A public route needs sessions, order ownership checks and a session expiry policy.
+
+`MarkPaid` checks the order amount. This SQL fragment comes from `internal/store/webhooks.go`: `o` aliases `orders`, `$1` is the order ID, `$2` the payment.
+
+```sql
+UPDATE orders o SET status = 'tolandi'
+WHERE o.id = $1 AND o.status = 'yangi'
+  AND $2 = (SELECT sum(i.quantity * i.unit_price) FROM order_items i WHERE i.order_id = o.id)
+```
+
+`UPDATE` locks this order row; the new status and outbox event are written in one transaction `tx`.
+If the following call fails, the status rolls back too. `OrderStatusChanged` has the value `order.status`.
+
+```go
+if err := outbox.Add(ctx, tx, orderID, events.OrderStatusChanged, map[string]string{"status": "tolandi"}); err != nil {
+	return err
+}
+```
+
+`ctx` propagates limits; `tx` is the same transaction; `orderID` selects the order.
+The final argument supplies the new status. `tolandi` means “paid,” `yangi` means “new,” and `yuborildi` means “shipped.”
+
+| Step | orders | outbox | Client |
+|---|---|---|---|
+| start | yangi | no status event | disconnected |
+| payment commit | tolandi | id 1, tolandi | disconnected |
+| first read | tolandi | id 1 retained | receives id 1 |
+| offline shipment | yuborildi | id 2 also retained | disconnected |
+| resume | yuborildi | id 1 and 2 | receives id 2 with cursor 1 |
+
+Each status writer locks the same `orders` row before allocating an outbox ID.
+In this design, ID order follows commit order **within one order**. A global `bigserial` provides no such guarantee.
+[Postgres row locks](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-ROWS).
+
+**Predict:** which writes should commit together? **A)** orders + outbox in one tx · **B)** orders, then separate outbox · **C)** outbox, then separate orders.
+
+<details>
+<summary>Answer</summary>
+
+**A.** B and C can fail between two commits. `up` applies migrations and seed only to our copied lab DB, then starts its server.
+
+</details>
+
+```console
+$ ./jonli.sh up
+tayyor: order 41, user 1
+lokal SSE tayyor: 127.0.0.1:29166
+```
+
+`pay` calls the real `Store.MarkPaid(ctx, 41, 3600000)`. The expected status is `tolandi`; this does not yet prove client receipt.
+
+```console
+$ ./jonli.sh pay
+holat: tolandi
+```
+
+## HTTP stream: fields, Flush and context
+
+SSE sends UTF-8 text from server to client. `Content-Type: text/event-stream` identifies the response type.
+An ordinary event looks like this, including the **blank line** at the end:
+
+```text
+id: 1
+event: order.status
+data: {"status":"tolandi"}
+
+```
+
+| Field | Meaning |
+|---|---|
+| `id: 1` | event ID for reconnection |
+| `event: order.status` | event type; a browser needs a listener with this name |
+| `data: ...` | event text; one JSON line in this lab |
+| blank line | boundary for dispatching the assembled event |
+| `retry: 1000` | browser reconnection interval in milliseconds |
+| `: keepalive` | comment; no application event is dispatched |
+
+The browser may wait longer; `retry: 1000` does not promise reconnection in exactly 1000 ms.
+SSE itself does not require JSON or numeric IDs. Those are our contract.
+The standard joins multiple `data:` lines with newlines; our Go parser below supports only one line.
+End of stream does not replace the final blank line. [WHATWG SSE](https://html.spec.whatwg.org/multipage/server-sent-events.html).
+
+`Flush` flushes response buffering without waiting for the handler to return. `http.ResponseController.Flush()` returns an error; `http.Flusher.Flush()` does not.
+For an unsupported writer, ResponseController can return an error matching `ErrNotSupported`; Flusher support requires a runtime check.
+This guarantees neither disabled proxy buffering nor completed client business processing.
+[Flusher](https://pkg.go.dev/net/http#Flusher), [ResponseController](https://pkg.go.dev/net/http#ResponseController).
+
+Here is the complete **starter** file. `Source` provides history and authorization; `Feed` wakes waiters when a new record appears.
+`ParseCursor` still always returns zero: that is the homework. The demonstration uses solution, so its replay works correctly.
+
+```go filename="internal/realtime/sse.go" showLineNumbers
+package realtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/store"
+)
+
+// ParseCursor is the TASK.md exercise. The server calls this before writing headers.
+func ParseCursor(text string) (int64, error) {
+	return 0, nil // TODO: reject invalid / negative / overflowing IDs; preserve a valid ID
+}
+
+// WriteEvent emits a compact, one-line JSON payload taken from PostgreSQL jsonb.
+// Event names are fixed, IDs are numeric: neither can inject an extra SSE field.
+func WriteEvent(w http.ResponseWriter, e Event) error {
+	_, err := fmt.Fprintf(w, "id: %d\nevent: order.status\ndata: %s\n\n", e.ID, e.Data)
+	return err
+}
+
+type Handler struct {
+	Source          Source
+	Feed            *Feed
+	OrderID, UserID int64 // lab identity, fixed by server; never taken from URL/query
+	// Broken is an explicit local demonstration: omit Content-Type, not production configuration.
+	Broken bool
+}
+
+func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if err := h.Source.Authorize(r.Context(), h.OrderID, h.UserID); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrOrderNotFound) {
+			status = http.StatusNotFound
+		}
+		http.Error(w, "buyurtma ochilmadi", status)
+		return
+	}
+	after, err := ParseCursor(r.Header.Get("Last-Event-ID"))
+	if err != nil {
+		http.Error(w, "Last-Event-ID noto'g'ri", http.StatusBadRequest)
+		return
+	}
+	if err := h.Source.ValidCursor(r.Context(), h.OrderID, after); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, ErrCursor) {
+			status = http.StatusConflict
+		}
+		http.Error(w, "cursor eskirgan yoki begona: holatni qayta o'qing", status)
+		return
+	}
+	if !h.Broken {
+		w.Header().Set("Content-Type", "text/event-stream")
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	rc := http.NewResponseController(w)
+	// A streaming handler uses per-write deadlines, not one absolute server WriteTimeout.
+	send := func(write func() error) error {
+		if err := rc.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return err
+		}
+		if err := write(); err != nil {
+			return err
+		}
+		if err := rc.Flush(); err != nil {
+			return err
+		}
+		return rc.SetWriteDeadline(time.Time{})
+	}
+	if err := send(func() error { _, err := fmt.Fprint(w, "retry: 1000\n\n"); return err }); err != nil {
+		return
+	}
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		changed := h.Feed.Changed()
+		batch, err := h.Source.After(r.Context(), h.OrderID, after)
+		if err != nil {
+			return
+		} // status already sent; close and let client replay
+		for _, e := range batch {
+			if err := send(func() error { return WriteEvent(w, e) }); err != nil {
+				return
+			}
+			after = e.ID
+		}
+		if len(batch) == 64 {
+			continue
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-changed:
+		case <-heartbeat.C:
+			if err := send(func() error { _, err := fmt.Fprint(w, ": keepalive\n\n"); return err }); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// EmptySource is only the connection-cost fixture: real SSE, no database workload.
+type EmptySource struct{}
+
+func (EmptySource) Authorize(context.Context, int64, int64) error        { return nil }
+func (EmptySource) After(context.Context, int64, int64) ([]Event, error) { return nil, nil }
+func (EmptySource) ValidCursor(_ context.Context, _ int64, id int64) error {
+	if id != 0 {
+		return ErrCursor
+	}
+	return nil
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–11 | package and imports | connects context, errors, formatting, HTTP, time and the Store error |
+| 13–16 | `ParseCursor` | unfinished input validation; currently converts every input to 0 |
+| 18–23 | `WriteEvent` | `%d` is the ID, `%s` the JSON; `\n\n` ends the event with a blank line; returns write errors |
+| 25–31 | `Handler` | source, wake-up mechanism, server-defined IDs and deliberately broken MIME mode |
+| 33–41 | `Authorize` | order ownership first; missing order gives 404, other errors 500, then return |
+| 42–46 | `ParseCursor` | validates header syntax; invalid input should return 400 |
+| 47–54 | `ValidCursor` | nonzero cursor absent from this order's history gives 409; DB errors give 500 |
+| 55–60 | headers and controller | sets SSE before the first body byte; prevents cache reuse without validation |
+| 61–72 | `send` | 5 s write deadline for each send; exits on write/Flush failure; zero time clears the deadline |
+| 73–75 | `retry` | writes and flushes the reconnection recommendation first |
+| 76–77 | ticker | fires every 15 s; `Stop` runs when the handler returns |
+| 78–83 | channel → query | obtains the wake-up channel before reading history; a late failure closes the stream |
+| 84–89 | events | writes each event; advances server `after` to the sent ID |
+| 90–92 | full batch | after 64 records, reads the next batch without waiting |
+| 93–102 | `select` | finished context returns; new record triggers query; ticker sends a comment |
+| 105–115 | `EmptySource` | cost experiment only: no DB, empty history, only cursor 0 accepted |
+
+`_` discards an unused result; `[]Event` is an event slice, `*Feed` a pointer, `<-` a channel receive.
+`send` takes a write function as an argument. The prerequisite lessons already use this Go notation.
+
+| State | Server action | Next state |
+|---|---|---|
+| event ready | deadline → write → Flush → clear deadline | next event or wait |
+| no new events | wait for context / changed / ticker | return / query / comment |
+| client disconnected | request context is canceled | handler returns, ticker stops |
+| proxy buffering | application Flush completed | proxy policy remains separate |
+
+One absolute `Server.WriteTimeout` can cut a long response short; this listener leaves it unset.
+Each write has its own limit. Context reaches the handler and DB calls.
+A successful `Flush` does not prove client processing. [Request.Context](https://pkg.go.dev/net/http#Request.Context).
+
+## Read history and wake waiters
+
+`After` reads this order's events with `id > after`, ordered by ID in batches of up to 64.
+`sent_at` records webhook relay delivery. SSE reads history independently of that marker.
+This complete file connects the source and wake-up mechanism:
+
+```go filename="internal/realtime/source.go" showLineNumbers
+// Package realtime reads retained order.status events; sent_at belongs to the webhook relay.
+package realtime
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/abdurahmon27/bozor/internal/store"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Event struct {
+	ID   int64
+	Data []byte
+}
+
+var ErrCursor = errors.New("event ID shu buyurtmaga tegishli emas")
+
+type Source interface {
+	Authorize(context.Context, int64, int64) error
+	After(context.Context, int64, int64) ([]Event, error)
+	ValidCursor(context.Context, int64, int64) error
+}
+type Postgres struct{ Pool *pgxpool.Pool }
+
+func (p Postgres) Authorize(ctx context.Context, orderID, userID int64) error {
+	_, err := store.New(p.Pool).Order(ctx, orderID, userID)
+	return err
+}
+func (p Postgres) ValidCursor(ctx context.Context, orderID, id int64) error {
+	if id == 0 {
+		return nil
+	}
+	var found bool
+	err := p.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM outbox
+ WHERE order_id=$1 AND id=$2 AND type='order.status')`, orderID, id).Scan(&found)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrCursor
+	}
+	return nil
+}
+func (p Postgres) After(ctx context.Context, orderID, after int64) ([]Event, error) {
+	rows, err := p.Pool.Query(ctx, `SELECT id, payload FROM outbox
+ WHERE order_id=$1 AND type='order.status' AND id > $2
+ ORDER BY id LIMIT 64`, orderID, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []Event{}
+	for rows.Next() {
+		var e Event
+		if err := rows.Scan(&e.ID, &e.Data); err != nil {
+			return nil, err
+		}
+		result = append(result, e)
+	}
+	return result, rows.Err()
+}
+
+// Feed polls once for one order, regardless of the number of idle HTTP clients.
+// Changed is acquired BEFORE After: a commit between the query and wait cannot be missed.
+// A dropped notification only delays delivery; the outbox remains the replay source.
+type Feed struct {
+	mu      sync.Mutex
+	changed chan struct{}
+}
+
+func NewFeed() *Feed                     { return &Feed{changed: make(chan struct{})} }
+func (f *Feed) Changed() <-chan struct{} { f.mu.Lock(); defer f.mu.Unlock(); return f.changed }
+func (f *Feed) wake() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	close(f.changed)
+	f.changed = make(chan struct{})
+}
+func (f *Feed) Run(ctx context.Context, source Source, orderID int64) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	var after int64
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		batch, err := source.After(ctx, orderID, after)
+		if err != nil {
+			continue
+		} // retry on next tick; handlers surface read errors by closing
+		if len(batch) > 0 {
+			after = batch[len(batch)-1].ID
+			f.wake()
+		}
+	}
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–12 | package and imports | retained history; context, errors, mutex, time, Store and pgx pool |
+| 14–19 | `Event`, `ErrCursor` | ID and JSON bytes; sentinel error for a cursor mismatch |
+| 21–26 | `Source`, `Postgres` | three-method contract; the implementation receives a pgx pool |
+| 28–31 | `Authorize` | checks ownership through existing `Store.Order` |
+| 32–46 | `ValidCursor` | 0 means start; other values use `EXISTS` with order, event ID and type |
+| 47–54 | `After` query | `$1` is the order, `$2` the cursor; `ORDER BY id LIMIT 64`; defer closes rows |
+| 55–64 | result | `Next`/`Scan` gather ID and payload; query, scan and iteration errors propagate |
+| 66–75 | `Feed`, `Changed` | mutex protects channel replacement and retrieval; `<-chan` permits receiving only |
+| 76–81 | `wake` | closes the old channel to wake all waiters, then creates a new channel |
+| 82–91 | `Run` | 200 ms ticker, context-driven exit, defer Stop |
+| 92–101 | check | reads one order; errors wait for the next tick; events advance ID and call wake |
+
+Each idle client does not continuously poll the DB. One `Feed` checks one order; awakened handlers read history themselves.
+This measures neither many orders, multiple replicas nor DB throughput.
+
+| Time | Handler | Feed or DB |
+|---|---|---|
+| 1 | `changed := Feed.Changed()` | obtains the old channel |
+| 2 | `After(...)` | reads current history |
+| 3 | if a new commit occurs between steps | Feed closes the old channel |
+| 4 | enters `select` | closed channel is already ready |
+| 5 | repeats query | retrieves retained event |
+
+Obtaining a new channel after the query could miss a wake-up between the steps.
+Here the order is **channel → query → wait**. Outbox stores messages; the channel only signals a wake-up.
+
+**Predict:** what arrives without a cursor? **A)** the retained payment event too · **B)** only the next event · **C)** only a header.
+
+<details>
+<summary>Answer</summary>
+
+**A.** An empty cursor becomes 0, so the query reads `id > 0`. B assumes an absent “new events only” mode; C ignores retained history.
+
+</details>
+
+```console
+$ curl -sN --max-time 1 http://127.0.0.1:29166/orders/41/events
+retry: 1000
+
+id: 1
+event: order.status
+data: {"status": "tolandi"}
+
+```
+
+`-s` hides progress and error text; `-N` disables curl output buffering; `--max-time 1` disconnects after one second.
+This run returned **exit 28**: an intentional timeout. Curl neither reconnects automatically nor implements `retry`.
+Spaces in the `data` JSON come from PostgreSQL `jsonb` output; the status is unchanged.
+
+## Resume after disconnect with Last-Event-ID
+
+**Predict:** does closing curl erase history? **A)** yes · **B)** only id 1 disappears · **C)** no, committed history remains.
+
+<details>
+<summary>Answer</summary>
+
+**C.** `cut` opens another curl, reads event 1 bytes and closes the actual TCP connection with SIGTERM. A and B confuse a connection with retained history.
+
+</details>
+
+```console
+$ ./jonli.sh cut
+curl uzildi: event 1 o‘qilgan
+```
+
+The original bytes remain in the copy's `_stream/evidence/before-cut.txt`. This is not a business cursor persisted to disk.
+`resume` supplies the `Last-Event-ID: 1` below **through an argument**; this lab does not persist the cursor.
+
+```go
+req.Header.Set("Last-Event-ID", last)
+```
+
+`req` is a new GET request, `last` the resume ID as text. This standard header tells the server where to resume.
+Browser EventSource sends it on reconnection automatically. The browser updates its ID state during parsing/dispatch, without waiting for successful business processing.
+
+**Predict:** while the client is absent, `ship` writes a new status. What arrives with cursor 1?
+**A)** payment again · **B)** both events disappear · **C)** only `yuborildi`.
+
+<details>
+<summary>Answer</summary>
+
+**C.** `DispatchOrder` retains status and event in one transaction. The query reads `id > 1`. A assumes `>=`; B forgets DB history.
+
+</details>
+
+```console
+$ ./jonli.sh ship
+holat: yuborildi
+```
+
+Our Go client returns the ID after successful event processing. Here is the complete parser file:
+
+```go filename="internal/realtime/client.go" showLineNumbers
+package realtime
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+// ReadOne is deliberately a tiny subset of EventSource: this lab emits one JSON data line.
+// Return the ID only after consume succeeds. A production client persists that cursor.
+func ReadOne(ctx context.Context, client *http.Client, url, last string, consume func(string, string) error) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return last, err
+	}
+	if last != "" {
+		req.Header.Set("Last-Event-ID", last)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return last, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return last, fmt.Errorf("HTTP holati: %d", resp.StatusCode)
+	}
+	if resp.Header.Get("Content-Type") != "text/event-stream" {
+		return last, fmt.Errorf("Content-Type SSE emas: %s", resp.Header.Get("Content-Type"))
+	}
+	scan := bufio.NewScanner(resp.Body)
+	var id, kind, data string
+	for scan.Scan() {
+		line := scan.Text()
+		if line == "" && data != "" {
+			if kind != "order.status" {
+				return last, fmt.Errorf("event turi: %s", kind)
+			}
+			if err := consume(id, data); err != nil {
+				return last, err
+			}
+			return id, nil
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		value = strings.TrimPrefix(value, " ")
+		switch key {
+		case "id":
+			id = value
+		case "event":
+			kind = value
+		case "data":
+			data = value
+		}
+	}
+	if err := scan.Err(); err != nil {
+		return last, err
+	}
+	return last, fmt.Errorf("event kelmasdan ulanish uzildi")
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–9 | imports | line reading, context, error formatting, HTTP and field splitting |
+| 11–20 | `ReadOne`, request | URL, previous ID, processing function; context-bound GET; header if last is nonempty |
+| 21–31 | response | sends request, defers body closure; requires 200 and the exact SSE type |
+| 32–39 | Scanner | gathers lines; checks event type at a blank line with data |
+| 40–44 | `consume` | failure returns previous last; success returns new id |
+| 45–49 | field | `Cut` splits at the first `:`; skips lines without a separator; removes one leading space |
+| 50–58 | `switch` | extracts id, event, data; does not implement retry or comments |
+| 59–63 | end | returns Scanner error or disconnect before an event |
+
+This is **not a general EventSource parser**: it requires one data line, exactly `order.status` and an exact Content-Type check.
+There is no `retry` wait or on-disk cursor. `cmd/sseclient` closes the body after each event; `DisableKeepAlives: true` ensures a new TCP connection.
+`-last 1` simulates a saved ID. `-n 2` performs two separate reads, each with an 8 s context.
+
+```console
+$ ./jonli.sh resume
+id=2 {"status": "yuborildi"}
+```
+
+`client` starts its first connection without a cursor. **Predict:** **A)** only id 2 · **B)** id 1 then id 2 · **C)** both with one ID.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The first read uses `id > 0`, the second `id > 1`. A ignores starting history; C forgets the returned new ID.
+
+</details>
+
+```console
+$ ./jonli.sh client
+id=1 {"status": "tolandi"}
+id=2 {"status": "yuborildi"}
+```
+
+| Processing state | Cursor | Crash consequence |
+|---|---|---|
+| cursor written first | new | an unprocessed event may be skipped |
+| processing finished, cursor not written | old | the event may repeat |
+| processing and cursor atomic or protected by ID | follows contract | business duplicates are controlled |
+
+There is no exactly-once business-processing guarantee. Make processing tolerate duplicates by event ID.
+If a nonzero cursor is absent, the solution returns `409 Conflict`. The client must reread current status and obtain an agreed new cursor.
+An empty header or numeric zero starts history; malformed input returns `400 Bad Request`.
+That recovery contract is not automated in this lab. Outbox retention must match the promised replay history.
+
+## Reject the wrong response type
+
+`/broken` writes SSE bytes but deliberately omits the MIME header. This is `Handler.Broken` mode.
+**Predict:** what does the client do? **A)** accepts because it is JSON · **B)** Content-Type error · **C)** automatically uses WebSocket.
+
+<details>
+<summary>Answer</summary>
+
+**B.** `ReadOne` checks the type. A confuses byte content with the HTTP type; C has no protocol negotiation.
+
+</details>
+
+```console
+$ ./jonli.sh broken
+Content-Type SSE emas: text/plain; charset=utf-8
+```
+
+The message means “Content-Type is not SSE”; `text/plain` means plain text, `charset=utf-8` identifies encoding.
+This is client protocol validation, not a compiler error. The wrapper catches the failure, prints it and returns exit 0; its inner client returns exit 1.
+Fix it by setting the header **before** the first body byte or `WriteHeader`:
+
+```go
+w.Header().Set("Content-Type", "text/event-stream")
+```
+
+## WebSocket: one bidirectional echo
+
+Order status comes from the server: SSE is enough. If the client also sends frequent messages, evaluate the need for a bidirectional stream.
+A **WebSocket** connection supports messages from both sides. A handshake establishes the connection; a frame carries protocol data.
+[RFC 6455](https://www.rfc-editor.org/rfc/rfc6455).
+
+`net/http` provides no WebSocket message API. The course pins `github.com/coder/websocket v1.8.15` in `go.mod`/`go.sum`.
+Here is the complete handler file:
+
+```go filename="internal/realtime/ws.go" showLineNumbers
+package realtime
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// Echo is a loopback-only protocol example, not an authenticated order endpoint.
+// Accept checks browser Origin by default. Never turn off that check to fix a client.
+func Echo(w http.ResponseWriter, r *http.Request) {
+	c, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(1024)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	kind, data, err := c.Read(ctx)
+	if err != nil {
+		return
+	}
+	if err := c.Write(ctx, kind, data); err != nil {
+		return
+	}
+	_ = c.Close(websocket.StatusNormalClosure, "tamom")
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–12 | package, imports and comments | context, HTTP, time and WebSocket library; local echo only |
+| 13–17 | `Accept(w, r, nil)` | handshake through the HTTP request; nil selects defaults; returns on error |
+| 18–19 | closure and limit | `CloseNow` when the handler ends; 1024-byte message read limit |
+| 20–21 | context | 5 s for Read/Write; defer releases the cancel resource |
+| 22–25 | `Read` | message type, bytes and error; returns on error |
+| 26–28 | `Write` | returns the same type and bytes; returns on error |
+| 29–30 | `Close` | normal closure status with reason `tamom`; `_` discards the returned error |
+
+`Accept` checks browser `Origin` by default. `Origin` identifies the page's source; checking it does not replace authentication.
+A Go client may omit Origin. Do not disable the check to accept a foreign browser Origin.
+The `Close` handshake has separate time bounds; the whole handler is not guaranteed to finish in exactly 5 s.
+[Coder WebSocket](https://pkg.go.dev/github.com/coder/websocket), [pinned v1.8.15](https://pkg.go.dev/github.com/coder/websocket@v1.8.15).
+
+| Step | Client | Server |
+|---|---|---|
+| negotiation | `Dial` | `Accept` |
+| request message | sends `MessageText`, `holat?` | `Read` |
+| response message | `Read`, prints text | `Write` of the same bytes |
+| completion | closes body/connection | normal Close, defer CloseNow |
+
+The meaning of `holat?` (“status?”) is not interpreted. Echo neither reads nor changes order status.
+The client prints the `echo:` prefix; the server returns only the `holat?` bytes.
+
+**Predict:** which protocol would you evaluate for frequent client → server messages too?
+**A)** SSE response stream · **B)** bidirectional WebSocket · **C)** only changing Content-Type.
+
+<details>
+<summary>Answer</summary>
+
+**B.** WebSocket provides that bidirectional exchange. The SSE response stream does not carry client messages; changing MIME is not a handshake.
+
+</details>
+
+```console
+$ ./jonli.sh ws
+echo: holat?
+```
+
+This is a one-message local protocol example. It implements no authentication, pub/sub, production WebSocket service or throughput test.
+
+## Going deeper (optional): idle connection cost and proxies
+
+Idle means an open connection without application events. It does not mean zero bytes: initial retry and later keepalive bytes may appear.
+`k` means thousand: we hold 1k, 5k, 10k connections.
+
+Two helper concepts: **RSS** is the process's resident memory in RAM; **FD**, file descriptor, is a numeric handle for an open resource.
+A socket also gets an FD. VmRSS comes from `/proc/PID/status`, the number of FDs from `/proc/PID/fd` entries; `runtime.NumGoroutine` counts goroutines.
+`VmRSS` is approximate OS accounting, not exact heap or socket memory.
+[proc status](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html), [proc fd](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html).
+
+First check the process file descriptor limit:
+
+```console
+$ ulimit -n
+524288
+```
+
+This is a soft per-process limit. The measured server and separate client each need more than 10000 descriptors.
+We did not change the limit. If yours is insufficient, reduce the experiment; changing system-wide limits is outside this lesson.
+
+Method: a fresh **HTTP/1.1** server for each N; a separate client process; 2 s idle.
+GC runs before baseline and loaded samples. `EmptySource` uses no DB: SSE transport only, without DB queries or active event workload.
+
+```text
+RSS growth B/connection = (loaded KiB − baseline KiB) × 1024 / N
+1 KiB = 1024 B
+```
+
+The machine had 12 logical CPUs, with the render queue and other services running.
+The 1/5/15-minute load averages were `2.30 / 2.54 / 4.36` before the run and `2.00 / 2.42 / 4.23` afterward.
+These are not CPU percentages; this is one observation under background load.
+
+**Predict:** what grows without application messages? **A)** nothing · **B)** only FD · **C)** goroutines, RSS and FD.
+
+<details>
+<summary>Answer</summary>
+
+**C.** Even while waiting, the handler, HTTP goroutines, buffers and socket remain. A treats waiting as free; B omits memory and goroutines.
+
+</details>
+
+```console
+$ ./jonli.sh cost
+ulimit -n: 524288
+N=1000 goroutines=2007 RSS/conn=29888.5 B fd=1006
+N=5000 goroutines=10007 RSS/conn=27649.6 B fd=5006
+N=10000 goroutines=20007 RSS/conn=27437.1 B fd=10006
+tozalandi: barcha o‘lchov ulanishlari
+```
+
+The video values below are **quoted**; our values were measured again. Neither run promises universal capacity.
+
+| N | Goroutines, both runs | FD, both runs | Video B/connection | Our B/connection | Video / our KiB |
+|---:|---:|---:|---:|---:|---:|
+| 1000 | 2007 | 1006 | 30027.8 | 29888.5 | 29.3 / 29.2 |
+| 5000 | 10007 | 5006 | 27637.4 | 27649.6 | 27.0 / 27.0 |
+| 10000 | 20007 | 10006 | 27363.7 | 27437.1 | 26.7 / 26.8 |
+
+| N | Our baseline RSS KiB | Loaded RSS KiB | RSS KiB after closing | Baseline / after closing goroutines, FD |
+|---:|---:|---:|---:|---|
+| 1000 | 16072 | 45260 | 43724 | 7, 6 / 7, 6 |
+| 5000 | 16132 | 151140 | 151352 | 7, 6 / 7, 6 |
+| 10000 | 16100 | 284040 | 284176 | 7, 6 / 7, 6 |
+
+Each HTTP/1.1 connection added one server FD and, in this observation, two goroutines.
+After closure, goroutines/FD returned to baseline. RSS did not return immediately; that alone does not prove a goroutine leak.
+This is server RSS growth, not the total of all client and kernel costs.
+Raw evidence is in the copy's `_stream/evidence/cost.json` and `.csv`. The runner closed only its own measurement processes.
+
+Proxy buffering can retain bytes. Idle timeout limits silence; align it with the keepalive interval on the stream route.
+The `15 s` keepalive comment is not an event. Flush does not change proxy policy.
+[NGINX buffering](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering), [read timeout](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_read_timeout).
+
+## Common mistakes
+
+**1. Forgetting the cursor breaks replay.** The actual broken starter function is:
+
+```go
+func ParseCursor(text string) (int64, error) {
+	return 0, nil // TODO: reject invalid / negative / overflowing IDs; preserve a valid ID
+}
+```
+
+Every reconnection starts at `id > 0`. The previous payment repeats; invalid input is accepted too.
+**Predict:** for `"42"` it returns **A)** 42 · **B)** 0 · **C)** ErrCursor.
+
+<details>
+<summary>Answer</summary>
+
+**B.** There is no parsing yet. A describes the completed solution; C assumes input validation.
+
+</details>
+
+```console
+$ go test ./internal/realtime -run '^TestCursorTask$' -count=1
+--- FAIL: TestCursorTask (0.00s)
+    cursor_test.go:22: Last-Event-ID "1" uchun 1 kerak, hozir 0, xato=<nil>
+    cursor_test.go:22: Last-Event-ID "42" uchun 42 kerak, hozir 0, xato=<nil>
+    cursor_test.go:22: Last-Event-ID "00042" uchun 42 kerak, hozir 0, xato=<nil>
+    cursor_test.go:22: Last-Event-ID "9223372036854775807" uchun 9223372036854775807 kerak, hozir 0, xato=<nil>
+    cursor_test.go:19: Last-Event-ID "-1" uchun 0 va ErrCursor kerak, hozir 0, xato=<nil>
+    cursor_test.go:19: Last-Event-ID "+1" uchun 0 va ErrCursor kerak, hozir 0, xato=<nil>
+    cursor_test.go:19: Last-Event-ID " 1" uchun 0 va ErrCursor kerak, hozir 0, xato=<nil>
+    cursor_test.go:19: Last-Event-ID "1x" uchun 0 va ErrCursor kerak, hozir 0, xato=<nil>
+    cursor_test.go:19: Last-Event-ID "1\n" uchun 0 va ErrCursor kerak, hozir 0, xato=<nil>
+    cursor_test.go:19: Last-Event-ID "9223372036854775808" uchun 0 va ErrCursor kerak, hozir 0, xato=<nil>
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/realtime	0.004s
+FAIL
+```
+
+This is a test failure: `cursor_test.go:22` identifies the assertion; `uchun 42 kerak, hozir 0` means “42 required, currently 0.”
+Line 19 requires `0` and `ErrCursor` for invalid input. The compiler accepted the code; the function violated its contract.
+The homework gives the fix: validate digits before `ParseInt`, then return the valid value.
+
+**2. Wrong MIME.** `/broken` in “Reject the wrong response type” is the actual example.
+Set the header before the first write. Adding it later does not fix headers already sent.
+
+**3. Confusing bad input with missing history.** Invalid syntax gives 400; a valid nonzero ID absent from this order gives 409.
+Below, `-o /dev/null` discards the body, `-w` prints only the HTTP code, and `-H` adds a header:
+
+```console
+$ curl -s -o /dev/null -w '%{http_code}\n' -H 'Last-Event-ID: -1' http://127.0.0.1:29166/orders/41/events
+400
+```
+
+```console
+$ curl -s -o /dev/null -w '%{http_code}\n' -H 'Last-Event-ID: 999999' http://127.0.0.1:29166/orders/41/events
+409
+```
+
+**4. Treating Flush and reconnect as business guarantees.** Flush confirms neither passage through proxy buffering nor client processing.
+Our Go client returns its cursor after processing; browser EventSource behaves differently. Control duplicates by ID.
+RSS failing to fall immediately is also insufficient evidence of a leak; check handler termination and FD cleanup.
+
+## Check yourself
+
+1. What does Flush not guarantee?
+
+<details>
+<summary>Answer</summary>
+
+Immediate proxy delivery or completed client processing. Check the ResponseController error; configure proxy buffering and timeouts separately.
+
+</details>
+
+2. When does the cursor advance in our Go client and in browser EventSource?
+
+<details>
+<summary>Answer</summary>
+
+ReadOne returns the new ID after successful consume; this is not disk persistence. The browser updates during parsing/dispatch, without waiting for business success.
+
+</details>
+
+3. Predict: the server has IDs 1 and 2, `Last-Event-ID: 1`. **A)** 1 and 2 · **B)** 2 · **C)** neither.
+
+<details>
+<summary>Answer</summary>
+
+**B.** This order history uses `id > 1`. A includes equality; C assumes committed history is absent.
+
+</details>
+
+4. GB-10.03: why are percentiles of only fast successful responses insufficient?
+
+<details>
+<summary>Answer</summary>
+
+Scheduled, late, rejected and uncompleted attempts may disappear. Show the schedule and all outcomes; do not interpret today's idle cost as throughput.
+
+</details>
+
+5. What is the risk of saving the cursor before processing? **A)** skipping unprocessed events · **B)** duplicates only · **C)** slowdown only.
+
+<details>
+<summary>Answer</summary>
+
+**A.** After a crash, the client requests events after an unprocessed ID. B describes processing before cursor persistence; C misses the loss risk.
+
+</details>
+
+## Homework
+
+🟢 The single task in [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-10-06-jonli-holat/TASK.md):
+in the [lesson folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-06-jonli-holat), complete only `ParseCursor` in `internal/realtime/sse.go`.
+Leave tests and the rest of the server unchanged; add the required `strconv` import.
+
+1. Empty text → `0, nil`.
+2. Only ASCII digits `0`–`9` → the `int64` value, `nil`. Zero and leading zeros are valid.
+3. Minus/plus, space, letter, newline or `int64` overflow → `0, ErrCursor`.
+
+`strconv.ParseInt(text, 10, 64)` reads a decimal signed 64-bit value. It also accepts plus, so validate digits first.
+Zero is syntactically valid: the server contract uses it to mean start. The permitted range is `[0, 9223372036854775807]`.
+
+<details>
+<summary>Answer</summary>
+
+The [solution](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-06-jonli-holat/solution) imports `strconv` and uses this function.
+Empty input is checked first; each rune must be a digit; ParseInt overflow becomes the same ErrCursor.
+
+```go
+func ParseCursor(text string) (int64, error) {
+	if text == "" {
+		return 0, nil
+	}
+	for _, ch := range text {
+		if ch < '0' || ch > '9' {
+			return 0, ErrCursor
+		}
+	}
+	id, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return 0, ErrCursor
+	}
+	return id, nil
+}
+```
+
+Lines 1–4 allow empty input. Lines 5–9 reject plus, whitespace and other characters.
+Lines 10–13 perform decimal parsing and overflow checking. Lines 14–15 return the actual ID.
+`||` means either rejection condition. Returning `ErrCursor` preserves the contract checked by `errors.Is`.
+
+</details>
+
+We reran the following in the copy with its DB running:
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:26063/bozor
+gofmt -l .
+go vet ./...
+go test ./...
+(cd solution && go vet ./... && go test ./...)
+```
+
+```console
+$ gofmt -l .
+```
+
+```console
+$ go vet ./...
+```
+
+Both commands completed silently. `./...` selects all packages; the parenthesized command enters only the solution directory.
+The full starter suite returned exit 1: cursor, its resulting replay duplicate, and HTTP cursor validation failed. The full solution suite returned exit 0.
+Solution passed payment/outbox rollback, idempotency, actual TCP replay, active waiter, batches above 64, MIME, disconnect, WebSocket and Origin tests.
+DB tests are not skipped when the DB is absent. No race check was run with `CGO_ENABLED=0`.
+
+After applying the answer, your starter tests should pass too; a working demonstration alone does not complete the task.
+**Expected cleanup:** only our server and `gb1006-doc-sol-r8k2` Compose resources are removed; evidence remains.
+
+```console
+$ ./jonli.sh down
+tozalandi: gb1006-doc-sol-r8k2 server va baza
+```
+
+Run `up` again for the exercise. Module 11 starts with GB-11.01: benchmarks, then runtime measurements.
+
+## Sources
+
+- [WHATWG HTML §9.2: Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html).
+- [net/http](https://pkg.go.dev/net/http), [Flusher](https://pkg.go.dev/net/http#Flusher), [ResponseController](https://pkg.go.dev/net/http#ResponseController), [Request.Context](https://pkg.go.dev/net/http#Request.Context).
+- [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455), [coder/websocket](https://pkg.go.dev/github.com/coder/websocket), [v1.8.15](https://pkg.go.dev/github.com/coder/websocket@v1.8.15).
+- [pgx](https://pkg.go.dev/github.com/jackc/pgx/v5), [pgx Tx](https://pkg.go.dev/github.com/jackc/pgx/v5#Tx), [pgxpool](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool), [stdlib](https://pkg.go.dev/github.com/jackc/pgx/v5/stdlib).
+- [Postgres row locks](https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-ROWS), [transactions](https://www.postgresql.org/docs/18/tutorial-transactions.html).
+- [runtime](https://pkg.go.dev/runtime), [NumGoroutine](https://pkg.go.dev/runtime#NumGoroutine), [os](https://pkg.go.dev/os), [bufio](https://pkg.go.dev/bufio), [context](https://pkg.go.dev/context), [strconv](https://pkg.go.dev/strconv), [ParseInt](https://pkg.go.dev/strconv#ParseInt), [time](https://pkg.go.dev/time), [strings](https://pkg.go.dev/strings), [fmt](https://pkg.go.dev/fmt), [io](https://pkg.go.dev/io), [sync](https://pkg.go.dev/sync).
+- [net](https://pkg.go.dev/net), [flag](https://pkg.go.dev/flag), [encoding/json](https://pkg.go.dev/encoding/json), [os/signal](https://pkg.go.dev/os/signal), [syscall](https://pkg.go.dev/syscall), [testing](https://pkg.go.dev/testing), [httptest](https://pkg.go.dev/net/http/httptest), [errors](https://pkg.go.dev/errors), [log](https://pkg.go.dev/log).
+- [Linux proc status](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html), [proc fd](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html), [load average](https://man7.org/linux/man-pages/man5/proc_loadavg.5.html).
+- [NGINX buffering](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering), [read timeout](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_read_timeout).
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, Linux `6.18.56`, 2026-12-04.
+All console outputs are from our own runs. Video RSS values are explicitly marked as quoted.
+Additional preparation code and raw evidence remain in `/tmp/gb1006-doc-sol-r8k2` and `/tmp/gb1006-doc-sol-r8k2-evidence`.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-06-jonli-holat)
+
+---
+
+← Previous lesson: [GB-10.05](/lab/youtube/gb/gb-10-05/en) · Next lesson: [GB-11.01](/lab/youtube/gb#gb-11-01) → · [All lessons](/lab/youtube/gb)
+
+</div>
