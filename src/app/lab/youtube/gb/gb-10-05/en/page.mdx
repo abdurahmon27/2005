@@ -1,0 +1,925 @@
+---
+title: "gRPC and protobuf: typed RPC (optional lesson)"
+date: "2026/12/04"
+description: "Build a bounded internal stock RPC client, preserve status meanings, inspect protobuf bytes and check compatibility with Buf."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-10-05/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-10-05"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-10-05/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-10-05/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-10-05"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-10-05) · [Русский](/lab/youtube/gb/gb-10-05/ru) · **English**  
+Lesson GB-10.05 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-10-05) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-05-grpc)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Before placing an order, Bozor needs a stock reading from an internal service. How do both sides agree on the request, deadline and failures?
+
+**The one idea:** one contract connects field numbers to bytes and types to calls. Deadlines and status codes preserve the meaning of network failures.
+
+This is an optional lesson in “Go backend: noldan guru'gacha.” You can continue with an external HTTP API without adding gRPC.
+You will be able to:
+
+- write a protobuf contract and generate unary server/client code;
+- call the stock service with a deadline and a safe HTTP error mapping;
+- decode one payload and detect incompatible schema changes;
+- measure payload size and operation cost separately, then choose whether REST is enough.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| protobuf contract | numbered fields define the message shape | Protocol Buffers |
+| unary RPC | one request and one response through a typed network call | unary RPC |
+| RPC failure contract | a deadline bounds waiting; a status code identifies the outcome | deadline / status code |
+
+## Before you start
+
+Build on [GB-10.04 · Game day](/lab/youtube/gb/gb-10-04/en) and [GB-4.08 · Catalog HTTP API](/lab/youtube/gb/gb-4-08/en).
+We reuse these prerequisites:
+
+- [GB-10.02 · Tracing](/lab/youtube/gb/gb-10-02/en), [GB-10.03 · Honest load testing](/lab/youtube/gb/gb-10-03/en): trace context and measurement boundaries.
+- [GB-7.01 · Goroutine](/lab/youtube/gb/gb-7-01/en), [GB-7.02 · Channel](/lab/youtube/gb/gb-7-02/en), [GB-7.03 · Select and context](/lab/youtube/gb/gb-7-03/en): work ownership, channels and cancellation.
+- [GB-5.02 · Docker and Postgres](/lab/youtube/gb/gb-5-02/en), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.07 · Transaction](/lab/youtube/gb/gb-5-07/en), [GB-5.10 · Real database tests](/lab/youtube/gb/gb-5-10/en).
+- [GB-1.01 · Module](/lab/youtube/gb/gb-1-01/en), [GB-1.02 · Types](/lab/youtube/gb/gb-1-02/en), [GB-1.03 · int64 and conversion](/lab/youtube/gb/gb-1-03/en), [GB-1.05 · If and switch](/lab/youtube/gb/gb-1-05/en), [GB-1.07 · Functions and error](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en).
+- [GB-2.03 · Struct](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en), [GB-2.05 · Methods](/lab/youtube/gb/gb-2-05/en), [GB-2.06 · Packages](/lab/youtube/gb/gb-2-06/en), [GB-2.07 · Interfaces](/lab/youtube/gb/gb-2-07/en), [GB-2.08 · Wrapping errors](/lab/youtube/gb/gb-2-08/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en).
+- [GB-3.02 · JSON](/lab/youtube/gb/gb-3-02/en), [GB-3.03 · Vet](/lab/youtube/gb/gb-3-03/en), [GB-9.02 · Retry budget](/lab/youtube/gb/gb-9-02/en), [GB-9.03 · Idempotency](/lab/youtube/gb/gb-9-03/en).
+
+Run in `go-backend-uz/lessons/gb-10-05-grpc`, using its module and files generated from the contract. The Playground cannot run this local TCP/tool/DB lab.
+The folder is a full snapshot of the preceding solution. The existing order transaction still validates and decrements stock.
+`GetStock` only reads: another transaction can change stock after the preview. It reserves nothing.
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+```
+
+All runs below used these settings, with no gcc. `rpc.sh` exports them too.
+We reran in `/tmp/gb1005-doc-sol/course`, a copy with Compose project `gb1005-doc-sol` and DB port `25963`.
+The original folder uses project `gb1005`, port `15953`. Only the copy's bindings changed.
+
+**Recall:** do fast rejections prove recovery? **A)** yes · **B)** also require successful work and the same load · **C)** one log suffices.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Fast 503 responses can hide zero useful work. A and C do not verify the schedule and completed successes.
+The same rule applies when comparing transports: preserve the work and measurement boundary.
+
+</details>
+
+## A contract before the call
+
+An internal client needs an agreed message shape. **Protobuf** defines that shape; gRPC provides the RPC framework.
+**RPC** means a remote procedure call. A unary RPC returns one response message for one request message on success.
+A failed call returns a status instead of a successful response.
+
+| Step | Before | After |
+|---|---|---|
+| client | product ID 150 | generated code serializes the request |
+| transport | request bytes | real loopback TCP delivers them to gRPC |
+| server | decoded request | data source returns Product; handler builds response |
+| client | response bytes and status | typed reply with stock 7, or an error |
+
+Here is the complete `stock.proto`:
+
+```text filename="proto/bozor/inventory/v1/stock.proto" showLineNumbers
+syntax = "proto3";
+package bozor.inventory.v1;
+option go_package =
+  "github.com/abdurahmon27/bozor/internal/stockpb";
+
+message GetStockRequest {
+  int64 product_id = 1;
+}
+message GetStockResponse {
+  int64 product_id = 1;
+  int64 stock = 2;
+}
+service Inventory {
+  rpc GetStock(GetStockRequest) returns (GetStockResponse);
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1 | `syntax` | selects proto3 rules; `;` ends the declaration |
+| 2 | `package` | sets the protobuf namespace `bozor.inventory.v1` |
+| 3–4 | `go_package` | gives the generated Go import path; distinct from the protobuf namespace |
+| 5 | blank | separates declarations |
+| 6–8 | `GetStockRequest` | `message` declares the request shape; `product_id` is an `int64` field numbered 1 |
+| 9–12 | `GetStockResponse` | response has product ID and stock; their field numbers are 1 and 2 |
+| 13–15 | `Inventory` | `service` groups RPCs; `rpc` declares GetStock; `returns` names its response type |
+
+`= 1` assigns a **field number**, not a value or default. Numbers must be unique within a message.
+These proto3 numeric fields default to zero; the server must still reject a nonpositive product ID.
+Binary encoding uses numbers, not field names. The decoder learns each number's meaning from the schema.
+Do not reuse an old number for another meaning. [Proto3 guide](https://protobuf.dev/programming-guides/proto3/).
+
+## Generate types, then write the behavior
+
+**Generated code** is code produced from the contract. A plugin is the executable Buf invokes to generate it.
+The committed `stock.pb.go` and `stock_grpc.pb.go` are enough for ordinary builds and tests.
+For regeneration, the installer pins Buf `v1.50.0`, protoc-gen-go `v1.36.12`, protoc-gen-go-grpc `v1.5.1`
+and benchstat `v0.0.0-20261117185222-4febdb082b2c` in `tools/bin`. Runtime dependencies are grpc `v1.85.0` and protobuf `v1.36.12`.
+
+```console
+$ ./tools/install.sh
+```
+
+Our installer completed without output. It installs locally through `GOBIN`; no system installation or separate protoc is needed.
+`buf.gen.yaml` selects the local plugins:
+
+```text filename="buf.gen.yaml" showLineNumbers
+version: v2
+plugins:
+  - local: tools/bin/protoc-gen-go
+    out: .
+    opt: module=github.com/abdurahmon27/bozor
+  - local: tools/bin/protoc-gen-go-grpc
+    out: .
+    opt: module=github.com/abdurahmon27/bozor
+```
+
+`version: v2` selects the configuration format. Each `local` names a generator; `out: .` selects the output root.
+`opt: module=...` removes the module prefix from the generated path, placing files in `internal/stockpb`.
+
+**Predict:** does generation write stock validation too? **A)** all business rules · **B)** only tests · **C)** types and call plumbing.
+
+<details>
+<summary>Answer</summary>
+
+**C.** The schema gives types and method signatures, not Bozor's business rules. A invents behavior absent from the schema; B misses both generated files.
+
+</details>
+
+```console
+$ ./rpc.sh generate
+stock.pb.go
+stock_grpc.pb.go
+```
+
+`stock.pb.go` supplies messages and getters; `stock_grpc.pb.go` supplies the server interface, registration and typed client.
+The generator never replaces the handler below. [Buf generation](https://buf.build/docs/generate/).
+
+## Server, reusable client and real TCP
+
+`pb` is the local import alias for the generated package. `ProductReader` lets the same handler use the existing Store or a fixture, a controlled local data source.
+`olma` means “apple”; the fixture returns ID 150, price 1200000 tiyin and stock 7. Only ID and stock enter this reply.
+This complete file implements the server:
+
+```go filename="internal/stockrpc/server.go" showLineNumbers
+// Package stockrpc adds a read-only internal stock contract to the existing bozor.
+// The public order transaction still owns validation and the final stock decrement.
+package stockrpc
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+
+	pb "github.com/abdurahmon27/bozor/internal/stockpb"
+	"github.com/abdurahmon27/bozor/internal/store"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// ProductReader is implemented by the existing *store.Store and the local fixture.
+type ProductReader interface {
+	Get(context.Context, int64) (store.Product, error)
+}
+
+// ErrUnavailable means the adapter knows that its dependency is temporarily down.
+// Unknown errors stay Internal, and their details are never sent to the client.
+var ErrUnavailable = errors.New("qoldiq manbasi vaqtincha ishlamayapti")
+
+type Server struct {
+	pb.UnimplementedInventoryServer
+	Reader ProductReader
+	// Logger is configured by the long-running stock process; local demos stay quiet.
+	Logger *slog.Logger
+}
+
+func (s *Server) GetStock(ctx context.Context, req *pb.GetStockRequest) (*pb.GetStockResponse, error) {
+	if req.GetProductId() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "product_id musbat bo'lsin")
+	}
+	product, err := s.Reader.Get(ctx, req.GetProductId())
+	if err != nil {
+		if s.Logger != nil {
+			s.Logger.ErrorContext(ctx, "stock manbasi xatosi", "method", "GetStock", "product_id", req.GetProductId(), "err", err)
+		}
+		return nil, rpcError(err)
+	}
+	return &pb.GetStockResponse{ProductId: product.ID, Stock: int64(product.Stock)}, nil
+}
+
+func rpcError(err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, "kutish muddati tugadi")
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, "chaqiruv bekor qilindi")
+	case errors.Is(err, store.ErrNotFound):
+		return status.Error(codes.NotFound, "mahsulot topilmadi")
+	case errors.Is(err, ErrUnavailable):
+		return status.Error(codes.Unavailable, "qoldiq manbasi vaqtincha ishlamayapti")
+	default:
+		return status.Error(codes.Internal, "ichki xato")
+	}
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–14 | comments, package, imports | connects context, wrapped errors, server logging, generated messages, Store and gRPC status APIs |
+| 16–19 | `ProductReader` | requires `Get(context.Context, int64) (store.Product, error)` |
+| 21–23 | `ErrUnavailable` | explicit marker for a dependency known to be temporarily unavailable |
+| 25–30 | `Server` | embeds `UnimplementedInventoryServer` by value; adds Reader and optional Logger |
+| 32 | `GetStock` | pointer receiver `s *Server`; request and successful response are pointers; the two return values are response and error |
+| 33–35 | ID check | generated `GetProductId()` reads the ID; `status.Error` creates a code and chosen safe message |
+| 36 | `Reader.Get` | passes this RPC's context to the data source |
+| 37–42 | error branch | logs the internal cause only on the server, then classifies it with `rpcError` |
+| 43–44 | reply | `&` takes the response address; converts the existing `int` stock to `int64`; nil means success |
+| 46–59 | `rpcError` | uses `errors.Is` through wrappers; preserves context causes, not-found and outage meanings; unknown errors become Internal |
+
+The embedded field has the implicit name `UnimplementedInventoryServer`; its methods are promoted to `Server`.
+It does not supply stock business rules. Error text is safe because this application chooses it; gRPC does not sanitize arbitrary text.
+`:=`, pointers, `nil`, methods and interfaces come from the linked prerequisites.
+
+The complete reusable client separates creating a channel from making a call:
+
+```go filename="internal/stockrpc/client.go" showLineNumbers
+package stockrpc
+
+import (
+	"context"
+	pb "github.com/abdurahmon27/bozor/internal/stockpb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"time"
+)
+
+// Open creates a reusable local-lab channel. No network I/O until the first RPC.
+func Open(addr string) (pb.InventoryClient, *grpc.ClientConn, error) {
+	creds := insecure.NewCredentials()
+	opts := grpc.WithTransportCredentials(creds)
+	conn, err := grpc.NewClient(addr, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	client := pb.NewInventoryClient(conn)
+	return client, conn, nil
+}
+
+// Call passes the parent's earlier deadline through to the server.
+func Call(parent context.Context, client pb.InventoryClient, id int64, limit time.Duration) (*pb.GetStockResponse, error) {
+	ctx, cancel := context.WithTimeout(parent, limit)
+	defer cancel()
+	reply, err := client.GetStock(ctx, &pb.GetStockRequest{ProductId: id})
+	return reply, err
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–9 | package/imports | context, generated client, gRPC, local transport credentials and duration |
+| 11–22 | `Open` | disables transport security for the local lab, creates a channel, checks its construction error and returns the typed client plus closable connection |
+| 23–29 | `Call` | derives a child context from parent, schedules resource release with `defer cancel()`, sends a request pointer and returns both results |
+
+`grpc.NewClient` performs no I/O itself; the first RPC causes connection establishment in this code.
+Keep the channel for reuse and close it when its owner finishes. [NewClient API](https://pkg.go.dev/google.golang.org/grpc@v1.85.0#NewClient).
+`insecure.NewCredentials()` is only for this loopback lab. A deployed internal service needs its TLS/mTLS and authorization policy.
+
+The local runner owns the listeners, gRPC server, HTTP comparison server and connection:
+
+```go filename="internal/stockrpc/local.go" showLineNumbers
+package stockrpc
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+
+	pb "github.com/abdurahmon27/bozor/internal/stockpb"
+	"github.com/abdurahmon27/bozor/internal/store"
+	"google.golang.org/grpc"
+)
+
+// Fixture makes the elective independent of Postgres. It never mutates stock.
+// Delay and Failure are fixed before serving; handlers only read them.
+type Fixture struct {
+	Delay   time.Duration
+	Failure error
+}
+
+func (f Fixture) Get(ctx context.Context, id int64) (store.Product, error) {
+	if f.Delay > 0 {
+		timer := time.NewTimer(f.Delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return store.Product{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if f.Failure != nil {
+		return store.Product{}, f.Failure
+	}
+	if id != 150 {
+		return store.Product{}, fmt.Errorf("ID %d: %w", id, store.ErrNotFound)
+	}
+	return store.Product{ID: 150, Name: "olma", Price: 1200000, Stock: 7}, nil
+}
+
+// Local owns both real loopback sockets and a reusable client connection.
+type Local struct {
+	Client     pb.InventoryClient
+	Conn       *grpc.ClientConn
+	URL        string
+	server     *grpc.Server
+	httpServer *http.Server
+	transport  *http.Transport
+	HTTPClient *http.Client
+	grpcDone   chan struct{}
+	httpDone   chan struct{}
+}
+
+func StartLocal(reader ProductReader) (*Local, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	httpListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		listener.Close()
+		return nil, err
+	}
+	service := &Server{Reader: reader}
+	server := grpc.NewServer()
+	pb.RegisterInventoryServer(server, service)
+	httpServer := &http.Server{Handler: service.HTTP(), ReadHeaderTimeout: time.Second}
+	transport := &http.Transport{MaxIdleConnsPerHost: 1}
+	client, conn, err := Open(listener.Addr().String())
+	if err != nil {
+		listener.Close()
+		httpListener.Close()
+		transport.CloseIdleConnections()
+		return nil, err
+	}
+	local := &Local{Client: client, Conn: conn,
+		URL: "http://" + httpListener.Addr().String(), server: server, httpServer: httpServer,
+		transport: transport, HTTPClient: &http.Client{Transport: transport, Timeout: time.Second},
+		grpcDone: make(chan struct{}), httpDone: make(chan struct{})}
+	go func() { defer close(local.grpcDone); _ = server.Serve(listener) }()
+	go func() { defer close(local.httpDone); _ = httpServer.Serve(httpListener) }()
+	return local, nil
+}
+
+func (l *Local) Close() {
+	_ = l.Conn.Close()
+	l.server.Stop()
+	_ = l.httpServer.Close()
+	l.transport.CloseIdleConnections()
+	<-l.grpcDone
+	<-l.httpDone
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–14 | package/imports | supplies timer, sockets, HTTP comparison and service registration |
+| 15–20 | `Fixture` | immutable Delay and Failure configure the controlled reader |
+| 22–31 | delayed read | timer and `ctx.Done()` compete in `select`; `<-` receives a signal; cancellation returns the context error; defer stops the timer |
+| 32–39 | result | returns an injected failure, wraps not-found with `%w`, or builds the fixed Product |
+| 41–52 | `Local` | stores owners of connections, servers, transport and completion channels |
+| 54–63 | listeners | opens two real `127.0.0.1:0` TCP listeners; zero requests an OS-selected port; closes the first if opening the second fails |
+| 64–67 | registration | builds our Server, registers Inventory and sets up the HTTP comparison handler |
+| 68–75 | client setup | creates reusable HTTP transport and gRPC channel; releases resources on failure |
+| 76–79 | ownership | saves addresses, clients and channels; `make(chan struct{})` creates completion signals |
+| 80–83 | serving | two goroutines run Serve; deferred close signals completion; `_ =` discards Serve's return in this lab |
+| 85–92 | `Close` | closes clients/servers/idle transport, then waits for both serving goroutines |
+
+**Predict:** ID 0 reaches which check first? **A)** InvalidArgument · **B)** NotFound · **C)** Unavailable.
+
+<details>
+<summary>Answer</summary>
+
+**A.** The ID validation condition runs before Reader.Get. B and C require reaching the source. The command then asks for ID 150 successfully.
+
+</details>
+
+```console
+$ ./rpc.sh call
+InvalidArgument
+product_id=150 stock=7
+```
+
+These are the two reported results. Before them, the runner silently warms the channel with a successful ID 150 call.
+
+Both ends run in one process, but requests pass through real TCP sockets. No database is needed for these demos.
+The separate `cmd/stock -demo` and `cmd/stocksorov` executables use the same contract.
+We also ran that pair at `127.0.0.1:29065`, received stock 7 and stopped our server cleanly.
+
+## Deadlines and status meanings
+
+A **deadline** is the time after which the client stops waiting. `WithTimeout(parent, limit)` derives it from a duration;
+an earlier parent deadline still wins. gRPC sets no deadline by default. [Deadline guide](https://grpc.io/docs/guides/deadlines/).
+
+| Stage | Context behavior |
+|---|---|
+| parent → child | cancellation is preserved; the earlier limit applies |
+| client → gRPC | passes child context to GetStock |
+| server → Reader.Get | passes the server RPC context to work |
+| timer or cancellation | fixture returns normally or returns `ctx.Err()` |
+
+The deadline demo warms the live connection with a 1 s limit. Then the server delay is 200 ms and client limit 20 ms.
+**Predict:** does DEADLINE_EXCEEDED also prove server work stopped? **A)** both stopped · **B)** require separate server evidence · **C)** gRPC always proves it.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The client result proves its deadline expired. The application must observe cancellation and stop its own work; A and C assume that happened.
+
+</details>
+
+```console
+$ ./rpc.sh deadline
+DEADLINE_EXCEEDED
+server 200ms; client 20ms
+```
+
+`DEADLINE_EXCEEDED` is the CLI's normalized spelling after checking `status.Code(err) == codes.DeadlineExceeded`.
+It is not the raw Go error string. The server need not finish at exactly 20 ms; scheduling and cancellation delivery take time.
+`TestServerObservesCancellation` separately waits for a signal emitted when the real fixture returns a context cancellation error:
+
+```console
+$ go test ./internal/stockrpc -run TestServerObservesCancellation -count=1
+ok  	github.com/abdurahmon27/bozor/internal/stockrpc	0.031s
+```
+
+**Predict:** a source wraps `store.ErrNotFound` with `%w`. Which code survives? **A)** NotFound · **B)** text changed, so no code · **C)** every source error is Unavailable.
+
+<details>
+<summary>Answer</summary>
+
+**A.** `errors.Is` identifies the wrapped cause. B confuses text with identity; C confuses a missing product with an unavailable source.
+
+</details>
+
+```console
+$ ./rpc.sh codes
+id=0 InvalidArgument
+id=999 NotFound
+offline Unavailable
+```
+
+`offline` injects `ErrUnavailable`; it is not evidence of a physical network disconnection.
+Unknown SQL/internal failures become Internal with the fixed text `ichki xato` (“internal error”).
+Wrapped context errors also receive fixed safe text. The long-running stock process logs the original cause through slog.
+
+At the HTTP boundary, our completed adapter uses this policy:
+
+| gRPC code | HTTP | Meaning here |
+|---|---:|---|
+| OK / nil | 200 | stock read succeeded |
+| InvalidArgument | 400 | product ID is invalid |
+| NotFound | 404 | product does not exist |
+| Unavailable | 503 | source is temporarily unavailable |
+| DeadlineExceeded | 504 | upstream waiting expired |
+| other, including Internal/Canceled/unknown | 500 | fallback in this exercise |
+
+This is application policy, not an automatic or universal gRPC-to-HTTP translation.
+The official [HTTP-to-gRPC fallback table](https://grpc.github.io/grpc/core/md_doc_http-grpc-status-mapping.html)
+works in the other direction when a client receives HTTP without `grpc-status`; it must not be inverted for servers.
+The existing public Bozor API's problem response body remains unchanged. Its business validation can use 422; this table's 400 is for an invalid ID.
+
+**Check:** does Unavailable permit immediate retry of a write? **A)** always · **B)** require idempotency and a retry budget · **C)** retry is never possible.
+
+<details>
+<summary>Answer</summary>
+
+**B.** A status alone does not prove a write never happened. Preserve the earlier idempotency and retry-budget rules.
+A can duplicate a write; C rules out carefully bounded safe retries. Today's preview is a read.
+
+</details>
+
+## Going deeper (optional): five payload bytes
+
+**Payload** here means only the bytes of one serialized message. `proto.Marshal` does not capture a network packet. A frame is transport packaging around message bytes.
+A tag combines the field number and wire encoding type: `tag = field_number × 8 + wire_type`.
+Wire type 0 means **varint**, an integer encoding whose length varies.
+
+| Hex | Bits or arithmetic | Meaning |
+|---|---|---|
+| `08` | 1×8 + 0 | field 1, varint: product ID |
+| `96 01` | `10010110 00000001` | high bit says whether another byte follows; lower seven bits carry data |
+| `96 01` | 22 + 1×128 = 150 | lower significance group first; product ID 150 |
+| `10` | 2×8 + 0 = 16 decimal | field 2, varint: stock |
+| `07` | 7 | stock value |
+
+**Predict:** does `int64` always take eight bytes in this payload? **A)** yes · **B)** varint length changes · **C)** only responses take eight.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The declared integer width is not its encoded length. A applies the in-memory width to wire bytes; C invents a request/response distinction.
+
+</details>
+
+```console
+$ ./rpc.sh wire
+hex: 08 96 01 10 07
+protobuf: 5 B
+JSON: {"product_id":150,"stock":7}
+JSON: 28 B
+```
+
+Five bytes are the message body for these particular values. Requests, headers, gRPC message framing, HTTP/2 frames, trailers and TLS are outside this count.
+Names are absent; their meaning comes from the schema. Different values can change the length.
+The 28-byte JSON uses a separate StockJSON struct and `encoding/json`, including names and punctuation.
+**ProtoJSON** is protobuf's specified JSON mapping; this output is not ProtoJSON. [Encoding reference](https://protobuf.dev/programming-guides/encoding/).
+
+## Compatibility: names and numbers protect different boundaries
+
+A **breaking change** makes a previously compatible client or representation incompatible.
+Buf compares schemas against a baseline. WIRE checks binary compatibility; FILE also protects generated source compatibility and includes JSON compatibility rules.
+The main `buf.yaml` uses FILE. The three tiny `_rpc` fixture schemas use WIRE to isolate one change.
+
+The rename fixture changes only:
+
+```text
+  int64 available = 2;
+```
+
+**Predict:** stock becomes available but keeps number 2. **A)** both policies pass · **B)** only WIRE passes · **C)** neither passes.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Binary tags stay compatible. Generated field/getter names and the default ProtoJSON name change, so FILE detects a break.
+A ignores source names; C treats a binary field number as a name. The separate `StockJSON` tag `json:"stock"` does not change automatically.
+
+</details>
+
+```console
+$ ./rpc.sh rename
+WIRE: OK
+proto/bozor/inventory/v1/stock.proto:11:9:Field "2" on message "GetStockResponse" changed name from "stock" to "available".
+```
+
+`stock.proto:11:9` identifies the renamed field. “changed name” reports stock → available.
+The wrapper verifies that the FILE check fails, then prints its real diagnostic; the wrapper itself succeeds.
+
+The renumber fixture instead keeps the name and changes the field to:
+
+```text
+  int64 stock = 3;
+```
+
+**Predict:** **A)** the same name preserves wire meaning · **B)** only Go build rejects it · **C)** the old binary field disappears.
+
+<details>
+<summary>Answer</summary>
+
+**C.** An old reader does not map field 3 to stock field 2. A assumes names travel in binary; B overlooks schema compatibility checks.
+
+</details>
+
+```console
+$ ./rpc.sh renumber
+_rpc/renumber/proto/bozor/inventory/v1/stock.proto:9:1:Previously present field "2" with name "stock" on message "GetStockResponse" was deleted without reserving the number "2".
+```
+
+The location `stock.proto:9:1` points to the containing message. “deleted without reserving” means field 2 was removed without reserving its number.
+The old stock getter can return zero while the new field is unknown. `TestRenumberOldReader` checks that exact case.
+Keep existing numbers for existing meanings; give new fields new numbers. Reserve deleted numbers and names against reuse.
+Adding a reservation does not make moving stock to field 3 preserve its old meaning. [Buf rules](https://buf.build/docs/breaking/rules/).
+
+## Measure operation cost separately
+
+The experiment compares one sequential unary read with JSON HTTP for the same ProductReader, ID, response values and validation.
+Both ends share one process. gRPC uses HTTP/2; the standard HTTP handler uses HTTP/1.1 keep-alive.
+Connections are reused after 50 warmup operations. Each measured call includes a 1 s context limit.
+There is no Postgres, TLS/auth, tracing, compression, parallel load or large payload in this experiment.
+
+`bench.py` compiles the benchmark once, then alternates protocol order across ten runs per protocol, each with `300ms` benchtime.
+It pins the entire process to logical CPU 2 and sets `GOMAXPROCS=1`; this does not reserve the CPU exclusively.
+Our i5-12450H was shared with the render queue and other services. Load average (1/5/15 min) at benchmark start: **17.58 / 11.69 / 7.28**.
+Raw samples, environment, tool version and benchstat results remain in the scratch copy's `_rpc/evidence`.
+
+```console
+$ ./rpc.sh bench
+n=10; localhost; TLS yo‘q
+```
+
+**Predict:** does a smaller payload guarantee a quicker full call? **A)** always · **B)** measure the costs separately · **C)** only field names matter.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Serialization is only part of the call. A ignores transport and handler costs; C does not account for either.
+
+</details>
+
+```console
+$ ./rpc.sh latency
+gRPC: 35.20 us/op
+JSON HTTP: 27.60 us/op
+```
+
+**Predict:** does smaller payload also determine allocation count? **A)** in direct proportion · **B)** measure separately · **C)** only network time matters.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The implementation allocates objects in both client and server. Neither bytes on the wire nor network time uniquely determines that count.
+
+</details>
+
+```console
+$ ./rpc.sh allocs
+gRPC: 167 allocs/op
+JSON HTTP: 88 allocs/op
+```
+
+| Metric | Video: quoted saved run | Our rerun, 2026-12-04 |
+|---|---|---|
+| gRPC time | 40.27 µs/op, ±84% | 35.20 µs/op, ±29% |
+| JSON HTTP time | 26.31 µs/op, ±72% | 27.60 µs/op, ±34% |
+| gRPC allocations | 167 allocs/op; 10.800 KiB/op | 167 allocs/op; 10.800 KiB/op |
+| JSON HTTP allocations | 88 allocs/op; 7.283 KiB/op | 88 allocs/op; 7.283 KiB/op |
+
+Each timing summary is a median of ten average per-operation benchmark costs; ± describes benchstat's 95% interval for that median.
+It is not request p99, production capacity or serializer-only cost.
+Allocation counts cover Go allocations from both ends in this process, excluding kernel and external-process memory.
+Our timing comparison has `p=0.063`: benchstat reports no statistically significant difference at its default 0.05 threshold.
+The video's wide intervals and our different measurements prevent a general transport ranking.
+Smaller payload did not guarantee a quicker full RPC. [Benchstat documentation](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat).
+
+## When REST is enough
+
+REST is a resource-oriented HTTP API design. For an external API, browser integration or manual debugging, REST/JSON is often enough.
+gRPC may justify its contract/tooling cost for internal typed calls, generated clients or streaming.
+Streaming means multiple messages within a call; today's implementation is unary only.
+Choose from requirements and measurements rather than the five-byte example.
+
+## Common mistakes
+
+**1. “Renumbering stock is harmless because its name stays.”** The broken `stock = 3` and the real Buf diagnostic are above.
+The silent result is stock 0 for the old reader. Fix the schema by preserving field 2; do not suppress the compatibility check.
+
+**2. “Every source error is Unavailable; compare the text.”** Unknown errors stay Internal; `errors.Is` follows known causes,
+and `status.Code` reads gRPC meaning. Text can change or contain sensitive details. Keep safe client text and server diagnostics separate.
+
+**3. “A client deadline terminates every server goroutine.”** The fixture must select on `ctx.Done()` and return.
+The cancellation test observes the reader; the CLI deadline output alone does not.
+
+**4. “The starter already has the promised HTTP mapping.”** This is the complete broken file:
+
+```go filename="internal/stockrpc/http_status.go" showLineNumbers
+package stockrpc
+
+import (
+	"net/http"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// HTTPStatus is the public HTTP boundary's interpretation of the internal RPC error.
+// TASK.md: finish the temporary-outage and deadline cases. Never classify by text.
+func HTTPStatus(err error) int {
+	switch status.Code(err) {
+	case codes.OK:
+		return http.StatusOK
+	case codes.InvalidArgument:
+		return http.StatusBadRequest
+	case codes.NotFound:
+		return http.StatusNotFound
+	// TODO: Unavailable -> 503, DeadlineExceeded -> 504.
+	default:
+		return http.StatusInternalServerError
+	}
+}
+```
+
+Lines 1–8 import HTTP and gRPC code/status APIs. Lines 10–13 define the policy and switch.
+Lines 14–19 preserve 200/400/404. Lines 20–24 omit the two task cases, so both fall through to 500.
+**Predict:** an injected outage returns **A)** 503 · **B)** 500 · **C)** 404.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The starter lacks Unavailable. A describes the requested fix; C confuses source availability with a missing product.
+
+</details>
+
+```console
+$ go test ./internal/stockrpc -run '^TestHTTPTask$/^uzilish$' -count=1
+--- FAIL: TestHTTPTask (0.00s)
+    --- FAIL: TestHTTPTask/uzilish (0.00s)
+        stock_test.go:119: TASK.md: uzilish uchun HTTP 503 bo'lishi kerak, hozir 500
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/stockrpc	0.004s
+FAIL
+```
+
+This is a test failure, not a compiler error. `stock_test.go:119` identifies the assertion.
+`uzilish` means “outage”; the message says “HTTP 503 required, currently 500.” The command exits 1.
+Add the two code cases shown in the homework solution; leave tests unchanged.
+
+## Check yourself
+
+1. Why preserve field numbers if field names are readable?
+
+<details>
+<summary>Answer</summary>
+
+Binary data carries numbers. A decoder uses the contract to interpret them; a reused or moved number can silently change meaning.
+
+</details>
+
+2. When does a deadline stop server work?
+
+<details>
+<summary>Answer</summary>
+
+When the server's application/dependencies observe cancellation and return. A client deadline result alone does not prove that happened.
+
+</details>
+
+3. GB-10.02: what crosses a process boundary to join one trace?
+
+<details>
+<summary>Answer</summary>
+
+Trace context is injected and extracted. It does not automatically add instrumentation to the new RPC; this lab adds no tracing to that path.
+
+</details>
+
+4. Predict the current starter: `OrderPreview` receives valid ID 150. **A)** stock 7, HTTP 200 · **B)** zero StockJSON, HTTP 501 · **C)** HTTP 404.
+
+<details>
+<summary>Answer</summary>
+
+**B.** It still returns `StockJSON{}, http.StatusNotImplemented` without making a call.
+A describes the completed task; C requires a not-found response that was never requested.
+
+</details>
+
+5. Does the official HTTP fallback table require our DeadlineExceeded →504 policy?
+
+<details>
+<summary>Answer</summary>
+
+No. It maps an HTTP response without grpc-status into a client-side gRPC status. Our adapter deliberately chooses HTTP responses for application errors.
+
+</details>
+
+## Homework
+
+🟢 Complete both parts of [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-10-05-grpc/TASK.md)
+in the [lesson folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-05-grpc):
+
+1. Implement `OrderPreview(parent, client, id)` with a 50 ms child context and `defer cancel()`.
+Call the real generated `GetStock`; preserve parent cancellation. On error return empty StockJSON and HTTPStatus(err).
+On success return both reply getters in StockJSON and HTTPStatus(nil). It remains a read-only preview.
+2. Preserve existing HTTPStatus cases. Add Unavailable →503 and DeadlineExceeded →504 using code constants, never text matching.
+Do not change tests or the public API's existing problem response format.
+
+The real TCP tests check valid/invalid/missing IDs, outage, 200 ms server delay versus 50 ms client limit, payload and canceled parent.
+The HTTP tests make real localhost requests. Their focused task check needs no Postgres; the full suite needs a DB.
+
+<details>
+<summary>Solution and explanation</summary>
+
+The [standalone solution](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-05-grpc/solution) contains these complete files:
+
+```go filename="solution/internal/stockrpc/order_preview.go" showLineNumbers
+package stockrpc
+
+import (
+	"context"
+	pb "github.com/abdurahmon27/bozor/internal/stockpb"
+	"time"
+)
+
+func OrderPreview(parent context.Context, client pb.InventoryClient, id int64) (StockJSON, int) {
+	ctx, cancel := context.WithTimeout(parent, 50*time.Millisecond)
+	defer cancel()
+	reply, err := client.GetStock(ctx, &pb.GetStockRequest{ProductId: id})
+	if err != nil {
+		return StockJSON{}, HTTPStatus(err)
+	}
+	return StockJSON{ProductID: reply.GetProductId(), Stock: reply.GetStock()}, HTTPStatus(nil)
+}
+```
+
+Lines 1–7 import context, the generated package and time. Line 9 declares the adapter.
+Lines 10–11 derive and release the 50 ms child context. Line 12 sends the actual unary request.
+Lines 13–15 convert a failed call to empty data and HTTP policy; line 16 copies successful getter values.
+The parent is never replaced with Background, so its earlier deadline or cancellation survives.
+
+```go filename="solution/internal/stockrpc/http_status.go" showLineNumbers
+package stockrpc
+
+import (
+	"net/http"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// HTTPStatus is the public HTTP boundary's interpretation of the internal RPC error.
+// TASK.md: finish the temporary-outage and deadline cases. Never classify by text.
+func HTTPStatus(err error) int {
+	switch status.Code(err) {
+	case codes.OK:
+		return http.StatusOK
+	case codes.InvalidArgument:
+		return http.StatusBadRequest
+	case codes.NotFound:
+		return http.StatusNotFound
+	case codes.Unavailable:
+		return http.StatusServiceUnavailable
+	case codes.DeadlineExceeded:
+		return http.StatusGatewayTimeout
+	default:
+		return http.StatusInternalServerError
+	}
+}
+```
+
+Relative to the starter, lines 20–23 add Unavailable and DeadlineExceeded cases.
+The existing success, invalid ID, not-found and fallback behaviors remain. Canceled still follows the exercise's 500 fallback.
+
+</details>
+
+For the full checks, in our copy we set the DB address below. In the original folder use its `15953` port.
+`docker compose` selects our copy's unique project. The subshell enters `solution` to test its separate module.
+Every command below was rerun:
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:25963/bozor
+docker compose up -d --wait db
+gofmt -l .
+go vet ./...
+go test -count=1 ./...
+(cd solution && go vet ./... && go test -count=1 ./...)
+```
+
+```console
+$ gofmt -l .
+```
+
+```console
+$ go vet ./...
+```
+
+Both commands printed nothing. The full starter suite failed only at the intended HTTP mapping and OrderPreview tasks.
+Solution vet and every solution package passed. The real Store adapter test used its own temporary schema and checked product 1, stock 40;
+that DB seed is distinct from the demo fixture's product 150, stock 7.
+
+```bash
+docker compose down -v
+```
+
+We removed only `gb1005-doc-sol` resources we created; evidence stayed on disk.
+Next in publish order: [GB-10.06 · SSE and WebSocket](/lab/youtube/gb#gb-10-06), another optional lesson about real-time order updates.
+
+## Sources
+
+- [gRPC Go basics](https://grpc.io/docs/languages/go/basics/), [deadlines](https://grpc.io/docs/guides/deadlines/), [status codes](https://grpc.io/docs/guides/status-codes/).
+- [HTTP → gRPC fallback](https://grpc.github.io/grpc/core/md_doc_http-grpc-status-mapping.html).
+- [Proto3](https://protobuf.dev/programming-guides/proto3/), [field numbers](https://protobuf.dev/programming-guides/proto3/#assigning), [encoding](https://protobuf.dev/programming-guides/encoding/), [Go generated code](https://protobuf.dev/reference/go/go-generated/).
+- [Buf generate](https://buf.build/docs/generate/), [breaking](https://buf.build/docs/breaking/), [rules](https://buf.build/docs/breaking/rules/).
+- [grpc v1.85.0](https://pkg.go.dev/google.golang.org/grpc@v1.85.0), [NewClient](https://pkg.go.dev/google.golang.org/grpc@v1.85.0#NewClient), [codes](https://pkg.go.dev/google.golang.org/grpc/codes), [status](https://pkg.go.dev/google.golang.org/grpc/status), [insecure](https://pkg.go.dev/google.golang.org/grpc/credentials/insecure), [proto](https://pkg.go.dev/google.golang.org/protobuf/proto).
+- [context](https://pkg.go.dev/context), [errors](https://pkg.go.dev/errors), [fmt](https://pkg.go.dev/fmt), [time](https://pkg.go.dev/time), [net](https://pkg.go.dev/net), [net/http](https://pkg.go.dev/net/http), [slog](https://pkg.go.dev/log/slog), [encoding/json](https://pkg.go.dev/encoding/json).
+- [testing](https://pkg.go.dev/testing), [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat), [taskset](https://man7.org/linux/man-pages/man1/taskset.1.html), [proc_loadavg](https://man7.org/linux/man-pages/man5/proc_loadavg.5.html).
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-12-04. The render queue and other services ran in the background.
+All displayed console results were rerun. Video timings are explicitly quoted; raw rerun evidence remains in `/tmp/gb1005-doc-sol`.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-05-grpc)
+
+---
+
+← Previous lesson: [GB-10.04](/lab/youtube/gb/gb-10-04/en) · Next lesson: [GB-10.06](/lab/youtube/gb#gb-10-06) → · [All lessons](/lab/youtube/gb)
+
+</div>

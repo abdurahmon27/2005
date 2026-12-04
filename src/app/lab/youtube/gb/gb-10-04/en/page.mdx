@@ -1,0 +1,908 @@
+---
+title: "Game day: deliberate faults and diagnosis from evidence"
+date: "2026/12/03"
+description: "Disrupt a Postgres connection with Toxiproxy, diagnose it from metrics, traces and logs, verify recovery, and write a blameless postmortem."
+tag: "youtube, gb, dars"
+author: "Bekzotovich"
+lab: true
+order: 2
+alternates:
+  canonical: "https://www.haywan.uz/lab/youtube/gb/gb-10-04/en"
+  languages:
+    uz: "https://www.haywan.uz/lab/youtube/gb/gb-10-04"
+    ru: "https://www.haywan.uz/lab/youtube/gb/gb-10-04/ru"
+    en: "https://www.haywan.uz/lab/youtube/gb/gb-10-04/en"
+    x-default: "https://www.haywan.uz/lab/youtube/gb/gb-10-04"
+---
+
+<div lang="en">
+
+🌐 [Oʻzbekcha](/lab/youtube/gb/gb-10-04) · [Русский](/lab/youtube/gb/gb-10-04/ru) · **English**  
+Lesson GB-10.04 · [Go backend: noldan guru'gacha](/lab/youtube/gb#gb-10-04) · ▶️ video coming soon · 💻 [GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-04-nosozlik)
+
+> This is the full written version of the video lesson: you can learn from it without watching (or hearing) the video. The video itself is in Uzbek.
+
+## What you will learn
+
+Bozor responds quickly, yet fewer clients receive the catalog. Does a fast response prove that the service is healthy?
+
+**The one idea:** investigate a fault with a written hypothesis, the same load, and metrics, traces and logs that check one another.
+
+After this lesson you can:
+
+- plan a local fault exercise before running it;
+- delay real Postgres responses through Toxiproxy and diagnose them from three kinds of evidence;
+- explain the measured effects of admission, deadlines and retries;
+- verify recovery and record follow-up work with owners and acceptance criteria.
+
+| Term | Plain meaning | English term |
+|---|---|---|
+| game day | a planned exercise with a hypothesis, bounded fault, evidence and recovery | game day |
+| toxic | a fault rule on a Toxiproxy connection | toxic |
+| blameless postmortem | examining conditions, decisions and follow-up work without blaming people | blameless postmortem |
+
+A **fault** is a deliberately introduced failure. Two helpers: **blast radius** is the scope of impact; an **abort condition** stops an experiment or marks its result invalid.
+
+## Before you start
+
+- [GB-10.03 · Honest load testing](/lab/youtube/gb/gb-10-03/en), [GB-10.02 · OpenTelemetry trace](/lab/youtube/gb/gb-10-02/en): track prerequisites; independent arrivals, baseline and spans.
+- [GB-10.01 · Metrics](/lab/youtube/gb/gb-10-01/en), [GB-9.08 · Backpressure](/lab/youtube/gb/gb-9-08/en), [GB-9.02 · Retry](/lab/youtube/gb/gb-9-02/en): RED, histograms, admission, load shedding and a shared retry budget.
+- [GB-7.03 · Context](/lab/youtube/gb/gb-7-03/en), [GB-8.02 · Structured logs](/lab/youtube/gb/gb-8-02/en), [GB-8.03 · Graceful shutdown](/lab/youtube/gb/gb-8-03/en): cancellation, slog and process termination.
+- [GB-1.07 · Functions and errors](/lab/youtube/gb/gb-1-07/en), [GB-1.08 · Tests](/lab/youtube/gb/gb-1-08/en), [GB-2.01 · Slices](/lab/youtube/gb/gb-2-01/en), [GB-2.02 · Maps](/lab/youtube/gb/gb-2-02/en), [GB-2.03 · Structs](/lab/youtube/gb/gb-2-03/en), [GB-2.04 · Pointers](/lab/youtube/gb/gb-2-04/en), [GB-2.09 · defer](/lab/youtube/gb/gb-2-09/en): the Go constructs in the code.
+- [GB-4.03 · Handlers](/lab/youtube/gb/gb-4-03/en), [GB-4.05 · Mux](/lab/youtube/gb/gb-4-05/en), [GB-6.01 · Middleware](/lab/youtube/gb/gb-6-01/en), [GB-5.02 · Docker and Postgres](/lab/youtube/gb/gb-5-02/en), [GB-5.05 · pgx](/lab/youtube/gb/gb-5-05/en), [GB-5.06 · Migrations](/lab/youtube/gb/gb-5-06/en), [GB-7.01 · Goroutines](/lab/youtube/gb/gb-7-01/en), [GB-7.02 · Channels](/lab/youtube/gb/gb-7-02/en): the adapter and its environment.
+
+**Recall:** what determines the next request in open-loop mode? **A)** the previous response · **B)** an independent schedule · **C)** only a free worker.
+
+<details>
+<summary>Answer</summary>
+
+**B.** The schedule does not depend on responses. In A and C, busy clients can reduce scheduled arrivals. Today rejections and waiting remain in the report too.
+
+</details>
+
+Start in `go-backend-uz/lessons/gb-10-04-nosozlik`. You need Linux, Docker Compose, Go, Python 3 and `taskset`.
+Playground cannot run this experiment with real Postgres and separate processes.
+
+The folder is a complete snapshot of the GB-10.03 solution. `cmd/api`, worker, relay, migrations and Store remain present.
+The new `cmd/gameday` adapter calls the existing `Store.List`. Admission and retry are connected explicitly in this adapter.
+Do not assume they were already enabled automatically on the main API catalog route.
+`natija/gb1003-baseline.csv` is historical evidence from the notification simulation. Do not use it for a speed ratio against the new Postgres baseline.
+
+The runner overwrites result files. The following preparation is additional to the course; we ran it from the original folder.
+It selects a fresh copy, Compose project and free ports. `cd` changes the working folder.
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+import re, shutil, socket
+root = Path('/tmp/gb1004-doc-k7n4')
+assert not root.exists(), 'Choose a fresh scratch directory'
+ports = {15843:25843, 15845:25845, 18474:28474, 18843:28843,
+         19142:29142, 19143:29143, 16743:26743, 14443:24443}
+for port in ports.values():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', port))
+shutil.copytree(Path.cwd(), root / 'course')
+for name in ('compose.yaml', '_gameday/run.py',
+             'cmd/gameday/main.go', 'monitoring/prometheus.yml'):
+    path = root / 'course' / name
+    text = path.read_text().replace('gb1004', 'gb1004-doc-k7n4')
+    text = re.sub(r'\b(?:' + '|'.join(map(str, ports)) + r')\b',
+                  lambda m: str(ports[int(m[0])]), text)
+    path.write_text(text)
+shutil.rmtree(root / 'course/natija/gameday')
+PY
+cd /tmp/gb1004-doc-k7n4/course
+export COMPOSE_PROJECT_NAME=gb1004-doc-k7n4
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:25843/bozor
+```
+
+The code replaces ports in four files and removes old measurements only from the new copy.
+`GOTOOLCHAIN` selects the version; `CGO_ENABLED=0` avoids a gcc dependency. `DATABASE_URL` sends subsequent tests directly to our database.
+The runner itself replaces that address with the proxy port for the adapter.
+
+| Listener | Video port | Our port |
+|---|---:|---:|
+| Postgres, tests | 15843 | 25843 |
+| Toxiproxy, DB traffic | 15845 | 25845 |
+| Toxiproxy, control | 18474 | 28474 |
+| Adapter HTTP | 18843 | 28843 |
+| Adapter metrics | 19142 | 29142 |
+| Prometheus | 19143 | 29143 |
+| Jaeger query | 16743 | 26743 |
+| OTLP/HTTP | 14443 | 24443 |
+
+The project is `gb1004-doc-k7n4`; container names begin with this prefix.
+Its volumes are `gb1004-doc-k7n4_pgdata` and `gb1004-doc-k7n4_promdata`. All host listeners bind to `127.0.0.1`.
+Choose a fresh scratch name, project and free ports for another exercise.
+
+```console
+$ go version
+go version go1.27.4 linux/amd64
+```
+
+## The written plan: what do we disrupt, and when do we stop?
+
+`REJA.md` is the document written before the fault. A **hypothesis** is a testable assumption: delayed response bytes should lengthen the DB span.
+If eight admission slots remain occupied, excess arrivals receive 503.
+
+| Plan component | Predeclared condition |
+|---|---|
+| Hypothesis | add 200 ms delay and ±20 ms jitter to Postgres responses; the DB operation grows longer |
+| Blast radius | only our local project and catalog-reading adapter; no production users |
+| Do not start | a required occupied port prevents the run from starting |
+| Abort condition | a subprocess guard stops a client run lasting more than 15 s |
+| Invalid result | max start lag above 100 ms in a completed run prevents subsequent phases |
+| Load | open-loop 80/s × 5 s = 400 scheduled requests; client timeout 8 s |
+| Warmup | new adapter, eight prepared DB connections and 2 s warmup before each independent phase |
+| Protection | 8 concurrent operations, overall context 700 ms, each List attempt 250 ms |
+| Evidence | RED, HTTP parent and DB child spans, slog record with the same trace ID |
+| Recovery | normal and both recovery phases: 400/400 success; zero rejections, other statuses and transport errors |
+| Acceptance limits | all p99 ≤10 ms, max start lag ≤100 ms |
+
+Lag is checked after a run finishes; this is not an online lag detector. The 15 s guard applies to the client subprocess.
+`finally` removes toxics and stops the adapter process it started. Docker remains for tests and is cleaned separately at the end.
+`gb1004` in the plan is the published project name; our copy limits its impact to `gb1004-doc-k7n4`.
+
+RED shows completed request rate, server errors and duration together.
+A trace shows the operation that grew longer; a structured log shows one admitted request's result.
+
+**Predict:** SQL is unchanged, but response bytes are delayed. What happens to the DB span? **A)** it measures SQL only · **B)** it stays unchanged · **C)** it grows with network waiting.
+
+<details>
+<summary>Answer</summary>
+
+**C.** This pgx hook runs from query start until result closure. Network waiting is inside; acquiring a pool connection is outside.
+A assumes a SQL executor measurement; B forgets that receiving the response is part of the query call.
+
+</details>
+
+## Toxiproxy: place the fault on a specific connection
+
+Toxiproxy forwards TCP bytes. We add no SQL sleep; the real catalog is read.
+
+```text
+generator → HTTP → bozor adapter → admission → retry → pgx
+pgx → Toxiproxy → Postgres
+pgx ← Toxiproxy ← Postgres
+      downstream toxic
+```
+
+The two lower arrowed lines show the dependency request and response paths; an admission rejection never reaches retry or pgx.
+`_gameday/run.py` sends the following complete JSON objects to the API.
+The video's `proxy.json` and `toxic.json` tabs name excerpts; you do not need to create course files with those names.
+
+```text
+{"name":"pg","listen":"0.0.0.0:8666","upstream":"db:5432","enabled":true}
+```
+
+`name` names the proxy; `listen` accepts connections on port 8666 on all interfaces inside the container.
+`upstream` is `db:5432` on the Compose network; `enabled` enables the connection path.
+The data port published on the host binds to loopback. Through `DATABASE_URL`, the adapter connects to 25845, tests directly to 25843.
+Toxiproxy control is separate on 28474. These host ports replace the published ports in the table above.
+
+```text
+{"name":"sekin","type":"latency","stream":"downstream","toxicity":1,
+ "attributes":{"latency":200,"jitter":20}}
+```
+
+`type=latency` adds delay to the response stream. `stream=downstream` selects the direction from Postgres to Go.
+`attributes` groups parameters; `jitter=20` gives a random ±20 ms variation around 200 ms.
+`toxicity=1` applies to every proxy link; it does not mean every HTTP request fails.
+This toxic is not installed on the opposite stream. The parameters are defined in the [Toxiproxy README](https://github.com/Shopify/toxiproxy#toxics).
+
+| State | DB link | Next action |
+|---|---|---|
+| normal | no toxic | new baseline |
+| latency | downstream latency | examine slow operations and rejections |
+| timeout | downstream bytes stop | deadline evidence |
+| retry | same timeout, retry enabled | cost of additional attempts |
+| live-recovery | toxic DELETE, same process | check after 2 s warmup |
+| recovery | no toxic, new adapter | independent confirmation |
+
+For each independent phase, the server is pinned to CPU 8 and the generator to CPU 9; these are separate cores 4 and 5 on socket 0.
+`GOMAXPROCS=1`; affinity gives no exclusive resource ownership. On another machine, inspect topology with `lscpu -e=CPU,CORE,SOCKET` and adapt the runner.
+We ran that command too. The render queue runs in the background.
+Our `environment.json` records initial loadavg values `2.10 5.36 5.97`; the video's values are `2.11 2.55 4.42`.
+These describe machine load, not generator lag. Each phase's load is saved in `*-stats.json`.
+
+## The adapter: where do admission and deadlines apply?
+
+These fragments come from `cmd/gameday/main.go`. `work` is the catalog handler; `st` is an existing Store value.
+
+```go
+admission.New(8, 700*time.Millisecond).Wrap(work)
+```
+
+`New` provides eight concurrent work slots and a 700 ms context timeout. `Wrap` wraps the handler.
+With no slot, it immediately returns 503 and `Retry-After: 1`. This is load shedding, not a TCP connection limit.
+Metrics and tracing wrap admission from outside, so they count rejections too.
+
+```go
+attemptCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+defer cancel()
+products, err = st.List(attemptCtx)
+```
+
+The first line creates `attemptCtx` and `cancel`; the context is canceled after 250 ms, or sooner if its parent ends.
+`defer cancel()` releases resources when the attempt returns. The next line passes this exact context to `Store.List`.
+`products` is the catalog result; `err` is the error. pgx honors cancellation; a context does not forcibly stop arbitrary code.
+These guarantees are explained in the [context documentation](https://pkg.go.dev/context#WithTimeout).
+
+<details>
+<summary>The complete adapter and line map</summary>
+
+This is the complete published file; preparation changed only its listener ports in our copy.
+
+```go filename="cmd/gameday/main.go" showLineNumbers
+// gameday — bozor Store.List ustidagi lokal, faqat oʻqiydigan tajriba adapteri.
+// Toʻliq cmd/api snapshoti saqlangan. Admission va retry bu adapterda aniq ulanadi;
+// asosiy API /products route'ida ular ilgari avtomatik yoqilmagan.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/abdurahmon27/bozor"
+	"github.com/abdurahmon27/bozor/internal/admission"
+	"github.com/abdurahmon27/bozor/internal/metrics"
+	"github.com/abdurahmon27/bozor/internal/retry"
+	"github.com/abdurahmon27/bozor/internal/store"
+	"github.com/abdurahmon27/bozor/internal/tracing"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"go.opentelemetry.io/otel/trace"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	addr := flag.String("addr", "127.0.0.1:18843", "lokal HTTP listener")
+	retryOn := flag.Bool("retry", false, "GB-9.02 budgetli retry")
+	flag.Parse()
+	host, _, err := net.SplitHostPort(*addr)
+	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+		return fmt.Errorf("addr loopback boʻlsin")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	tp, err := tracing.New(ctx, "bozor-gameday", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), 1)
+	if err != nil {
+		return err
+	}
+	defer tracing.Stop(tp)
+	cfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	cfg.MinConns, cfg.MaxConns = 8, 16
+	cfg.ConnConfig.Tracer = tracing.QueryHook{}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	initCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := pool.Ping(initCtx); err != nil {
+		return err
+	}
+	db := stdlib.OpenDBFromPool(pool)
+	provider, err := bozor.NewProvider(db)
+	if err == nil {
+		_, err = provider.Up(initCtx)
+	}
+	db.Close()
+	if err != nil {
+		return err
+	}
+	if _, err := pool.Exec(initCtx, bozor.SeedSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
+		return err
+	}
+	// Har fault oldidan sakkiz haqiqiy ulanish tayyor: connection setup latency bilan query latency aralashmasin.
+	var warm []*pgxpool.Conn
+	for range 8 {
+		c, err := pool.Acquire(initCtx)
+		if err != nil {
+			for _, c := range warm {
+				c.Release()
+			}
+			return err
+		}
+		rows, err := c.Query(initCtx, "SELECT id, name, price, stock FROM products ORDER BY id")
+		if err != nil {
+			c.Release()
+			for _, c := range warm {
+				c.Release()
+			}
+			return err
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			c.Release()
+			for _, c := range warm {
+				c.Release()
+			}
+			return err
+		}
+		warm = append(warm, c)
+	}
+	for _, c := range warm {
+		c.Release()
+	}
+	st := store.New(pool)
+	var attempts, admitted, deadlines atomic.Int64
+	policy := retry.Policy{MaxAttempts: 1, Base: 20 * time.Millisecond, Max: 40 * time.Millisecond, Budget: retry.NewBudget(16, 0.1)}
+	if *retryOn {
+		policy.MaxAttempts = 2
+	}
+	work := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		admitted.Add(1)
+		start := time.Now()
+		var products []store.Product
+		err := policy.Do(r.Context(), func(ctx context.Context) error {
+			attempts.Add(1)
+			attemptCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			defer cancel()
+			var err error
+			products, err = st.List(attemptCtx)
+			if errors.Is(err, context.DeadlineExceeded) {
+				deadlines.Add(1)
+			}
+			return err
+		})
+		status := http.StatusOK
+		if err != nil {
+			status = http.StatusGatewayTimeout
+		}
+		sc := trace.SpanContextFromContext(r.Context())
+		slog.Info("katalog", "trace_id", sc.TraceID().String(), "status", status, "dur_ms", time.Since(start).Milliseconds(), "err", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if err == nil {
+			_ = json.NewEncoder(w).Encode(products)
+		}
+	})
+	mux := http.NewServeMux()
+	mux.Handle("GET /products", admission.New(8, 700*time.Millisecond).Wrap(work))
+	m := metrics.New(metrics.GoodBuckets)
+	handler := tracing.HTTP(mux, m.Wrap(mux, mux))
+	control := http.NewServeMux()
+	control.Handle("GET /metrics", m.Handler())
+	control.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]int64{"attempts": attempts.Load(), "admitted": admitted.Load(), "deadlines": deadlines.Load()})
+	})
+	server := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: time.Second, WriteTimeout: 2 * time.Second}
+	monitor := &http.Server{Addr: "127.0.0.1:19142", Handler: control, ReadHeaderTimeout: time.Second, WriteTimeout: 2 * time.Second}
+	errs := make(chan error, 2)
+	go func() { errs <- server.ListenAndServe() }()
+	go func() { errs <- monitor.ListenAndServe() }()
+	defer server.Close()
+	defer monitor.Close()
+	select {
+	case err := <-errs:
+		return err
+	case <-ctx.Done():
+	}
+	shut, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return errors.Join(server.Shutdown(shut), monitor.Shutdown(shut))
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–4 | comments, `package main` | establish the boundary between the local adapter and existing API |
+| 6–19 | standard imports | context; JSON; errors; flags; formatting; slog; addresses; HTTP; environment; signals; atomic; SIGTERM; time |
+| 21–31 | project and external packages | migrations/seed, admission, metrics, retry, Store, tracing; pgx pool and SQL adapter; span context |
+| 33–38 | `main` | prints a `run` error to stderr and terminates with exit 1 |
+| 40–47 | flags and address validation | `String`/`Bool` return pointers; `*` reads their values; only a loopback IP is accepted |
+| 48–50 | signals and slog | Interrupt/SIGTERM cancel the context; `stop` ends notification; JSON logs go to stdout |
+| 51–55 | `tracing.New`, `Stop` | OTLP exporter and ParentBased sampler with ratio 1; shutdown attempts to flush spans at the end |
+| 56–66 | pgx configuration | reads the URL, min 8/max 16 connections, QueryHook, pool and pool closure |
+| 67–71 | `initCtx`, `Ping` | 10 s initialization context; checks database connectivity |
+| 72–83 | SQL adapter, `Up`, seed | goose migrations; SQL wrapper closes; local seed runs using simple protocol |
+| 84–93 | `warm`, `Acquire` | holds eight connections together; on error, releases those already acquired |
+| 94–111 | `Query`, `Close`, `Err`, `append` | warms the same SELECT on each connection; closes rows, checks errors, retains the connection |
+| 112–120 | `Release`, Store, policy | returns connections to the pool; atomic counters; normally one attempt, two total with the flag |
+| 121–126 | handler and `Do` | increments `admitted` at entry, `attempts` at each policy call; `[]store.Product` holds the result |
+| 127–135 | attempt context | 250 ms for List; `errors.Is` recognizes wrapped deadline errors too; increments the counter |
+| 136–147 | status, log, response | nil error gives 200; every non-nil policy error gives 504; ID/duration log; header, status and successful JSON |
+| 148–151 | mux and wrappers | catalog GET; admission inside; metrics and tracing outside |
+| 152–156 | control mux | `/metrics` and `/stats` JSON using atomic `Load`; `_ =` discards an Encode error |
+| 157–163 | two HTTP servers | `&` takes a server pointer; header 1 s, writes 2 s; a channel for 2 errors, two goroutines and closure |
+| 164–172 | `select`, shutdown | waits for a server error or signal; shuts both servers down with a fresh 3 s context; `errors.Join` combines results |
+
+Braces and blank lines separate these groups. Earlier lessons cover `:=`, structs, slices, maps, pointers, channels and `defer`.
+`katalog` means “catalog” in the log message. `dur_ms` is whole milliseconds from work start to the slog call, not the entire HTTP span.
+`ReadHeaderTimeout` limits header reading; `WriteTimeout` limits writing. They use a different mechanism from context.
+
+The adapter maps every policy error to 504. In [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-504-gateway-timeout), 504 means a gateway/proxy did not receive a timely upstream response.
+Therefore 504 is not a general translation of “SQL error.” Do not transfer this local policy to all production errors.
+503 fits temporary capacity exhaustion; the [RFC](https://www.rfc-editor.org/rfc/rfc9110.html#name-503-service-unavailable) makes `Retry-After` optional.
+
+</details>
+
+## The same load: read every status
+
+**Predict:** why might fast responses increase after enabling a toxic? **A)** the catalog became faster · **B)** fast 503 rejections increased · **C)** the database recovered.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Admission returns a rejection before DB work. The response is fast, but no catalog was delivered. A and C require success and recovery evidence.
+
+</details>
+
+We ran these commands in the prepared copy. `reja` prints the plan; `run` starts the stack and measures the phases.
+Compose startup logs are not reproduced here; raw output was saved as `run.txt` in our scratch directory.
+
+```bash
+./gameday.sh reja
+./gameday.sh run
+```
+
+Each phase uses open-loop 80/s, 5 s and 400/400 samples. The 2 s warmup is outside measurement.
+`hisobot` sends no load: it recalculates the table from raw JSON and server counters.
+
+```console
+$ ./gameday.sh hisobot
+normal: success=400 503=0 504=0 attempts=400
+latency: success=24 503=241 504=135 attempts=159
+timeout: success=0 503=245 504=155 attempts=155
+retry: success=0 503=260 504=140 attempts=156
+live-recovery: success=400 503=0 504=0 attempts=400
+recovery: success=400 503=0 504=0 attempts=400
+```
+
+**Video values are quoted from saved evidence; they are not our rerun:**
+
+| Phase | Success | 503 | 504 | All p99, ms | Attempts |
+|---|---:|---:|---:|---:|---:|
+| normal | 400 | 0 | 0 | 1.927 | 400 |
+| latency | 25 | 241 | 134 | 252.184 | 159 |
+| timeout | 0 | 246 | 154 | 252.190 | 154 |
+| retry | 0 | 260 | 140 | 519.708 | 156 |
+| live-recovery | 400 | 0 | 0 | 2.078 | 400 |
+| recovery | 400 | 0 | 0 | 2.025 | 400 |
+
+**Our rerun, 2026-12-03:**
+
+| Phase | Success | 503 | 504 | All p99, ms | Max lag, ms |
+|---|---:|---:|---:|---:|---:|
+| normal | 400 | 0 | 0 | 2.366 | 1.018 |
+| latency | 24 | 241 | 135 | 252.829 | 1.108 |
+| timeout | 0 | 245 | 155 | 252.328 | 1.257 |
+| retry | 0 | 260 | 140 | 515.057 | 3.046 |
+| live-recovery | 400 | 0 | 0 | 2.951 | 1.035 |
+| recovery | 400 | 0 | 0 | 3.343 | 1.021 |
+
+Our normal p50=1.290 ms and latency p50=1.124 ms. Although the median fell, success dropped from 400 to 24.
+The video's p50 values are 1.265 and 1.157 ms; the differing times and counts belong to these local runs.
+Jitter, scheduling and background load prevent exact repetition.
+
+The generator reports `errors=0` in every phase. This counts only client transport/body read/body close errors.
+503 is in `rejected_503`; 504 is in `other_status`. The server's 5xx metric counts both.
+The `all` percentile measures scheduled start through body reading and closure; rejections remain in this distribution.
+`ok` contains only successful responses. The generator performs no application retry; HTTP Transport may internally retry eligible idempotent connections.
+A client sample is not a count of TCP or SQL attempts.
+
+## From evidence to diagnosis: RED → trace → log
+
+First read completions by status, total 5xx errors, and duration by status. For rate, account for actual `wall_seconds` too.
+400 scheduled arrivals define an 80/s schedule; this is not the exact completion rate in each phase.
+Our normal window lasted `4.993504285812378 s`; retry lasted `5.229657888412476 s`.
+
+| Metric | Exact labels and meaning |
+|---|---|
+| `bozor_http_requests_total` | `route,status`: completed requests; split 503/504 by status here |
+| `bozor_http_errors_total` | only `route`: all 5xx combined, no status label |
+| `bozor_http_request_duration_seconds_bucket` | `route,status,le`: cumulative handler-duration counts |
+
+```console
+$ cat natija/gameday/red.txt
+normal 200 le=0.025s: 400/400
+latency 200 le=0.1s: 0/24
+latency 200 le=0.25s: 24/24
+```
+
+`le` means less than or equal to the upper bound. These are end-minus-start cumulative bucket counts after warmup, not a rolling PromQL report.
+`normal 400/400` means successful responses ≤25 ms; latency has none ≤100 ms, and all 24 successes ≤250 ms.
+In the video the last two denominators were 25. This is a [histogram](https://prometheus.io/docs/practices/histograms/) count, not the exact client p99.
+The server measures the handler boundary, excluding client scheduled waiting and complete network delivery.
+Prometheus scrapes the adapter's `/metrics` every 1 s; `red.txt` comes directly from snapshot differences.
+
+Then inspect a trace from that phase. The runner excludes warmup and selects the successful measurement-window log with the largest integer `dur_ms`.
+It fetches the HTTP parent and `postgres.SELECT` child from Jaeger by the same ID. Zero-success timeout/retry phases produce no success trace.
+
+```console
+$ cat natija/gameday/latency-waterfall.txt
+trace_id 305f62948b6bdce0e2a09cbe9f7c4453
+GET /products 241.338 ms
+postgres.SELECT 191.187 ms
+```
+
+Quoted video example: ID `e8212c9d6b0789b4f43aac469643099b`, HTTP 225.681 ms, DB 202.738 ms, DB start 22.907 ms.
+Our DB starts 50.111 ms after HTTP and ends at 241.298 ms. This table shows nested intervals within one request.
+
+| Span | Start relative to HTTP, ms | End, ms | Duration, ms |
+|---|---:|---:|---:|
+| HTTP parent | 0 | 241.338 | 241.338 |
+| DB child | 50.111 | 241.298 | 191.187 |
+
+Do not add DB duration to HTTP duration. This is a waterfall: operations positioned in time.
+The gap before the DB span may include pool waiting or other work. There is no separate pool acquire span; do not call that gap SQL time.
+QueryHook covers network waiting and result reading as well as SQL execution. It does not measure Postgres executor CPU.
+SQL is unchanged and the fault is on this link; the evidence supports local dependency waiting. “A slow index” needs other investigation.
+
+The operation in scene `log-id` is used in the complete slog call as follows:
+
+```go
+sc := trace.SpanContextFromContext(r.Context())
+slog.Info("katalog", "trace_id", sc.TraceID().String(), "status", status, "dur_ms", time.Since(start).Milliseconds(), "err", err)
+```
+
+The first line gets the current span context from the request context. `TraceID()` returns its trace identifier; `String()` converts that ID to a string.
+The next line records status, whole milliseconds of work and the error as name–value pairs.
+
+```console
+$ cat natija/gameday/latency-log.txt
+waterfall trace_id=305f62948b6bdce0e2a09cbe9f7c4453
+{"trace_id": "305f62948b6bdce0e2a09cbe9f7c4453", "status": 200, "dur_ms": 241, "err": null}
+```
+
+The trace ID above matches the JSON trace ID. `status=200`, `err=null`; `dur_ms=241` is not the fractional duration of the full HTTP span.
+The matching video log has `dur_ms=225`. The old `cmd/api` `request_id` is not automatically a trace ID; correlation was added to this adapter.
+Trace ID is a log field. Using it as a metric label multiplies unique time series; [Prometheus guidance](https://prometheus.io/docs/practices/naming/#labels) limits cardinality.
+
+**Check:** is the gap before the DB span also SQL time? **A)** pool waiting or other work is possible · **B)** everything inside HTTP is SQL · **C)** success makes everything SQL.
+
+<details>
+<summary>Answer</summary>
+
+**A.** QueryHook has not started yet. B and C extend the measurement boundary without evidence. One selected success trace does not give the total success count; that needs every status.
+
+</details>
+
+## Timeout and retry: limits do not create success
+
+After removing the latency toxic, the runner installs another rule:
+
+```text
+{"name":"uzilish","type":"timeout","stream":"downstream","toxicity":1,
+ "attributes":{"timeout":1500}}
+```
+
+It stops downstream bytes; the toxic closes the connection after 1500 ms. Our 250 ms attempt context expires first.
+Do not confuse the 1500 ms toxic parameter with the 250 ms application deadline.
+
+Our timeout phase admitted 155 handlers and made 155 List attempts; all recorded a deadline.
+The video had 154. Both had zero success; the adapter returned 504 while generator transport errors stayed at zero.
+`context deadline exceeded` means the context deadline expired; it does not identify an internal SQL cause.
+A canceled query can make a connection unusable. Later acquire/connect work may encounter the fault too.
+This is a mechanism-based hypothesis: connect has no separate span, and we did not measure the internal cause of every 504.
+
+```go
+policy := retry.Policy{MaxAttempts: 1, Base: 20 * time.Millisecond, Max: 40 * time.Millisecond, Budget: retry.NewBudget(16, 0.1)}
+if *retryOn {
+	policy.MaxAttempts = 2
+}
+```
+
+`MaxAttempts=1` disables retry; `-retry` allows two attempts in total. `Base=20 ms`, `Max=40 ms` configure the full jitter window.
+Only one extra attempt is possible here; its wait comes from the first 20 ms window.
+`NewBudget(16, 0.1)` provides 16 tokens shared across the process; each success restores 0.1 token up to capacity.
+Each extra retry consumes one token. The overall 700 ms parent deadline constrains both attempts.
+
+| Counter within our retry phase | Value |
+|---|---:|
+| admitted: entries into work | 140 |
+| attempts: List calls inside policy | 156 |
+| deadlines: attempts ending with a deadline | 156 |
+| success | 0 |
+
+**Predict:** which subtraction gives extra retries? **A)** 156−155, across phases · **B)** 140−155, handler difference · **C)** 156−140, within one phase.
+
+<details>
+<summary>Answer</summary>
+
+**C: 16.** Each admitted handler already accounts for its first attempt; the rest are retries.
+A mixes different admission counts from two runs. B does not count extra attempts.
+The video's timeout count was 154; 156−154 is not the retry count either.
+
+</details>
+
+Success was zero, so the budget did not refill. Extra attempts stopped at 16.
+Our timeout p99 increased from 252.328 ms to retry p99 515.057 ms; rejections increased from 245 to 260.
+The video values are 252.190 →519.708 ms and 246 →260 rejections. One pair does not guarantee an effect size for every system.
+Admission and deadlines bounded expensive work; retry during the continuing fault delivered no catalog and increased waiting.
+`attempts` does not count executed SQL: a deadline during connection acquisition may prevent SQL from starting at all.
+This is a repeated SELECT read. Do not apply the same retries blindly to writes or transactions; earlier idempotency requirements still apply.
+
+## Recovery and a blameless postmortem
+
+**Predict:** the toxic is removed. Are fewer errors enough? **A)** yes · **B)** require the same load, all successes and predeclared limits · **C)** fast 503 responses suffice.
+
+<details>
+<summary>Answer</summary>
+
+**B.** Lower load or fast rejections can make the service appear healthy. A and C do not check that all work completed successfully.
+
+</details>
+
+The runner DELETEs the toxic. It measures `live-recovery` after 2 s warmup without restarting the retry adapter.
+Then it measures `recovery` with a fresh adapter. Both gave us 400/400 success; p99 was 2.951 and 3.343 ms.
+The video's p99 values are 2.078 and 2.025 ms. Both datasets meet the predeclared ≤10 ms and lag ≤100 ms criteria.
+This is not instantaneous recovery or a production SLO guarantee; exact equality with normal p99 is not required either.
+
+`POSTMORTEM.md` is the published exercise analysis. We also ran `cat POSTMORTEM.md`; it does not automatically write our new results.
+Its timeline and numbers quote the video evidence. Our run started at 13:20:30 UTC; recovery started at 13:21:07 UTC.
+The published normal/recovery start times were 12:47:41 and 12:48:17 UTC.
+
+Google SRE's **blameless postmortem** examines conditions and decisions using the information available at the time.
+It records work that improves the system instead of blaming people. [Source](https://sre.google/sre-book/postmortem-culture/).
+
+| Analysis component | Content in this exercise |
+|---|---|
+| Timeline | normal → latency → timeout → retry → live-recovery → recovery; each phase's UTC time |
+| Impact | 400 samples per phase; success, 503/504, p99 and generator lag |
+| Cause | toxic on the local Postgres link; SQL unchanged |
+| What helped | admission rejections and context deadlines bounded work |
+| What hurt | extra retry during the outage produced no success |
+| Evidence boundary | one selected success trace; pool/connect cause not separately measured |
+| Recovery | acceptance criteria met in the same and fresh processes |
+
+Published follow-up work is assigned to roles; no external assignments were sent:
+
+| Action | Owning role | Published deadline | Acceptance criterion |
+|---|---|---|---|
+| fault test for retry and deadlines | backend engineer | 2026-12-04, next local exercise | retries stay within budget; count rejections and 504s |
+| automate the recovery rule | exercise implementer | end of this exercise | `RecoveryError` tests pass; fast 503 is rejected |
+| observe pool acquire/connect | observability owner | 2026-12-04, next local exercise | acquire span and error log test the setup hypothesis |
+
+Write a fresh analysis using your own results: distinguish observed fact, hypothesis, owner, deadline and verifiable outcome.
+The first published retry run had lag >100 ms; its abort evidence remains in `exploratory-abort`.
+This is a historical quotation, not our rerun. Initial collector search 404 and fresh-only recovery evidence also remain with explanations.
+All our phases passed the lag limit; no inconvenient sample was removed.
+
+## Common mistakes
+
+**1. “The median is fast or errors=0, so the service is healthy.”** This is a silent logic bug. Our latency p50 fell, but only 24 catalogs arrived.
+The broken conclusion reads only `all.p50` or `errors`. `xato` checks this trap against the saved latency report.
+
+```console
+$ ./gameday.sh xato
+XATO: tez 503 bajarilgan ish emas
+Tuzatish: success va xatoni ham tekshiring
+```
+
+The command exited with status 1. The `XATO` line says that a fast 503 is not completed catalog work.
+The next line gives the fix: check the full schedule, success, rejections, other statuses, transport errors and lag; then read the percentile.
+
+**2. “The DB span is long, so the index is slow.”** The span includes network waiting. Check the parent/child boundaries and fault location in the diagnosis section.
+Do not record the pool/connect hypothesis as fact without separate instrumentation.
+
+**3. “504 always means this exact context deadline.”** These runs had matching deadline counters, but the adapter returns 504 for every policy error.
+HTTP status alone does not prove the internal cause. Check the error, deadline count and RFC meaning together.
+
+**4. “RecoveryError may accept any report.”** The complete broken starter file is:
+
+```go filename="internal/gameday/recovery.go" showLineNumbers
+// Package gameday — nosozlikdan keyingi hisobotni qabul qilish qoidasi.
+package gameday
+
+import "github.com/abdurahmon27/bozor/internal/loadtest"
+
+// RecoveryError — TASK.md: avval BaselineError bilan toʻliqlik va generatorni,
+// keyin r.All.P99 <= maxP99MS boʻlishini tekshiring. Chegaralar musbat boʻlsin.
+func RecoveryError(r loadtest.Report, maxP99MS, maxLagMS float64) error {
+	return nil
+}
+```
+
+Lines 1–4 connect the package and Report type; 6–7 state the task; 8–10 return nil for every report.
+That accepts even the slow case. We also ran this individual test while our database was running:
+
+```console
+$ go test ./internal/gameday -run '^TestRecoveryTask/sekin$' -count=1
+--- FAIL: TestRecoveryTask (0.00s)
+    --- FAIL: TestRecoveryTask/sekin (0.00s)
+        recovery_test.go:33: Tiklanish qoidasi: sekin uchun xato=true boʻlishi kerak; hozir <nil>. TASK.md shartlarini tekshiring
+FAIL
+FAIL	github.com/abdurahmon27/bozor/internal/gameday	0.002s
+FAIL
+```
+
+This is a test assertion, not a compiler error. `recovery_test.go:33` identifies the failing assertion; `sekin` means “slow.”
+It expected `xato=true`, meaning an error, but received `<nil>`. Fix the function using the homework rules below; leave the test unchanged.
+
+## Check yourself
+
+1. What does the DB span prove? Is it equal to SQL time inside Postgres?
+
+<details>
+<summary>Answer</summary>
+
+Operation time within QueryHook's boundary. Network and result reading are inside, pool acquire outside; it is not SQL-only or executor CPU time.
+
+</details>
+
+2. Which counts must accompany the recovery percentile?
+
+<details>
+<summary>Answer</summary>
+
+A nonempty schedule completed in full, all successes, zero rejections/transport errors/other statuses, and generator lag within its limit.
+Then compare all p99 with the predeclared bound.
+
+</details>
+
+3. GB-10.01: why should a unique trace ID not be a metric label?
+
+<details>
+<summary>Answer</summary>
+
+Each new label combination creates a time series. Cardinality and storage cost grow; use the ID to correlate traces and logs.
+
+</details>
+
+4. Predict the result: `RecoveryError` receives all 400 successes, p99=10, lag=100, limits 10 and 100. **A)** nil · **B)** p99 error · **C)** lag error.
+
+<details>
+<summary>Answer</summary>
+
+**A.** Limits are positive, completeness and statuses are good, and equality is accepted. B and C read `>=` instead of `>`.
+
+</details>
+
+5. The retry phase has attempts=156 and admitted=140. How many SQL statements executed?
+
+<details>
+<summary>Answer</summary>
+
+Those counters cannot tell us. There are 16 extra List calls; some may have ended during connection acquisition.
+
+</details>
+
+## Homework
+
+🟢 Complete [TASK.md](https://github.com/abdurahmon27/go-backend-uz/blob/main/lessons/gb-10-04-nosozlik/TASK.md) in the [lesson folder](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-04-nosozlik).
+In `internal/gameday/recovery.go`, implement `RecoveryError(r loadtest.Report, maxP99MS, maxLagMS float64) error`:
+
+1. Return an error if either limit is not positive.
+2. Preserve the error from `loadtest.BaselineError(r, maxLagMS)`: reject an empty schedule, missing samples, insufficient success, rejections/errors/other statuses and excess lag.
+3. Return an explanatory error if `r.All.P99 > maxP99MS`; equality is accepted.
+4. Otherwise return nil. Do not change tests, the main catalog or transaction code.
+
+Tests also apply the function to saved real normal, live-recovery, recovery and latency JSON reports.
+They inject no new fault: normal/recovery must be accepted and latency rejected.
+Repeat the plan with the ready runner; retain every phase, the environment and your own analysis.
+
+<details>
+<summary>Solution and explanation</summary>
+
+The complete file from the standalone [solution](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-04-nosozlik/solution):
+
+```go filename="solution/internal/gameday/recovery.go" showLineNumbers
+package gameday
+
+import (
+	"fmt"
+	"github.com/abdurahmon27/bozor/internal/loadtest"
+)
+
+// RecoveryError — chegaralar, toʻliqlik, status, lag, soʻng p99.
+func RecoveryError(r loadtest.Report, maxP99MS, maxLagMS float64) error {
+	if !(maxP99MS > 0 && maxLagMS > 0) {
+		return fmt.Errorf("chegaralar musbat boʻlsin")
+	}
+	if err := loadtest.BaselineError(r, maxLagMS); err != nil {
+		return err
+	}
+	if r.All.P99 > maxP99MS {
+		return fmt.Errorf("p99 %.3f ms, ruxsat %.3f ms", r.All.P99, maxP99MS)
+	}
+	return nil
+}
+```
+
+| Line | Code | What it does |
+|---|---|---|
+| 1–6 | package and imports | `fmt` creates an explanatory error; loadtest supplies the earlier Report and check |
+| 8–12 | limits | `!(a > 0 && b > 0)` requires positive limits; otherwise `fmt.Errorf` |
+| 13–15 | `BaselineError` | reuses completeness, status and lag rules; returns the original error |
+| 16–18 | `r.All.P99` | rejects only a larger value; `%.3f` prints three decimal places |
+| 19–20 | `return nil` | accepts after every check |
+
+The order matters: fast rejections fail the status check; a good percentile cannot hide them.
+This is a local recovery rule, not a production SLO.
+
+</details>
+
+Run the full checks against your own database in the copy. `--wait` waits for DB readiness; `./...` selects every package.
+Entering `solution` tests its separate module. We reran every command below:
+
+```bash
+export GOTOOLCHAIN=go1.27.4 CGO_ENABLED=0
+export DATABASE_URL=postgres://bozor:bozor-lab@127.0.0.1:25843/bozor
+docker compose up -d --wait db
+gofmt -l .
+go vet ./...
+go test ./...
+(cd solution && go vet ./... && go test ./...)
+```
+
+```console
+$ gofmt -l .
+```
+
+```console
+$ go vet ./...
+```
+
+These two checks printed nothing. The full starter tests produced the expected FAIL only in the recovery exercise.
+Solution vet and all tests passed. The new evidence in our copy also passed this audit:
+
+```console
+$ python3 _gameday/check_evidence.py
+Dalil auditi: 6 faza, barcha 400 namuna, phase log/trace IDlari va tiklanish mezonlari mos
+```
+
+Finally, remove only this copy's project resources:
+
+```bash
+./gameday.sh tozalash
+```
+
+Our cleanup removed four `gb1004-doc-k7n4` containers, two volumes and the project network.
+The `natija/` evidence remained on disk. The exact next lesson's publication order is undecided; the next core module covers optimization guided by measurements.
+
+## Sources
+
+- [Toxiproxy README: toxics](https://github.com/Shopify/toxiproxy#toxics)
+- [Google SRE: Postmortem Culture](https://sre.google/sre-book/postmortem-culture/)
+- [RFC 9110: 503](https://www.rfc-editor.org/rfc/rfc9110.html#name-503-service-unavailable), [504](https://www.rfc-editor.org/rfc/rfc9110.html#name-504-gateway-timeout)
+- [context](https://pkg.go.dev/context), [WithTimeout](https://pkg.go.dev/context#WithTimeout), [errors](https://pkg.go.dev/errors), [time](https://pkg.go.dev/time)
+- [net/http](https://pkg.go.dev/net/http), [net](https://pkg.go.dev/net), [log/slog](https://pkg.go.dev/log/slog)
+- [os](https://pkg.go.dev/os), [os/signal](https://pkg.go.dev/os/signal), [syscall](https://pkg.go.dev/syscall), [sync/atomic](https://pkg.go.dev/sync/atomic)
+- [encoding/json](https://pkg.go.dev/encoding/json), [flag](https://pkg.go.dev/flag), [fmt](https://pkg.go.dev/fmt), [testing](https://pkg.go.dev/testing)
+- [pgxpool](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool), [Pool.Query](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool#Pool.Query), [pgx](https://pkg.go.dev/github.com/jackc/pgx/v5), [QueryTracer](https://pkg.go.dev/github.com/jackc/pgx/v5#QueryTracer)
+- [pgx stdlib](https://pkg.go.dev/github.com/jackc/pgx/v5/stdlib), [goose](https://pkg.go.dev/github.com/pressly/goose/v3), [database/sql](https://pkg.go.dev/database/sql)
+- [OpenTelemetry trace API](https://pkg.go.dev/go.opentelemetry.io/otel/trace), [OpenTelemetry SDK](https://pkg.go.dev/go.opentelemetry.io/otel/sdk/trace), [OpenTelemetry traces](https://opentelemetry.io/docs/concepts/signals/traces/)
+- [Prometheus histograms](https://prometheus.io/docs/practices/histograms/), [Prometheus labels](https://prometheus.io/docs/practices/naming/#labels), [Prometheus Go API](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus)
+- [Go 1.27](https://go.dev/doc/go1.27), [taskset](https://man7.org/linux/man-pages/man1/taskset.1.html), [proc_loadavg](https://man7.org/linux/man-pages/man5/proc_loadavg.5.html)
+
+Results: `go1.27.4 linux/amd64`, `CGO_ENABLED=0`, 2026-12-03. The render queue and other services ran in the background.
+Raw evidence remains in our `/tmp/gb1004-doc-k7n4/course/natija/gameday` copy. Video numbers and exploratory history are labeled quotations.
+
+## Video and code
+
+▶️ The video is coming soon. This page teaches the whole lesson, so you don't have to wait for it.
+
+💻 [Code and homework answers on GitHub](https://github.com/abdurahmon27/go-backend-uz/tree/main/lessons/gb-10-04-nosozlik)
+
+---
+
+← Previous lesson: [GB-10.03](/lab/youtube/gb/gb-10-03/en) · Next lesson: [GB-10.05](/lab/youtube/gb/gb-10-05/en) → · [All lessons](/lab/youtube/gb)
+
+</div>
