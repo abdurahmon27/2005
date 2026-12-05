@@ -30,6 +30,12 @@ const nextConfig: NextConfig = {
     return [
       // Timber is a static build in public/timber/play; Next serves no index.html for a folder by itself
       { source: "/timber/play", destination: "/timber/play/index.html" },
+      // `curl -fsSL https://haywan.uz/nix.sh | bash` installs haywan-nix. The script
+      // lives in that repo (bootstrap.sh); this only serves it, so there's one copy.
+      {
+        source: "/nix.sh",
+        destination: "https://raw.githubusercontent.com/abdurahmon27/haywan-nix/main/bootstrap.sh",
+      },
     ];
   },
   async redirects() {
